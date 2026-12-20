@@ -1,0 +1,278 @@
+<div align="center">
+
+<img src="docs/images/logo.png" alt="GestureGear Logo" width="108" height="108" />
+
+# GestureGear
+
+**专为 Wayland / Hyprland 触屏平板打造的原生桌面悬浮球、环形快捷轮盘与虚拟触控板**
+
+纯 **Rust** 单二进制构建，直接基于 Wayland 原生协议（`zwlr_layer_shell_v1` · `zwlr_virtual_pointer_v1` · `zwp_virtual_keyboard_v1`）。<br/>**无需 root 或 `/dev/uinput` 权限，全局置顶且绝不抢占原窗口焦点**，让脱离物理键鼠的 Linux 平板也能从容框选、悬停、复制与粘贴。
+
+<p>
+  <img src="https://img.shields.io/badge/%E6%9E%B6%E6%9E%84-Rust%20%E5%8D%95%E4%BA%8C%E8%BF%9B%E5%88%B6-c2410c?style=flat-square" alt="Rust Single Binary" />
+  <img src="https://img.shields.io/badge/%E7%8E%AF%E5%A2%83-Wayland%20%7C%20Hyprland-07182e?style=flat-square" alt="Wayland Hyprland" />
+  <img src="https://img.shields.io/badge/%E6%9D%83%E9%99%90-%E5%85%8D%20Root%20%2F%20%E5%85%8D%20uinput-0284c7?style=flat-square" alt="Rootless" />
+  <img src="https://img.shields.io/badge/%E5%BC%80%E6%BA%90%E5%8D%8F%E8%AE%AE-MIT-10b981?style=flat-square" alt="License MIT" />
+</p>
+
+<p>
+  <a href="#why">痛点与设计</a> ·
+  <a href="#features">功能亮点</a> ·
+  <a href="#gestures">手势速查</a> ·
+  <a href="#install">编译与安装</a> ·
+  <a href="#config">配置与扩展</a> ·
+  <a href="#faq">常见问题</a>
+</p>
+
+<br/>
+
+<img src="docs/images/hero-overview.png" alt="GestureGear 桌面总览：桌面悬浮球、长按环形轮盘与悬浮虚拟触控板" width="100%" />
+
+</div>
+
+---
+
+<a id="why"></a>
+
+## 👋 为什么需要 GestureGear？
+
+在运行 Ubuntu / Arch + **Hyprland（Wayland）** 的触屏平板上，一旦拔掉物理鼠标和键盘，日常操作往往立刻寸步难行：
+
+- **绝大多数桌面软件没有触屏选词适配**：Wayland 底层的 `libinput` 不会把触屏长按转换为右键，也不会把单指滑动转换为鼠标框选。在终端（`foot`、`ghostty`、`alacritty`、`kitty`）、代码编辑器、Electron 或 XWayland 软件里，手指划过要么变成滚屏、要么只算单次点击——**根本选不中跨行文字**。
+- **选完也没法复制粘贴**：没有物理键盘的 `Ctrl+C / Ctrl+V`（终端里还是 `Ctrl+Shift+C / V`），长按又弹不出右键菜单；普通浮窗工具一旦点击还会**抢走当前窗口的输入焦点**，导致刚刚选中的高亮文字瞬间消失。
+
+**GestureGear** 用手机上最顺手的**「桌面悬浮球」**形态，一次性补齐了 Linux Wayland 平板的触控闭环：
+
+1. **全程零焦点抢占**：所有界面均挂载于 `zwlr_layer_shell_v1` 的 `Overlay` 置顶层，并强制设定 `KeyboardInteractivity::None`——无论点按轮盘还是搓动虚拟触控板，底层终端与浏览器的焦点和文本选区都纹丝不动。
+2. **免 Root 虚拟真鼠标与快捷键**：直接通过合成器原生 `zwlr_virtual_pointer_v1` 与 `zwp_virtual_keyboard_v1` 注入事件，所有桌面与 XWayland 程序均将其视为真实物理外设。
+3. **极低资源占用**：2x / 3x HiDPI 矢量直绘（`tiny-skia` + `ab_glyph`），平时仅渲染 `68×68` 逻辑像素微表面，静置时内核 `poll` 完全休眠（`0.0%` CPU 占用）。
+
+---
+
+<a id="features"></a>
+
+## ✨ 功能亮点
+
+### 1. 手机风格桌面悬浮球 & 多形态循环切换
+
+- **120Hz 零抖动自由拖放**：基于 Wayland Socket FIFO 序列帧同步（`wl_display.sync`）实时追踪触点，手指按住即可丝滑拖动到屏幕任意顺手位置（默认不强制贴边），松手后自动持久化保存至 `~/.local/state/gesturegear/state.toml`。
+- **闲置自动半透明 & 主题自适应**：无操作 3 秒后自动柔化为半透明状态，不遮挡阅读；触碰即刻恢复高亮。默认自动提取 `~/.config/waybar/style.css` 的桌面主题色，与你的 Hyprland 视觉风格浑然一体。
+- **单击循环切换形态**：点击悬浮球即可在启用形态间循环切换——一期内置 **`仅悬浮球 ⇄ 悬浮虚拟触控板（鼠标态）`**，并在架构上预留了 `Keyboard` 等后续形态扩展槽位。
+
+---
+
+### 2. 长按滑选环形轮盘 & 屏幕边缘自适应扇形
+
+按住悬浮球 `320ms` 立即围绕手指展开环形快捷轮盘，把最常用的桌面高频动作浓缩在一指滑动之间：
+
+<p align="center">
+  <img src="docs/images/radial-menu.png" alt="360° 全向环形轮盘与屏幕边缘 180° / 角落 90° 自适应内向扇形" width="100%" />
+</p>
+
+- **「长按滑选」与「松手点选」双模式无缝兼容**：
+  - **一气呵成**：长按弹出轮盘后**手指无需抬起**，直接滑入目标扇区松手即可触发动作；
+  - **从容点选**：若长按后在中心圆盘内原地松手，轮盘会自动转为粘滞展开态，可慢慢点选任意扇区（点中心或外部空白处关闭）。
+- **边缘 `180°` / 角落 `90°` 智能自适应**：当悬浮球贴近屏幕四边或四个角落停放时，轮盘会自动切换为向屏幕内侧展开的 `180°` 半圆或 `90°` 象限扇形（窄角度下自动错位排布文字），**零画面裁切，手指无需往屏幕边框外硬滑**。
+- **终端窗口智能感知复制/粘贴**：触发 `复制` / `粘贴` 时，自动通过 Hyprland UNIX Socket 极速识别当前焦点窗口类型——在 `foot`、`ghostty`、`alacritty`、`kitty`、`wezterm` 等终端中自动发送 **`Ctrl+Shift+C / V`**（绝不误发 `^C` 中断进程），在浏览器与常规软件中自动发送 **`Ctrl+C / V`**。
+
+---
+
+### 3. 悬浮虚拟触控板（鼠标形态）
+
+单击悬浮球切入**鼠标形态**，屏幕旁即刻展开一块顺手的不抢焦点虚拟触控板，彻底解决传统桌面软件的微操、悬停（Hover）与跨行框选难题：
+
+<p align="center">
+  <img src="docs/images/virtual-trackpad.png" alt="悬浮虚拟触控板分区手势解剖与跨行文本框选复制工作流" width="100%" />
+</p>
+
+- **三种无痛跨行文本框选方式**：
+  1. **一键 `[拖选锁定]`（最适合平板长文本）**：点击底部 `[拖选锁定]` 即可持续锁住鼠标左键按下状态，手指可抬起分多笔从容滑过长段代码或跨屏终端输出，再点一次 `[拖选中]` 或轻触触控板即可释放完成框选；
+  2. **双指实体按键配合**：一指按住底部 `[左键]` 不放，另一指在主触控区滑动框选；
+  3. **单指双击拖动**：单指轻点后 `280ms` 内再次按下并滑动即可触发左键拖拽。
+- **单手独立滚轮条 + 双指多点手势**：右侧设有专属**单指滚轮条**（单手握持平板时大拇指上下搓动即可滚屏）；主触控区同时支持**单指速度加速移标**、**单指轻触左键**、**双指平滑滚动**以及**双指轻触右键**。
+- **Hyprland 光标防闪烁自动联动**：Hyprland 默认开启 `cursor:hide_on_touch`（手指一碰屏幕就隐藏鼠标箭头）。GestureGear 切入鼠标形态时会自动通过 Hyprland IPC（原生支持 **Hyprland 0.57+ Lua `eval hl.config`** 及旧版 `keyword`）临时保持光标常亮不闪烁，收起触控板或退出程序时自动恢复原设置。
+
+---
+
+<a id="gestures"></a>
+
+## 👆 手势操作速查
+
+### 悬浮球手势
+
+| 操作手势 | 触发效果 |
+| --- | --- |
+| **单击（短按 `< 320ms`）** | 在已启用的形态间循环切换（默认：`悬浮球态 ⇄ 虚拟触控板态`） |
+| **按住直接拖动** | 120Hz 实时移动悬浮球位置，松手自动记忆坐标 |
+| **长按（`≥ 320ms`）不松手滑向扇区后松开** | 立即执行对应扇区动作（如 `复制`、`粘贴`、`右键`、`全选`、`剪切`、`撤销`）并收起轮盘 |
+| **长按（`≥ 320ms`）在中心原地松手** | 轮盘保持粘滞展开，点击扇区执行动作，点击中心或外部关闭 |
+
+### 悬浮虚拟触控板手势
+
+| 触控区域 / 手势 | 触发效果 |
+| --- | --- |
+| **顶部标题抓手栏拖动** | 自由移动虚拟触控板面板位置并自动记忆；点击右上角 **`×`** 收起回悬浮球态 |
+| **主触控区 · 单指滑动 / 单指轻触** | 带速度增益曲线相对移动鼠标指针 / 鼠标左键单击 |
+| **主触控区 · 双指滑动 / 双指轻触** | 纵向与横向像素级平滑滚轮 / 鼠标右键单击 |
+| **主触控区 · 单指双击不松手滑动** | 临时按住鼠标左键拖拽 / 框选文字，松手自动释放 |
+| **右侧独立滚轮条 · 单指上下滑动** | 单手单指平滑滚轮滚动（支持自然滚动方向配置） |
+| **底部 `[左键]` / `[拖选锁定]` / `[右键]`** | 左键点按（支持按住配合另一指滑动） / 切换左键长按拖选锁定 / 右键单击 |
+
+---
+
+<a id="install"></a>
+
+## 📥 编译与安装
+
+### 1. 环境要求
+
+- **操作系统**：Linux（运行支持 `wlr-layer-shell`、`wlr-virtual-pointer` 与 `virtual-keyboard` 协议的 Wayland 合成器，如 **Hyprland**、Sway 等）
+- **构建依赖**：Rust 工具链（`cargo` / `rustc 1.75+`）与 `libwayland-dev`（无需 GTK / Qt 头文件依赖）：
+  ```bash
+  # Ubuntu / Debian
+  sudo apt install build-essential pkg-config libwayland-dev
+
+  # Arch Linux
+  sudo pacman -S --needed base-devel pkgconf wayland
+  ```
+- **字体建议**：自动匹配系统中的中文字体（优先使用 `Maple Mono NF CN`、`Noto Sans CJK SC` 或 `fc-match` 匹配字体）。
+
+### 2. 一键编译与安装
+
+```bash
+git clone https://github.com/Sunshow/gesturegear.git
+cd gesturegear
+make install    # Release 编译并安装至 ~/.local/bin/gesturegear
+```
+
+其他常用命令：
+
+```bash
+make build      # 仅编译 Release 二进制
+make test       # 运行单元测试（形态状态机、边缘扇形几何与触控分区检测）
+make run        # 编译并直接在前台启动调试
+```
+
+### 3. 配置 Hyprland 开机自启
+
+- **Hyprland 0.57+（Lua 配置 `~/.config/hypr/autostart.lua`）**：
+  ```lua
+  hl.exec_cmd("/home/sunshow/.local/bin/gesturegear")
+  ```
+- **传统配置（`~/.config/hypr/hyprland.conf`）**：
+  ```ini
+  exec-once = ~/.local/bin/gesturegear
+  ```
+
+命令行参数：
+
+```text
+gesturegear [选项]
+  -c, --config <PATH>   指定自定义配置文件路径 (默认: ~/.config/gesturegear/config.toml)
+  --reset-pos           重置悬浮球与虚拟触控板已保存的屏幕坐标
+  -h, --help            查看帮助说明
+```
+
+---
+
+<a id="config"></a>
+
+## ⚙️ 配置文件与自定义扩展
+
+首次启动会自动生成 `~/.config/gesturegear/config.toml`。你可以自由调整悬浮球尺寸、长按触发时间、触控板大小与灵敏度，或为环形轮盘挂载自定义快捷键和外部程序（例如一键唤起 [ClipGear](https://github.com/Sunshow/clipgear) 剪贴板历史）：
+
+```toml
+ball_diameter = 54          # 悬浮球直径（逻辑像素）
+idle_opacity = 0.68         # 静置时的不透明度 (0.15 ~ 1.0)
+idle_timeout_ms = 3000      # 进入静置半透明的等待毫秒数
+long_press_ms = 320         # 长按展开环形轮盘的触发毫秒数
+drag_threshold_px = 10.0    # 判定拖动悬浮球的位移阈值
+edge_snap = false           # 松手后是否自动贴左右边缘吸附（默认 false 停在任意指定位置）
+modes = ["ball", "mouse"]   # 点击循环切换的形态（"keyboard" 已预留扩展）
+
+[trackpad]
+width = 376                 # 虚拟触控板宽度（逻辑像素）
+height = 276                # 虚拟触控板高度（逻辑像素）
+sensitivity = 1.55          # 指针基础灵敏度
+acceleration = 0.35         # 快速滑动时的指针加速系数
+scroll_speed = 1.0          # 滚轮滚动速度倍率
+natural_scroll = true       # 自然滚动方向
+scroll_strip_width = 38.0   # 右侧独立单指滚轮条宽度
+
+[theme]
+auto_waybar_theme = true    # 自动读取 ~/.config/waybar/style.css 主题配色
+bg_hex = "#0b192c"          # 未启用自动主题时的背景色
+fg_hex = "#f6dcac"          # 文字与图标前景色
+accent_hex = "#faa968"      # 高亮与激活态强调色
+panel_alpha = 0.92          # 面板基础不透明度
+
+[radial]
+outer_radius = 136.0        # 轮盘外圈半径
+inner_radius = 36.0         # 中心死区半径
+
+[[radial.items]]
+label = "复制"
+action = "copy"             # 智能区分终端 (Ctrl+Shift+C) 与常规窗口 (Ctrl+C)
+
+[[radial.items]]
+label = "粘贴"
+action = "paste"            # 智能区分终端 (Ctrl+Shift+V) 与常规窗口 (Ctrl+V)
+
+[[radial.items]]
+label = "右键"
+action = "right_click"      # 在当前光标处触发鼠标右键点击
+
+[[radial.items]]
+label = "全选"
+action = "select_all"
+
+[[radial.items]]
+label = "剪切"
+action = "cut"
+
+[[radial.items]]
+label = "撤销"
+action = "undo"
+
+# 也可以按需自由追加更多轮盘扇区，例如：
+# [[radial.items]]
+# label = "剪贴板"
+# action = "exec:clipgear toggle"
+#
+# [[radial.items]]
+# label = "关窗口"
+# action = "close_window"
+```
+
+### 轮盘支持的 `action` 动作类型
+
+| 动作写法 | 说明 |
+| --- | --- |
+| `copy` / `paste` | 智能识别焦点窗口（终端自动发 `Ctrl+Shift+C/V`，普通应用发 `Ctrl+C/V`） |
+| `cut` / `select_all` / `save` | 发送 `Ctrl+X` / `Ctrl+A` / `Ctrl+S` |
+| `undo` / `redo` | 发送 `Ctrl+Z` / 重做（普通窗口 `Ctrl+Shift+Z`，终端 `Ctrl+Y`） |
+| `right_click` / `middle_click` | 在当前鼠标指针位置触发虚拟鼠标右键 / 中键点击 |
+| `close_window` | 通过 Hyprland IPC 关闭当前活动窗口（兼容 0.57+ `hl.dsp.window.close()` 与旧版 `killactive`） |
+| `key:CTRL+SHIFT+T` | 发送任意自定义组合键（修饰键支持 `CTRL`、`SHIFT`、`ALT`、`SUPER`） |
+| `exec:<命令>` | 异步执行任意外部命令或脚本（如 `exec:clipgear toggle`） |
+
+---
+
+<a id="faq"></a>
+
+## ❓ 常见问题
+
+**Q：需要把用户加入 `input` 组或配置 `/dev/uinput` 权限吗？**  
+A：**完全不需要。** GestureGear 不直接读写底层硬件节点，而是使用 Wayland 合成器原生提供的虚拟指针与虚拟键盘协议，普通桌面用户权限开箱即用。
+
+**Q：为什么在 GNOME / KDE Plasma 下无法直接运行？**  
+A：GNOME（Mutter）与 KDE（KWin）未完整实现 wlroots 生态的 `zwlr_virtual_pointer_v1` / `zwp_virtual_keyboard_v1` 协议；GestureGear 专门针对 **Hyprland**、Sway 等支持上述协议的 Wayland 合成器优化设计。
+
+**Q：后续计划扩展哪些形态？**  
+A：`src/modes.rs` 中已预留 `ModeId::Keyboard` 等形态循环接口，后续版本计划在点击循环中加入不抢焦点的轻量桌面悬浮软键盘（补齐 `Ctrl` / `Alt` / `Super` / `Esc` / 方向键等平板终端刚需按键）。
+
+---
+
+## 📄 开源协议
+
+本项目基于 **[MIT License](LICENSE)** 开源发布，欢迎自由使用、分享与提交 Issue / PR 参与改进。

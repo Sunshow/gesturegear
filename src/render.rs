@@ -1,0 +1,1101 @@
+use std::env;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
+use tiny_skia::{
+    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapMut, Rect, Stroke,
+    Transform,
+};
+
+use crate::config::{RadialItemConfig, ResolvedPalette, RgbaColor, TrackpadConfig};
+use crate::modes::ModeId;
+
+pub struct FontRenderer {
+    font: Option<FontArc>,
+}
+
+impl FontRenderer {
+    pub fn load_system_cjk() -> Self {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(home) = env::var("HOME") {
+            let h = PathBuf::from(home);
+            candidates.push(h.join(".local/share/fonts/maple-mono/MapleMono-NF-CN-Bold.ttf"));
+            candidates.push(h.join(".local/share/fonts/maple-mono/MapleMono-NF-CN-Regular.ttf"));
+        }
+        candidates.push(PathBuf::from(
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        ));
+        candidates.push(PathBuf::from(
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        ));
+        candidates.push(PathBuf::from(
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        ));
+        candidates.push(PathBuf::from("/usr/share/fonts/truetype/arphic/uming.ttc"));
+
+        // 追加 fontconfig 动态匹配结果
+        if let Ok(out) = Command::new("fc-match")
+            .args(["-f", "%{file}", "sans-serif:lang=zh"])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    candidates.push(PathBuf::from(s));
+                }
+            }
+        }
+
+        for path in candidates {
+            if !path.exists() {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(&path) {
+                if let Ok(font) = FontArc::try_from_vec(bytes) {
+                    return Self { font: Some(font) };
+                }
+            }
+        }
+
+        eprintln!("[gesturegear] 警告: 未找到中文字体，轮盘标签可能无法渲染文本");
+        Self { font: None }
+    }
+
+    /// 在物理像素坐标系 (cx, cy) 居中绘制抗锯齿文本
+    pub fn draw_centered_text(
+        &self,
+        pixmap: &mut PixmapMut,
+        text: &str,
+        cx: f32,
+        cy: f32,
+        px_size: f32,
+        color: RgbaColor,
+    ) {
+        let Some(font) = &self.font else {
+            return;
+        };
+        if text.is_empty() || color.a == 0 {
+            return;
+        }
+
+        let scaled = font.as_scaled(PxScale::from(px_size));
+        let mut pen_x = 0.0f32;
+        let mut prev_glyph = None;
+        let mut positioned = Vec::with_capacity(text.chars().count());
+
+        for ch in text.chars() {
+            let gid = scaled.glyph_id(ch);
+            if let Some(prev) = prev_glyph {
+                pen_x += scaled.kern(prev, gid);
+            }
+            positioned.push((gid, pen_x));
+            pen_x += scaled.h_advance(gid);
+            prev_glyph = Some(gid);
+        }
+
+        let total_w = pen_x;
+        let ascent = scaled.ascent();
+        let descent = scaled.descent();
+        let start_x = cx - total_w * 0.5;
+        let baseline_y = cy + (ascent + descent) * 0.42;
+
+        let width_i = pixmap.width() as i32;
+        let height_i = pixmap.height() as i32;
+        let pixels = pixmap.data_mut();
+
+        for (gid, gx) in positioned {
+            let glyph = gid.with_scale_and_position(
+                PxScale::from(px_size),
+                ab_glyph::point(start_x + gx, baseline_y),
+            );
+            if let Some(outlined) = font.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                let min_x = bounds.min.x as i32;
+                let min_y = bounds.min.y as i32;
+                outlined.draw(|x, y, cov| {
+                    if cov <= 0.01 {
+                        return;
+                    }
+                    let px = min_x + x as i32;
+                    let py = min_y + y as i32;
+                    if px < 0 || py < 0 || px >= width_i || py >= height_i {
+                        return;
+                    }
+                    let alpha_f = (color.a as f32 / 255.0) * cov.clamp(0.0, 1.0);
+                    let src_a = (alpha_f * 255.0).round() as u32;
+                    if src_a == 0 {
+                        return;
+                    }
+                    let src_r = ((color.r as f32) * alpha_f).round() as u32;
+                    let src_g = ((color.g as f32) * alpha_f).round() as u32;
+                    let src_b = ((color.b as f32) * alpha_f).round() as u32;
+
+                    let idx = ((py * width_i + px) as usize) * 4;
+                    let inv_a = 255 - src_a;
+                    let dst_r = pixels[idx] as u32;
+                    let dst_g = pixels[idx + 1] as u32;
+                    let dst_b = pixels[idx + 2] as u32;
+                    let dst_a = pixels[idx + 3] as u32;
+
+                    pixels[idx] = (src_r + (dst_r * inv_a + 127) / 255).min(255) as u8;
+                    pixels[idx + 1] = (src_g + (dst_g * inv_a + 127) / 255).min(255) as u8;
+                    pixels[idx + 2] = (src_b + (dst_b * inv_a + 127) / 255).min(255) as u8;
+                    pixels[idx + 3] = (src_a + (dst_a * inv_a + 127) / 255).min(255) as u8;
+                });
+            }
+        }
+    }
+}
+
+fn to_skia_color(c: RgbaColor) -> Color {
+    Color::from_rgba8(c.r, c.g, c.b, c.a)
+}
+
+/// 将 tiny-skia 的预乘 RGBA8888 拷贝为 Wayland Argb8888 (小端内存序 BGRA8888)
+pub fn copy_pixmap_to_argb8888(pixmap: &Pixmap, dst_bgra: &mut [u8]) {
+    let src = pixmap.data();
+    let len = src.len().min(dst_bgra.len());
+    for (s, d) in src[..len].chunks_exact(4).zip(dst_bgra[..len].chunks_exact_mut(4)) {
+        d[0] = s[2]; // B
+        d[1] = s[1]; // G
+        d[2] = s[0]; // R
+        d[3] = s[3]; // A
+    }
+}
+
+/// 渲染悬浮球表面
+pub fn draw_ball(
+    pixmap: &mut Pixmap,
+    scale: f32,
+    ball_diameter: f32,
+    mode: ModeId,
+    pressed: bool,
+    drag_locked: bool,
+    opacity: f32,
+    palette: &ResolvedPalette,
+    _font: &FontRenderer,
+) {
+    pixmap.fill(Color::TRANSPARENT);
+    let w = pixmap.width() as f32;
+    let h = pixmap.height() as f32;
+    let cx = w * 0.5;
+    let cy = h * 0.5;
+    let r = (ball_diameter * 0.5) * scale;
+
+    // 柔和外阴影
+    for i in (1..=3).rev() {
+        let expand = (i as f32) * 1.8 * scale;
+        let alpha = ((22 - i * 5) as f32 * opacity).round() as u8;
+        fill_circle(
+            pixmap,
+            cx,
+            cy + 1.2 * scale,
+            r + expand,
+            RgbaColor::new(0, 0, 0, alpha),
+        );
+    }
+
+    // 主球体底色
+    let base_bg = palette.bg.scale_alpha(opacity);
+    fill_circle(pixmap, cx, cy, r, base_bg);
+
+    // 外圈边框（鼠标形态或按住时使用高亮色）
+    let ring_color = if mode == ModeId::Mouse || pressed {
+        palette.accent.scale_alpha(opacity)
+    } else {
+        palette.fg.with_alpha(130).scale_alpha(opacity)
+    };
+    stroke_circle(
+        pixmap,
+        cx,
+        cy,
+        r - 1.1 * scale,
+        2.2 * scale,
+        ring_color,
+    );
+
+    match mode {
+        ModeId::Ball => {
+            // 经典手机悬浮球双层同心圆质感
+            let outer_core = palette.fg.with_alpha(62).scale_alpha(opacity);
+            fill_circle(pixmap, cx, cy, r * 0.62, outer_core);
+
+            let inner_core = if pressed {
+                palette.accent.with_alpha(235)
+            } else {
+                palette.fg.with_alpha(215).scale_alpha(opacity)
+            };
+            fill_circle(pixmap, cx, cy, r * 0.36, inner_core);
+        }
+        ModeId::Mouse => {
+            // 绘制清晰的矢量鼠标图标
+            let icon_col = if drag_locked {
+                palette.accent.scale_alpha(opacity)
+            } else {
+                palette.fg.scale_alpha(opacity)
+            };
+            let mw = r * 0.68;
+            let mh = r * 1.02;
+            stroke_rounded_rect(
+                pixmap,
+                cx - mw * 0.5,
+                cy - mh * 0.5,
+                mw,
+                mh,
+                mw * 0.48,
+                2.1 * scale,
+                icon_col,
+            );
+            // 鼠标滚轮中线
+            draw_line(
+                pixmap,
+                cx,
+                cy - mh * 0.30,
+                cx,
+                cy - mh * 0.06,
+                2.2 * scale,
+                palette.accent.scale_alpha(opacity),
+            );
+            if drag_locked {
+                // 拖选锁定时在右上角显示高亮锁定圆点
+                fill_circle(
+                    pixmap,
+                    cx + r * 0.52,
+                    cy - r * 0.52,
+                    4.2 * scale,
+                    palette.accent,
+                );
+            }
+        }
+        ModeId::Keyboard => {
+            // 二期预留键盘图标矢量轮廓
+            let kw = r * 1.05;
+            let kh = r * 0.68;
+            stroke_rounded_rect(
+                pixmap,
+                cx - kw * 0.5,
+                cy - kh * 0.5,
+                kw,
+                kh,
+                4.0 * scale,
+                2.0 * scale,
+                palette.fg.scale_alpha(opacity),
+            );
+        }
+    }
+}
+
+/// 自适应边缘扇形轮盘几何布局（渲染与命中检测共用同一套数学计算）
+#[derive(Debug, Clone)]
+pub struct RadialLayout {
+    /// 轮盘 LayerSurface 左上角在屏幕的逻辑坐标
+    pub surf_x: i32,
+    pub surf_y: i32,
+    /// 轮盘 LayerSurface 逻辑宽高
+    pub surf_w: u32,
+    pub surf_h: u32,
+    /// 锚点中心（即悬浮球中心）在轮盘 Surface 内部的局部逻辑坐标
+    pub center_local_x: f32,
+    pub center_local_y: f32,
+    pub inner_r: f32,
+    pub outer_r: f32,
+    pub start_angle: f32,
+    pub sweep_angle: f32,
+    pub full_circle: bool,
+    pub item_count: usize,
+}
+
+impl RadialLayout {
+    pub fn compute(
+        ball_center_x: f32,
+        ball_center_y: f32,
+        screen_w: u32,
+        screen_h: u32,
+        inner_r: f32,
+        outer_r: f32,
+        item_count: usize,
+    ) -> Self {
+        let pad = 22.0f32;
+        let need = outer_r + pad;
+        let sw = screen_w as f32;
+        let sh = screen_h as f32;
+
+        let near_left = ball_center_x < need;
+        let near_right = (sw - ball_center_x) < need;
+        let near_top = ball_center_y < (need + 30.0);
+        let near_bottom = (sh - ball_center_y) < need;
+
+        let (start_angle, sweep_angle, full_circle) = match (near_left, near_right, near_top, near_bottom) {
+            (true, _, true, _) => (0.0, FRAC_PI_2, false),              // 左上角 -> 右下 90°
+            (_, true, true, _) => (FRAC_PI_2, FRAC_PI_2, false),        // 右上角 -> 左下 90°
+            (_, true, _, true) => (PI, FRAC_PI_2, false),               // 右下角 -> 左上 90°
+            (true, _, _, true) => (1.5 * PI, FRAC_PI_2, false),         // 左下角 -> 右上 90°
+            (true, _, false, false) => (-FRAC_PI_2, PI, false),         // 左边缘 -> 向右 180°
+            (_, true, false, false) => (FRAC_PI_2, PI, false),          // 右边缘 -> 向左 180°
+            (false, false, true, _) => (0.0, PI, false),                // 上边缘 -> 向下 180°
+            (false, false, _, true) => (PI, PI, false),                 // 下边缘 -> 向上 180°
+            _ => (-FRAC_PI_2, TAU, true),                               // 屏幕内部 -> 360° 完整圆环
+        };
+
+        let side = ((outer_r + pad) * 2.0).ceil() as u32;
+        let surf_w = side.max(200);
+        let surf_h = side.max(200);
+
+        let ideal_x = (ball_center_x - surf_w as f32 * 0.5).round() as i32;
+        let ideal_y = (ball_center_y - surf_h as f32 * 0.5).round() as i32;
+        let max_x = (screen_w as i32 - surf_w as i32).max(0);
+        let max_y = (screen_h as i32 - surf_h as i32).max(0);
+
+        let surf_x = ideal_x.clamp(0, max_x);
+        let surf_y = ideal_y.clamp(0, max_y);
+
+        let center_local_x = ball_center_x - surf_x as f32;
+        let center_local_y = ball_center_y - surf_y as f32;
+
+        Self {
+            surf_x,
+            surf_y,
+            surf_w,
+            surf_h,
+            center_local_x,
+            center_local_y,
+            inner_r,
+            outer_r,
+            start_angle,
+            sweep_angle,
+            full_circle,
+            item_count,
+        }
+    }
+
+    pub fn sector_angles(&self, index: usize) -> (f32, f32) {
+        let n = self.item_count.max(1) as f32;
+        let step = self.sweep_angle / n;
+        let gap = if self.item_count > 1 { 0.032 } else { 0.0 };
+        let a0 = self.start_angle + (index as f32) * step + gap * 0.5;
+        let a1 = self.start_angle + ((index + 1) as f32) * step - gap * 0.5;
+        (a0, a1.max(a0 + 0.05))
+    }
+
+    /// 根据全局屏幕逻辑坐标 (gx, gy) 判断当前手指命中的扇区
+    /// 返回:
+    /// - `RadialHit::Center`: 在中心死区内
+    /// - `RadialHit::Sector(idx)`: 命中第 idx 个动作扇区
+    /// - `RadialHit::Outside`: 在有效扇形角度外或超出外圈过多（用于粘滞点选态点击空白关闭）
+    pub fn hit_test_global(&self, gx: f32, gy: f32, allow_far_drag: bool) -> RadialHit {
+        let lx = gx - self.surf_x as f32;
+        let ly = gy - self.surf_y as f32;
+        self.hit_test_local(lx, ly, allow_far_drag)
+    }
+
+    pub fn hit_test_local(&self, lx: f32, ly: f32, allow_far_drag: bool) -> RadialHit {
+        if self.item_count == 0 {
+            return RadialHit::Outside;
+        }
+        let dx = lx - self.center_local_x;
+        let dy = ly - self.center_local_y;
+        let dist = (dx * dx + dy * dy).sqrt();
+
+        if dist < self.inner_r {
+            return RadialHit::Center;
+        }
+        if !allow_far_drag && dist > self.outer_r + 22.0 {
+            return RadialHit::Outside;
+        }
+
+        let angle = dy.atan2(dx);
+        // 归一化到 [start_angle, start_angle + TAU)
+        let mut rel = (angle - self.start_angle).rem_euclid(TAU);
+        if !self.full_circle {
+            // 允许边缘微量的角度容差 (约 10°)
+            let tol = 0.18f32;
+            if rel > self.sweep_angle + tol && rel < TAU - tol {
+                return RadialHit::Outside;
+            }
+            if rel >= TAU - tol {
+                rel = 0.0;
+            } else if rel > self.sweep_angle {
+                rel = self.sweep_angle - 0.001;
+            }
+        }
+
+        let step = self.sweep_angle / (self.item_count as f32);
+        let idx = ((rel / step).floor() as usize).min(self.item_count - 1);
+        RadialHit::Sector(idx)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadialHit {
+    Center,
+    Sector(usize),
+    Outside,
+}
+
+pub fn draw_radial_menu(
+    pixmap: &mut Pixmap,
+    scale: f32,
+    layout: &RadialLayout,
+    items: &[RadialItemConfig],
+    active_sector: Option<usize>,
+    sticky_mode: bool,
+    palette: &ResolvedPalette,
+    font: &FontRenderer,
+) {
+    pixmap.fill(Color::TRANSPARENT);
+    let cx = layout.center_local_x * scale;
+    let cy = layout.center_local_y * scale;
+    let inner_r = layout.inner_r * scale;
+
+    for (idx, item) in items.iter().enumerate() {
+        let is_active = active_sector == Some(idx);
+        let outer_r = if is_active {
+            (layout.outer_r + 8.0) * scale
+        } else {
+            layout.outer_r * scale
+        };
+        let (a0, a1) = layout.sector_angles(idx);
+
+        if let Some(path) = build_annular_sector_path(cx, cy, inner_r + 3.0 * scale, outer_r, a0, a1) {
+            let fill_col = if is_active {
+                palette.accent.with_alpha(242)
+            } else {
+                palette.bg.with_alpha(232)
+            };
+            let mut paint = Paint::default();
+            paint.set_color(to_skia_color(fill_col));
+            paint.anti_alias = true;
+            pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+
+            let stroke_col = if is_active {
+                palette.fg.with_alpha(255)
+            } else {
+                palette.accent.with_alpha(115)
+            };
+            let mut spaint = Paint::default();
+            spaint.set_color(to_skia_color(stroke_col));
+            spaint.anti_alias = true;
+            let stroke = Stroke {
+                width: if is_active { 2.2 * scale } else { 1.3 * scale },
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&path, &spaint, &stroke, Transform::identity(), None);
+        }
+
+        // 扇区中心文字（窄角度扇区如 90° 角落时自动微调字号与内外错位半径，避免标签拥挤）
+        let slice_span = (a1 - a0).abs();
+        let mid_a = (a0 + a1) * 0.5;
+        let label_ratio = if slice_span < 0.34 {
+            if idx % 2 == 0 { 0.49 } else { 0.66 }
+        } else {
+            0.54
+        };
+        let label_r = inner_r + (outer_r - inner_r) * label_ratio;
+        let lx = cx + label_r * mid_a.cos();
+        let ly = cy + label_r * mid_a.sin();
+        let text_col = if is_active {
+            palette.bg.with_alpha(255)
+        } else {
+            palette.fg.with_alpha(248)
+        };
+        let base_font = if slice_span < 0.34 { 12.0 } else { 14.0 };
+        let font_px = if is_active {
+            (base_font + 1.5) * scale
+        } else {
+            base_font * scale
+        };
+        font.draw_centered_text(&mut pixmap.as_mut(), &item.label, lx, ly, font_px, text_col);
+    }
+
+    // 中心圆盘（显示当前选中项或关闭提示）
+    let hub_r = inner_r - 2.0 * scale;
+    fill_circle(pixmap, cx, cy, hub_r, palette.bg.with_alpha(242));
+    stroke_circle(
+        pixmap,
+        cx,
+        cy,
+        hub_r,
+        1.8 * scale,
+        palette.accent.with_alpha(190),
+    );
+
+    let center_text = if let Some(idx) = active_sector {
+        items.get(idx).map(|i| i.label.as_str()).unwrap_or("")
+    } else if sticky_mode {
+        "关闭"
+    } else {
+        "点选"
+    };
+    let hub_text_col = if active_sector.is_some() {
+        palette.accent
+    } else {
+        palette.fg.with_alpha(210)
+    };
+    font.draw_centered_text(
+        &mut pixmap.as_mut(),
+        center_text,
+        cx,
+        cy,
+        12.5 * scale,
+        hub_text_col,
+    );
+}
+
+fn build_annular_sector_path(
+    cx: f32,
+    cy: f32,
+    r_in: f32,
+    r_out: f32,
+    a0: f32,
+    a1: f32,
+) -> Option<tiny_skia::Path> {
+    let steps = (((a1 - a0).abs() / 0.08).ceil() as usize).max(6);
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx + r_in * a0.cos(), cy + r_in * a0.sin());
+    pb.line_to(cx + r_out * a0.cos(), cy + r_out * a0.sin());
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        let a = a0 + (a1 - a0) * t;
+        pb.line_to(cx + r_out * a.cos(), cy + r_out * a.sin());
+    }
+    for i in (0..=steps).rev() {
+        let t = i as f32 / steps as f32;
+        let a = a0 + (a1 - a0) * t;
+        pb.line_to(cx + r_in * a.cos(), cy + r_in * a.sin());
+    }
+    pb.close();
+    pb.finish()
+}
+
+/// 虚拟触控板内部区域几何划分（渲染与多点触控命中检测共用）
+#[derive(Debug, Clone, Copy)]
+pub struct TrackpadZones {
+    pub width: f64,
+    pub height: f64,
+    pub header_h: f64,
+    pub close_btn: (f64, f64, f64, f64),  // x, y, w, h
+    pub pad_rect: (f64, f64, f64, f64),   // 主触控区
+    pub scroll_rect: (f64, f64, f64, f64),// 右侧单指滚轮条
+    pub btn_left: (f64, f64, f64, f64),   // 左键
+    pub btn_drag: (f64, f64, f64, f64),   // 拖选锁定
+    pub btn_right: (f64, f64, f64, f64),  // 右键
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackpadHit {
+    HeaderDrag,
+    CloseBtn,
+    MainPad,
+    ScrollStrip,
+    BtnLeft,
+    BtnDragLock,
+    BtnRight,
+}
+
+impl TrackpadZones {
+    pub fn compute(cfg: &TrackpadConfig) -> Self {
+        let w = cfg.width as f64;
+        let h = cfg.height as f64;
+        let header_h = 36.0;
+        let pad_margin = 10.0;
+        let btn_h = 42.0;
+        let btn_y = h - pad_margin - btn_h;
+        let pad_y = header_h + 4.0;
+        let pad_h = (btn_y - 8.0 - pad_y).max(60.0);
+
+        let scroll_w = cfg.scroll_strip_width.clamp(26.0, 64.0);
+        let scroll_x = w - pad_margin - scroll_w;
+        let main_pad_w = (scroll_x - 6.0 - pad_margin).max(100.0);
+
+        let total_btn_w = w - pad_margin * 2.0;
+        let gap = 8.0;
+        let single_w = (total_btn_w - gap * 2.0) / 3.0;
+
+        Self {
+            width: w,
+            height: h,
+            header_h,
+            close_btn: (w - 46.0, 4.0, 40.0, header_h - 4.0),
+            pad_rect: (pad_margin, pad_y, main_pad_w, pad_h),
+            scroll_rect: (scroll_x, pad_y, scroll_w, pad_h),
+            btn_left: (pad_margin, btn_y, single_w, btn_h),
+            btn_drag: (pad_margin + single_w + gap, btn_y, single_w, btn_h),
+            btn_right: (pad_margin + (single_w + gap) * 2.0, btn_y, single_w, btn_h),
+        }
+    }
+
+    pub fn hit_test(&self, lx: f64, ly: f64) -> TrackpadHit {
+        if point_in_rect(lx, ly, self.close_btn) {
+            return TrackpadHit::CloseBtn;
+        }
+        if ly <= self.header_h {
+            return TrackpadHit::HeaderDrag;
+        }
+        if point_in_rect(lx, ly, self.btn_left) {
+            return TrackpadHit::BtnLeft;
+        }
+        if point_in_rect(lx, ly, self.btn_drag) {
+            return TrackpadHit::BtnDragLock;
+        }
+        if point_in_rect(lx, ly, self.btn_right) {
+            return TrackpadHit::BtnRight;
+        }
+        if point_in_rect(lx, ly, self.scroll_rect) {
+            return TrackpadHit::ScrollStrip;
+        }
+        TrackpadHit::MainPad
+    }
+}
+
+fn point_in_rect(x: f64, y: f64, r: (f64, f64, f64, f64)) -> bool {
+    x >= r.0 && x <= r.0 + r.2 && y >= r.1 && y <= r.1 + r.3
+}
+
+/// 渲染悬浮虚拟触控板
+pub fn draw_trackpad(
+    pixmap: &mut Pixmap,
+    scale: f32,
+    zones: &TrackpadZones,
+    left_held: bool,
+    drag_locked: bool,
+    right_flash: bool,
+    touch_indicator: Option<(f32, f32)>,
+    palette: &ResolvedPalette,
+    font: &FontRenderer,
+) {
+    pixmap.fill(Color::TRANSPARENT);
+    let w = (zones.width as f32) * scale;
+    let h = (zones.height as f32) * scale;
+
+    // 外卡片背景与边框
+    fill_rounded_rect(pixmap, 1.0 * scale, 1.0 * scale, w - 2.0 * scale, h - 2.0 * scale, 16.0 * scale, palette.bg);
+    let border_col = if drag_locked {
+        palette.accent
+    } else {
+        palette.accent.with_alpha(150)
+    };
+    stroke_rounded_rect(
+        pixmap,
+        1.5 * scale,
+        1.5 * scale,
+        w - 3.0 * scale,
+        h - 3.0 * scale,
+        16.0 * scale,
+        1.8 * scale,
+        border_col,
+    );
+
+    // 顶部拖动手柄条与状态标题
+    let header_h = (zones.header_h as f32) * scale;
+    // 顶部居中迷你抓手横条
+    fill_rounded_rect(
+        pixmap,
+        14.0 * scale,
+        header_h * 0.5 - 2.0 * scale,
+        24.0 * scale,
+        4.0 * scale,
+        2.0 * scale,
+        palette.fg.with_alpha(110),
+    );
+
+    let title = if drag_locked {
+        "虚拟触控板 · 拖选已锁定"
+    } else {
+        "虚拟触控板"
+    };
+    let title_col = if drag_locked {
+        palette.accent
+    } else {
+        palette.fg.with_alpha(230)
+    };
+    font.draw_centered_text(
+        &mut pixmap.as_mut(),
+        title,
+        w * 0.5,
+        header_h * 0.52,
+        13.0 * scale,
+        title_col,
+    );
+
+    // 右上角收起按钮 [×]
+    let (cx_b, cy_b, cw_b, ch_b) = scale_rect(zones.close_btn, scale);
+    fill_rounded_rect(
+        pixmap,
+        cx_b + 4.0 * scale,
+        cy_b + 3.0 * scale,
+        cw_b - 8.0 * scale,
+        ch_b - 6.0 * scale,
+        8.0 * scale,
+        palette.fg.with_alpha(28),
+    );
+    font.draw_centered_text(
+        &mut pixmap.as_mut(),
+        "×",
+        cx_b + cw_b * 0.5,
+        cy_b + ch_b * 0.5,
+        17.0 * scale,
+        palette.fg.with_alpha(220),
+    );
+
+    // 主触控区
+    let (px, py, pw, ph) = scale_rect(zones.pad_rect, scale);
+    let pad_bg = RgbaColor::new(
+        palette.fg.r,
+        palette.fg.g,
+        palette.fg.b,
+        18,
+    );
+    fill_rounded_rect(pixmap, px, py, pw, ph, 11.0 * scale, pad_bg);
+    stroke_rounded_rect(
+        pixmap,
+        px,
+        py,
+        pw,
+        ph,
+        11.0 * scale,
+        1.1 * scale,
+        palette.fg.with_alpha(48),
+    );
+
+    // 触控区内轻微辅助准星点阵
+    let dot_col = palette.fg.with_alpha(26);
+    for r_i in 1..=3 {
+        for c_i in 1..=4 {
+            let dx = px + pw * (c_i as f32 / 5.0);
+            let dy = py + ph * (r_i as f32 / 4.0);
+            fill_circle(pixmap, dx, dy, 1.4 * scale, dot_col);
+        }
+    }
+
+    // 实时手指触点光晕反馈
+    if let Some((tx, ty)) = touch_indicator {
+        let sx = tx * scale;
+        let sy = ty * scale;
+        fill_circle(pixmap, sx, sy, 14.0 * scale, palette.accent.with_alpha(55));
+        fill_circle(pixmap, sx, sy, 5.0 * scale, palette.accent.with_alpha(190));
+    }
+
+    // 右侧单指滚轮条
+    let (sx, sy, sw, sh) = scale_rect(zones.scroll_rect, scale);
+    fill_rounded_rect(
+        pixmap,
+        sx,
+        sy,
+        sw,
+        sh,
+        10.0 * scale,
+        RgbaColor::new(palette.accent.r, palette.accent.g, palette.accent.b, 26),
+    );
+    stroke_rounded_rect(
+        pixmap,
+        sx,
+        sy,
+        sw,
+        sh,
+        10.0 * scale,
+        1.1 * scale,
+        palette.accent.with_alpha(80),
+    );
+    // 滚轮条刻度纹与标识
+    let sc_cx = sx + sw * 0.5;
+    for k in -2i32..=2 {
+        let ky = sy + sh * 0.5 + (k as f32) * 16.0 * scale;
+        draw_line(
+            pixmap,
+            sc_cx - 6.0 * scale,
+            ky,
+            sc_cx + 6.0 * scale,
+            ky,
+            1.4 * scale,
+            palette.fg.with_alpha(75),
+        );
+    }
+    font.draw_centered_text(
+        &mut pixmap.as_mut(),
+        "滚轮",
+        sc_cx,
+        sy + 16.0 * scale,
+        10.5 * scale,
+        palette.fg.with_alpha(150),
+    );
+
+    // 底部三大按键: [左键] [拖选锁定] [右键]
+    draw_button(
+        pixmap,
+        scale,
+        zones.btn_left,
+        "左键",
+        left_held && !drag_locked,
+        palette,
+        font,
+    );
+    draw_button(
+        pixmap,
+        scale,
+        zones.btn_drag,
+        if drag_locked { "拖选中" } else { "拖选锁定" },
+        drag_locked,
+        palette,
+        font,
+    );
+    draw_button(
+        pixmap,
+        scale,
+        zones.btn_right,
+        "右键",
+        right_flash,
+        palette,
+        font,
+    );
+}
+
+fn draw_button(
+    pixmap: &mut Pixmap,
+    scale: f32,
+    rect: (f64, f64, f64, f64),
+    label: &str,
+    active: bool,
+    palette: &ResolvedPalette,
+    font: &FontRenderer,
+) {
+    let (bx, by, bw, bh) = scale_rect(rect, scale);
+    let bg = if active {
+        palette.accent.with_alpha(238)
+    } else {
+        RgbaColor::new(palette.fg.r, palette.fg.g, palette.fg.b, 30)
+    };
+    let fg = if active {
+        palette.bg.with_alpha(255)
+    } else {
+        palette.fg.with_alpha(240)
+    };
+    fill_rounded_rect(pixmap, bx, by, bw, bh, 10.0 * scale, bg);
+    stroke_rounded_rect(
+        pixmap,
+        bx,
+        by,
+        bw,
+        bh,
+        10.0 * scale,
+        1.2 * scale,
+        if active {
+            palette.fg.with_alpha(220)
+        } else {
+            palette.fg.with_alpha(70)
+        },
+    );
+    font.draw_centered_text(
+        &mut pixmap.as_mut(),
+        label,
+        bx + bw * 0.5,
+        by + bh * 0.5,
+        13.5 * scale,
+        fg,
+    );
+}
+
+fn scale_rect(r: (f64, f64, f64, f64), scale: f32) -> (f32, f32, f32, f32) {
+    (
+        (r.0 as f32) * scale,
+        (r.1 as f32) * scale,
+        (r.2 as f32) * scale,
+        (r.3 as f32) * scale,
+    )
+}
+
+fn fill_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, col: RgbaColor) {
+    if r <= 0.0 || col.a == 0 {
+        return;
+    }
+    if let Some(path) = PathBuilder::from_circle(cx, cy, r) {
+        let mut paint = Paint::default();
+        paint.set_color(to_skia_color(col));
+        paint.anti_alias = true;
+        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+fn stroke_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, width: f32, col: RgbaColor) {
+    if r <= 0.0 || col.a == 0 {
+        return;
+    }
+    if let Some(path) = PathBuilder::from_circle(cx, cy, r) {
+        let mut paint = Paint::default();
+        paint.set_color(to_skia_color(col));
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+fn build_rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let rad = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    if rad < 0.5 {
+        return Rect::from_xywh(x, y, w, h).map(PathBuilder::from_rect);
+    }
+    let k = 0.55228475 * rad;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + rad, y);
+    pb.line_to(x + w - rad, y);
+    pb.cubic_to(x + w - rad + k, y, x + w, y + rad - k, x + w, y + rad);
+    pb.line_to(x + w, y + h - rad);
+    pb.cubic_to(x + w, y + h - rad + k, x + w - rad + k, y + h, x + w - rad, y + h);
+    pb.line_to(x + rad, y + h);
+    pb.cubic_to(x + rad - k, y + h, x, y + h - rad + k, x, y + h - rad);
+    pb.line_to(x, y + rad);
+    pb.cubic_to(x, y + rad - k, x + rad - k, y, x + rad, y);
+    pb.close();
+    pb.finish()
+}
+
+fn fill_rounded_rect(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    col: RgbaColor,
+) {
+    if col.a == 0 {
+        return;
+    }
+    if let Some(path) = build_rounded_rect_path(x, y, w, h, r) {
+        let mut paint = Paint::default();
+        paint.set_color(to_skia_color(col));
+        paint.anti_alias = true;
+        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+fn stroke_rounded_rect(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    width: f32,
+    col: RgbaColor,
+) {
+    if col.a == 0 {
+        return;
+    }
+    if let Some(path) = build_rounded_rect_path(x, y, w, h, r) {
+        let mut paint = Paint::default();
+        paint.set_color(to_skia_color(col));
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+fn draw_line(
+    pixmap: &mut Pixmap,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    width: f32,
+    col: RgbaColor,
+) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0, y0);
+    pb.line_to(x1, y1);
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(to_skia_color(col));
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn radial_layout_center_and_edges_stay_on_screen_and_hit_test() {
+        let cases = [
+            (848.0, 600.0, true),   // 屏幕中心 -> 360°
+            (1660.0, 600.0, false), // 右边缘 -> 向左半圆 180°
+            (32.0, 600.0, false),   // 左边缘 -> 向右半圆 180°
+            (1660.0, 48.0, false),  // 右上角 -> 左下象限 90°
+        ];
+
+        for (bx, by, expect_full) in cases {
+            let layout = RadialLayout::compute(bx, by, 1696, 1200, 36.0, 136.0, 6);
+            assert_eq!(layout.full_circle, expect_full);
+            assert!(layout.surf_x >= 0);
+            assert!(layout.surf_y >= 0);
+            assert!(layout.surf_x + layout.surf_w as i32 <= 1696);
+            assert!(layout.surf_y + layout.surf_h as i32 <= 1200);
+            assert_eq!(layout.hit_test_global(bx, by, true), RadialHit::Center);
+
+            for idx in 0..6 {
+                let (a0, a1) = layout.sector_angles(idx);
+                let mid = (a0 + a1) * 0.5;
+                let r = 86.0;
+                let gx = bx + r * mid.cos();
+                let gy = by + r * mid.sin();
+                // 确认每个扇区中心点均落在屏幕可见范围内并准确命中自身扇区
+                assert!(gx >= 0.0 && gx <= 1696.0, "gx out of bounds: {}", gx);
+                assert!(gy >= 0.0 && gy <= 1200.0, "gy out of bounds: {}", gy);
+                assert_eq!(
+                    layout.hit_test_global(gx, gy, true),
+                    RadialHit::Sector(idx)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trackpad_zones_hit_test_distinct_regions() {
+        let cfg = TrackpadConfig::default();
+        let z = TrackpadZones::compute(&cfg);
+        assert_eq!(z.hit_test(60.0, 15.0), TrackpadHit::HeaderDrag);
+        assert_eq!(
+            z.hit_test(z.close_btn.0 + 10.0, z.close_btn.1 + 10.0),
+            TrackpadHit::CloseBtn
+        );
+        assert_eq!(
+            z.hit_test(z.pad_rect.0 + 40.0, z.pad_rect.1 + 40.0),
+            TrackpadHit::MainPad
+        );
+        assert_eq!(
+            z.hit_test(z.scroll_rect.0 + 10.0, z.scroll_rect.1 + 40.0),
+            TrackpadHit::ScrollStrip
+        );
+        assert_eq!(
+            z.hit_test(z.btn_left.0 + 20.0, z.btn_left.1 + 20.0),
+            TrackpadHit::BtnLeft
+        );
+        assert_eq!(
+            z.hit_test(z.btn_drag.0 + 20.0, z.btn_drag.1 + 20.0),
+            TrackpadHit::BtnDragLock
+        );
+        assert_eq!(
+            z.hit_test(z.btn_right.0 + 20.0, z.btn_right.1 + 20.0),
+            TrackpadHit::BtnRight
+        );
+    }
+}
