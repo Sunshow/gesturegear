@@ -3,12 +3,16 @@ use wayland_client::Connection;
 
 use crate::input::{
     active_window_is_terminal, hypr_request, VirtualInputEngine, BTN_MIDDLE, BTN_RIGHT, KEY_A,
-    KEY_BACKSPACE, KEY_C, KEY_DELETE, KEY_DOWN, KEY_ENTER, KEY_ESC, KEY_LEFT, KEY_RIGHT, KEY_S,
-    KEY_SPACE, KEY_TAB, KEY_UP, KEY_V, KEY_X, KEY_Y, KEY_Z, MOD_ALT, MOD_CTRL, MOD_SHIFT,
+    KEY_APOSTROPHE, KEY_BACKSLASH, KEY_BACKSPACE, KEY_C, KEY_COMMA, KEY_DELETE, KEY_DOT, KEY_DOWN,
+    KEY_END, KEY_ENTER, KEY_EQUAL, KEY_ESC, KEY_F, KEY_F1, KEY_F10, KEY_F11, KEY_F12, KEY_F2,
+    KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_GRAVE, KEY_HOME, KEY_INSERT,
+    KEY_LEFT, KEY_LEFTBRACE, KEY_MINUS, KEY_PAGEDOWN, KEY_PAGEUP, KEY_PAUSE, KEY_RIGHT,
+    KEY_RIGHTBRACE, KEY_S, KEY_SCROLLLOCK, KEY_SEMICOLON, KEY_SLASH, KEY_SPACE, KEY_SYSRQ,
+    KEY_T, KEY_TAB, KEY_UP, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z, MOD_ALT, MOD_CTRL, MOD_SHIFT,
     MOD_SUPER,
 };
 
-/// 执行环形轮盘菜单配置的动作
+/// 执行环形轮盘菜单或虚拟键盘快捷键栏配置的动作
 pub fn execute_action(action_spec: &str, engine: &mut VirtualInputEngine, conn: &Connection) {
     let spec = action_spec.trim();
     match spec {
@@ -45,6 +49,23 @@ pub fn execute_action(action_spec: &str, engine: &mut VirtualInputEngine, conn: 
         "save" => {
             engine.send_key_chord(conn, MOD_CTRL, KEY_S);
         }
+        "find" => {
+            engine.send_key_chord(conn, MOD_CTRL, KEY_F);
+        }
+        "new_tab" => {
+            if active_window_is_terminal() {
+                engine.send_key_chord(conn, MOD_CTRL | MOD_SHIFT, KEY_T);
+            } else {
+                engine.send_key_chord(conn, MOD_CTRL, KEY_T);
+            }
+        }
+        "close_tab" => {
+            if active_window_is_terminal() {
+                engine.send_key_chord(conn, MOD_CTRL | MOD_SHIFT, KEY_W);
+            } else {
+                engine.send_key_chord(conn, MOD_CTRL, KEY_W);
+            }
+        }
         "right_click" => {
             engine.click_button(BTN_RIGHT);
         }
@@ -78,7 +99,7 @@ pub fn execute_action(action_spec: &str, engine: &mut VirtualInputEngine, conn: 
     }
 }
 
-fn parse_key_chord(spec: &str) -> Option<(u32, u32)> {
+pub fn parse_key_chord(spec: &str) -> Option<(u32, u32)> {
     let mut mods = 0u32;
     let mut key: Option<u32> = None;
 
@@ -89,27 +110,48 @@ fn parse_key_chord(spec: &str) -> Option<(u32, u32)> {
             "SHIFT" => mods |= MOD_SHIFT,
             "ALT" => mods |= MOD_ALT,
             "SUPER" | "WIN" | "META" => mods |= MOD_SUPER,
-            "A" => key = Some(KEY_A),
-            "C" => key = Some(KEY_C),
-            "D" => key = Some(crate::input::KEY_D),
-            "F" => key = Some(crate::input::KEY_F),
-            "S" => key = Some(KEY_S),
-            "V" => key = Some(KEY_V),
-            "X" => key = Some(KEY_X),
-            "Y" => key = Some(KEY_Y),
-            "Z" => key = Some(KEY_Z),
             "ESC" | "ESCAPE" => key = Some(KEY_ESC),
+            "F1" => key = Some(KEY_F1),
+            "F2" => key = Some(KEY_F2),
+            "F3" => key = Some(KEY_F3),
+            "F4" => key = Some(KEY_F4),
+            "F5" => key = Some(KEY_F5),
+            "F6" => key = Some(KEY_F6),
+            "F7" => key = Some(KEY_F7),
+            "F8" => key = Some(KEY_F8),
+            "F9" => key = Some(KEY_F9),
+            "F10" => key = Some(KEY_F10),
+            "F11" => key = Some(KEY_F11),
+            "F12" => key = Some(KEY_F12),
+            "PRTSC" | "PRINT" | "SYSRQ" => key = Some(KEY_SYSRQ),
+            "SCRLK" | "SCROLLLOCK" => key = Some(KEY_SCROLLLOCK),
+            "PAUSE" => key = Some(KEY_PAUSE),
             "TAB" => key = Some(KEY_TAB),
             "ENTER" | "RETURN" => key = Some(KEY_ENTER),
             "SPACE" => key = Some(KEY_SPACE),
             "BACKSPACE" | "BKSP" => key = Some(KEY_BACKSPACE),
+            "INSERT" | "INS" => key = Some(KEY_INSERT),
             "DELETE" | "DEL" => key = Some(KEY_DELETE),
+            "HOME" => key = Some(KEY_HOME),
+            "END" => key = Some(KEY_END),
+            "PAGEUP" | "PGUP" => key = Some(KEY_PAGEUP),
+            "PAGEDOWN" | "PGDN" => key = Some(KEY_PAGEDOWN),
             "UP" => key = Some(KEY_UP),
             "DOWN" => key = Some(KEY_DOWN),
             "LEFT" => key = Some(KEY_LEFT),
             "RIGHT" => key = Some(KEY_RIGHT),
+            "MINUS" | "-" => key = Some(KEY_MINUS),
+            "EQUAL" | "=" => key = Some(KEY_EQUAL),
+            "GRAVE" | "`" => key = Some(KEY_GRAVE),
+            "LEFTBRACE" | "[" => key = Some(KEY_LEFTBRACE),
+            "RIGHTBRACE" | "]" => key = Some(KEY_RIGHTBRACE),
+            "BACKSLASH" | "\\" => key = Some(KEY_BACKSLASH),
+            "SEMICOLON" | ";" => key = Some(KEY_SEMICOLON),
+            "APOSTROPHE" | "'" => key = Some(KEY_APOSTROPHE),
+            "COMMA" | "," => key = Some(KEY_COMMA),
+            "DOT" | "PERIOD" | "." => key = Some(KEY_DOT),
+            "SLASH" | "/" => key = Some(KEY_SLASH),
             _ => {
-                // 单字母 a-z 兜底映射
                 if token.len() == 1 {
                     key = single_letter_keycode(token.as_bytes()[0]);
                 }
@@ -152,4 +194,21 @@ fn single_letter_keycode(ch: u8) -> Option<u32> {
         _ => return None,
     };
     Some(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_key_chord_supports_tkl_keys_and_modifiers() {
+        assert_eq!(
+            parse_key_chord("CTRL+SHIFT+T"),
+            Some((MOD_CTRL | MOD_SHIFT, KEY_T))
+        );
+        assert_eq!(parse_key_chord("ALT+F4"), Some((MOD_ALT, KEY_F4)));
+        assert_eq!(parse_key_chord("SUPER+1"), Some((MOD_SUPER, 2)));
+        assert_eq!(parse_key_chord("CTRL+/"), Some((MOD_CTRL, KEY_SLASH)));
+        assert_eq!(parse_key_chord("PGUP"), Some((0, KEY_PAGEUP)));
+    }
 }

@@ -5,7 +5,7 @@ edition = "2021"
 authors = ["Sunshow <sunshow@gmail.com>"]
 license = "MIT"
 repository = "https://github.com/Sunshow/gesturegear"
-description = "Wayland/Hyprland touchscreen floating ball with radial quick-action wheel and floating virtual trackpad"
+description = "Wayland/Hyprland touchscreen floating ball with radial quick-action wheel, floating virtual trackpad, and scalable 87-key virtual keyboard"
 
 [dependencies]
 wayland-client = "0.31"

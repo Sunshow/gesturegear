@@ -10,7 +10,11 @@ use tiny_skia::{
     Transform,
 };
 
-use crate::config::{RadialItemConfig, ResolvedPalette, RgbaColor, TrackpadConfig};
+use crate::config::{
+    RadialItemConfig, ResolvedPalette, RgbaColor, ShortcutItemConfig, TrackpadConfig,
+};
+use crate::input::KEY_SPACE;
+use crate::keyboard::{KeyKind, KeyboardLayout, ModifierBank, StickyState, KEYS_87};
 use crate::modes::ModeId;
 
 pub struct FontRenderer {
@@ -62,6 +66,49 @@ impl FontRenderer {
 
         eprintln!("[gesturegear] 警告: 未找到中文字体，轮盘标签可能无法渲染文本");
         Self { font: None }
+    }
+
+    pub fn measure_text_width(&self, text: &str, px_size: f32) -> f32 {
+        let Some(font) = &self.font else {
+            return 0.0;
+        };
+        let scaled = font.as_scaled(PxScale::from(px_size));
+        let mut pen_x = 0.0f32;
+        let mut prev_glyph = None;
+        for ch in text.chars() {
+            let gid = scaled.glyph_id(ch);
+            if let Some(prev) = prev_glyph {
+                pen_x += scaled.kern(prev, gid);
+            }
+            pen_x += scaled.h_advance(gid);
+            prev_glyph = Some(gid);
+        }
+        pen_x
+    }
+
+    /// 居中绘制文本，当文本宽度超过 max_width_px 时自动等比缩小字号以适配窄键帽与缩放态
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_fitted(
+        &self,
+        pixmap: &mut PixmapMut,
+        text: &str,
+        cx: f32,
+        cy: f32,
+        px_size: f32,
+        max_width_px: f32,
+        color: RgbaColor,
+    ) {
+        if text.is_empty() || color.a == 0 {
+            return;
+        }
+        let mut final_px = px_size;
+        if max_width_px > 4.0 {
+            let w = self.measure_text_width(text, px_size);
+            if w > max_width_px {
+                final_px = (px_size * (max_width_px / w)).max(6.5);
+            }
+        }
+        self.draw_centered_text(pixmap, text, cx, cy, final_px, color);
     }
 
     /// 在物理像素坐标系 (cx, cy) 居中绘制抗锯齿文本
@@ -202,8 +249,8 @@ pub fn draw_ball(
     let base_bg = palette.bg.scale_alpha(opacity);
     fill_circle(pixmap, cx, cy, r, base_bg);
 
-    // 外圈边框（鼠标形态或按住时使用高亮色）
-    let ring_color = if mode == ModeId::Mouse || pressed {
+    // 外圈边框（鼠标/键盘展开态或按住时使用高亮色）
+    let ring_color = if mode != ModeId::Ball || pressed {
         palette.accent.scale_alpha(opacity)
     } else {
         palette.fg.with_alpha(130).scale_alpha(opacity)
@@ -271,19 +318,50 @@ pub fn draw_ball(
             }
         }
         ModeId::Keyboard => {
-            // 二期预留键盘图标矢量轮廓
-            let kw = r * 1.05;
-            let kh = r * 0.68;
+            // 清晰矢量键盘图标（键帽矩阵 + 空格横条 + 激活修饰键指示点）
+            let icon_col = if drag_locked {
+                palette.accent.scale_alpha(opacity)
+            } else {
+                palette.fg.scale_alpha(opacity)
+            };
+            let kw = r * 1.14;
+            let kh = r * 0.76;
             stroke_rounded_rect(
                 pixmap,
                 cx - kw * 0.5,
                 cy - kh * 0.5,
                 kw,
                 kh,
-                4.0 * scale,
+                3.8 * scale,
                 2.0 * scale,
-                palette.fg.scale_alpha(opacity),
+                icon_col,
             );
+            let dot_r = 1.25 * scale;
+            for row in 0..2 {
+                let dy = cy - kh * 0.21 + (row as f32) * kh * 0.26;
+                for col in 0..4 {
+                    let dx = cx - kw * 0.29 + (col as f32) * (kw * 0.193);
+                    fill_circle(pixmap, dx, dy, dot_r, icon_col);
+                }
+            }
+            draw_line(
+                pixmap,
+                cx - kw * 0.22,
+                cy + kh * 0.27,
+                cx + kw * 0.22,
+                cy + kh * 0.27,
+                1.8 * scale,
+                palette.accent.scale_alpha(opacity),
+            );
+            if drag_locked {
+                fill_circle(
+                    pixmap,
+                    cx + r * 0.52,
+                    cy - r * 0.52,
+                    4.2 * scale,
+                    palette.accent,
+                );
+            }
         }
     }
 }
@@ -898,6 +976,456 @@ fn draw_button(
     );
 }
 
+/// 渲染悬浮可缩放 87 键虚拟键盘（含顶部常用快捷键栏、粘滞修饰键指示与右下角无级缩放手柄）
+#[allow(clippy::too_many_arguments)]
+pub fn draw_keyboard(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    layout: &KeyboardLayout,
+    shortcuts: &[ShortcutItemConfig],
+    pressed_keys: &[bool; 87],
+    flashing_shortcut: Option<usize>,
+    modifiers: &ModifierBank,
+    resizing: bool,
+    palette: &ResolvedPalette,
+    font: &FontRenderer,
+) {
+    pixmap.fill(Color::TRANSPARENT);
+    let w = (layout.width as f32) * out_scale;
+    let h = (layout.height as f32) * out_scale;
+    let ks = layout.scale * out_scale;
+    let hs = layout.scale.clamp(0.82, 1.28) * out_scale;
+
+    // 1. 外层圆角悬浮卡片背景与高亮边框
+    let card_r = (15.0 * layout.scale.clamp(0.75, 1.25)) * out_scale;
+    fill_rounded_rect(
+        pixmap,
+        1.0 * out_scale,
+        1.0 * out_scale,
+        w - 2.0 * out_scale,
+        h - 2.0 * out_scale,
+        card_r,
+        palette.bg,
+    );
+    let border_col = if resizing || modifiers.has_any_active() {
+        palette.accent
+    } else {
+        palette.accent.with_alpha(150)
+    };
+    stroke_rounded_rect(
+        pixmap,
+        1.5 * out_scale,
+        1.5 * out_scale,
+        w - 3.0 * out_scale,
+        h - 3.0 * out_scale,
+        card_r,
+        1.8 * out_scale,
+        border_col,
+    );
+
+    // 2. 顶部拖动手柄栏与缩放控制按钮
+    let header_h = (layout.header_h as f32) * out_scale;
+    let grip_x = 12.0 * hs;
+    let grip_w = 24.0 * hs;
+    fill_rounded_rect(
+        pixmap,
+        grip_x,
+        header_h * 0.5 - 2.0 * out_scale,
+        grip_w,
+        4.0 * out_scale,
+        2.0 * out_scale,
+        palette.fg.with_alpha(115),
+    );
+
+    let mod_summary = modifiers.active_summary();
+    let title = if mod_summary.is_empty() {
+        "虚拟键盘 · 87键".to_string()
+    } else {
+        format!("虚拟键盘 · [{}]", mod_summary)
+    };
+    let title_col = if mod_summary.is_empty() {
+        palette.fg.with_alpha(230)
+    } else {
+        palette.accent
+    };
+
+    let right_controls_x = layout
+        .switch_mouse_btn
+        .unwrap_or(layout.zoom_out_btn)
+        .0 as f32
+        * out_scale;
+    let title_left = grip_x + grip_w + 10.0 * out_scale;
+    let title_max_w = (right_controls_x - 8.0 * out_scale - title_left).max(40.0);
+    let title_cx = title_left + title_max_w * 0.5;
+    font.draw_text_fitted(
+        &mut pixmap.as_mut(),
+        &title,
+        title_cx,
+        header_h * 0.52,
+        12.6 * hs,
+        title_max_w,
+        title_col,
+    );
+
+    if let Some(sw_rect) = layout.switch_mouse_btn {
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs,
+            sw_rect,
+            "触控板",
+            11.0 * hs,
+            false,
+            palette,
+            font,
+        );
+    }
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs,
+        layout.zoom_out_btn,
+        "−",
+        15.0 * hs,
+        false,
+        palette,
+        font,
+    );
+    let pct_label = format!("{}%", (layout.scale * 100.0).round() as i32);
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs,
+        layout.zoom_reset_btn,
+        &pct_label,
+        11.2 * hs,
+        resizing,
+        palette,
+        font,
+    );
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs,
+        layout.zoom_in_btn,
+        "+",
+        15.0 * hs,
+        false,
+        palette,
+        font,
+    );
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs,
+        layout.close_btn,
+        "×",
+        16.5 * hs,
+        false,
+        palette,
+        font,
+    );
+
+    // 3. 常用快捷键栏
+    let sc_font_px = 11.4 * layout.scale.clamp(0.70, 1.42) * out_scale;
+    for (idx, &rect) in layout.shortcut_rects.iter().enumerate() {
+        let Some(sc) = shortcuts.get(idx) else {
+            continue;
+        };
+        let (sx, sy, sw, sh) = scale_rect(rect, out_scale);
+        let active = flashing_shortcut == Some(idx);
+        let pill_r = (7.0 * layout.scale.clamp(0.72, 1.35)) * out_scale;
+        let bg = if active {
+            palette.accent.with_alpha(242)
+        } else {
+            RgbaColor::new(palette.accent.r, palette.accent.g, palette.accent.b, 26)
+        };
+        let border = if active {
+            palette.fg.with_alpha(235)
+        } else {
+            palette.accent.with_alpha(105)
+        };
+        let fg = if active {
+            palette.bg.with_alpha(255)
+        } else {
+            palette.fg.with_alpha(242)
+        };
+        fill_rounded_rect(pixmap, sx, sy, sw, sh, pill_r, bg);
+        stroke_rounded_rect(pixmap, sx, sy, sw, sh, pill_r, 1.15 * out_scale, border);
+        font.draw_text_fitted(
+            &mut pixmap.as_mut(),
+            &sc.label,
+            sx + sw * 0.5,
+            sy + sh * 0.51,
+            sc_font_px,
+            sw - 8.0 * out_scale,
+            fg,
+        );
+    }
+
+    // 4. 完整 87 键 TKL 键帽区
+    let shift_active = modifiers.is_shift_active();
+    let caps_on = modifiers.caps_locked;
+    let upper_alpha = shift_active ^ caps_on;
+    let key_r = (6.0 * layout.scale.clamp(0.70, 1.35)) * out_scale;
+
+    for (idx, spec) in KEYS_87.iter().enumerate() {
+        let (kx, ky, kw, kh) = scale_rect(layout.key_rects[idx], out_scale);
+        let is_pressed = pressed_keys[idx];
+
+        let (mod_held, mod_sticky) = match spec.kind {
+            KeyKind::Modifier(mk) => modifiers.visual_state(mk),
+            _ => (false, StickyState::Off),
+        };
+        let is_locked = mod_sticky == StickyState::Locked
+            || (matches!(spec.kind, KeyKind::CapsLock) && caps_on);
+        let is_oneshot = mod_held || mod_sticky == StickyState::OneShot;
+
+        let (fill_col, stroke_col, stroke_w, primary_fg) = if is_pressed || is_locked {
+            (
+                palette.accent.with_alpha(240),
+                palette.fg.with_alpha(225),
+                1.4 * out_scale,
+                palette.bg.with_alpha(255),
+            )
+        } else if is_oneshot {
+            (
+                palette.accent.with_alpha(72),
+                palette.accent.with_alpha(245),
+                1.7 * out_scale,
+                palette.accent.with_alpha(255),
+            )
+        } else {
+            let is_alpha_block = matches!(spec.kind, KeyKind::Alpha(_) | KeyKind::Dual)
+                || spec.keycode == KEY_SPACE;
+            let bg_alpha = if is_alpha_block { 31 } else { 18 };
+            let bd_alpha = if is_alpha_block { 68 } else { 52 };
+            (
+                RgbaColor::new(palette.fg.r, palette.fg.g, palette.fg.b, bg_alpha),
+                palette.fg.with_alpha(bd_alpha),
+                1.05 * out_scale,
+                palette.fg.with_alpha(242),
+            )
+        };
+
+        fill_rounded_rect(pixmap, kx, ky, kw, kh, key_r, fill_col);
+        stroke_rounded_rect(pixmap, kx, ky, kw, kh, key_r, stroke_w, stroke_col);
+
+        // 非按下态键帽底部微高光立体边缘
+        if !is_pressed && !is_locked {
+            draw_line(
+                pixmap,
+                kx + key_r * 0.75,
+                ky + kh - 1.1 * out_scale,
+                kx + kw - key_r * 0.75,
+                ky + kh - 1.1 * out_scale,
+                1.0 * out_scale,
+                palette.fg.with_alpha(24),
+            );
+        }
+
+        // CapsLock / 修饰键锁定与粘滞指示灯圆点
+        if is_locked || is_oneshot {
+            let led_col = if is_pressed || is_locked {
+                palette.bg.with_alpha(235)
+            } else {
+                palette.accent
+            };
+            let led_r = (2.3 * layout.scale.clamp(0.75, 1.30)) * out_scale;
+            fill_circle(
+                pixmap,
+                kx + kw - 5.5 * ks.max(out_scale * 0.75),
+                ky + 5.5 * ks.max(out_scale * 0.75),
+                led_r,
+                led_col,
+            );
+        }
+
+        // 绘制键帽字符标签
+        match spec.kind {
+            KeyKind::Alpha(ch) => {
+                let disp = if upper_alpha {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch
+                };
+                let mut buf = [0u8; 4];
+                let s_label = disp.encode_utf8(&mut buf);
+                font.draw_text_fitted(
+                    &mut pixmap.as_mut(),
+                    s_label,
+                    kx + kw * 0.5,
+                    ky + kh * 0.50,
+                    14.5 * ks,
+                    kw * 0.84,
+                    primary_fg,
+                );
+                // F 与 J 盲打定位凸起短横线
+                if ch == 'f' || ch == 'j' {
+                    let bar_w = 7.0 * ks;
+                    let bar_y = ky + kh - 4.2 * ks.max(out_scale * 0.75);
+                    let bar_col = if is_pressed {
+                        palette.bg.with_alpha(200)
+                    } else {
+                        palette.accent.with_alpha(185)
+                    };
+                    draw_line(
+                        pixmap,
+                        kx + kw * 0.5 - bar_w * 0.5,
+                        bar_y,
+                        kx + kw * 0.5 + bar_w * 0.5,
+                        bar_y,
+                        1.5 * out_scale,
+                        bar_col,
+                    );
+                }
+            }
+            KeyKind::Dual => {
+                let top_sym = spec.secondary.unwrap_or("");
+                let (top_col, bot_col) = if is_pressed {
+                    (palette.bg.with_alpha(230), palette.bg.with_alpha(255))
+                } else if shift_active {
+                    (palette.accent.with_alpha(250), palette.fg.with_alpha(125))
+                } else {
+                    (palette.fg.with_alpha(135), palette.fg.with_alpha(245))
+                };
+                font.draw_text_fitted(
+                    &mut pixmap.as_mut(),
+                    top_sym,
+                    kx + kw * 0.5,
+                    ky + kh * 0.29,
+                    10.2 * ks,
+                    kw * 0.82,
+                    top_col,
+                );
+                font.draw_text_fitted(
+                    &mut pixmap.as_mut(),
+                    spec.primary,
+                    kx + kw * 0.5,
+                    ky + kh * 0.69,
+                    12.6 * ks,
+                    kw * 0.82,
+                    bot_col,
+                );
+            }
+            KeyKind::Function => {
+                font.draw_text_fitted(
+                    &mut pixmap.as_mut(),
+                    spec.primary,
+                    kx + kw * 0.5,
+                    ky + kh * 0.51,
+                    10.6 * ks,
+                    kw - 5.0 * out_scale,
+                    primary_fg,
+                );
+            }
+            KeyKind::Action | KeyKind::Modifier(_) | KeyKind::CapsLock => {
+                if spec.keycode == KEY_SPACE {
+                    let sp_col = if is_pressed {
+                        palette.bg.with_alpha(230)
+                    } else {
+                        palette.fg.with_alpha(120)
+                    };
+                    let bar_w = (kw * 0.22).max(24.0 * out_scale);
+                    draw_line(
+                        pixmap,
+                        kx + kw * 0.5 - bar_w * 0.5,
+                        ky + kh * 0.54,
+                        kx + kw * 0.5 + bar_w * 0.5,
+                        ky + kh * 0.54,
+                        2.0 * out_scale,
+                        sp_col,
+                    );
+                } else {
+                    let is_arrow = matches!(spec.primary, "↑" | "↓" | "←" | "→");
+                    let base_px = if is_arrow { 14.2 * ks } else { 11.4 * ks };
+                    font.draw_text_fitted(
+                        &mut pixmap.as_mut(),
+                        spec.primary,
+                        kx + kw * 0.5,
+                        ky + kh * 0.51,
+                        base_px,
+                        kw - 6.0 * out_scale,
+                        primary_fg,
+                    );
+                }
+            }
+        }
+    }
+
+    // 5. 右下角拖拽无级缩放斜纹抓手 ◢
+    let grip_col = if resizing {
+        palette.accent
+    } else {
+        palette.fg.with_alpha(135)
+    };
+    for i in 0..3 {
+        let span = (5.0 + (i as f32) * 4.2) * out_scale;
+        let margin = 4.2 * out_scale;
+        draw_line(
+            pixmap,
+            w - margin,
+            h - margin - span,
+            w - margin - span,
+            h - margin,
+            1.5 * out_scale,
+            grip_col,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_header_chip(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    hs: f32,
+    rect: (f64, f64, f64, f64),
+    label: &str,
+    font_px: f32,
+    active: bool,
+    palette: &ResolvedPalette,
+    font: &FontRenderer,
+) {
+    let (bx, by, bw, bh) = scale_rect(rect, out_scale);
+    let pad = 1.5 * out_scale;
+    let rx = bx + pad;
+    let ry = by + pad;
+    let rw = (bw - pad * 2.0).max(8.0);
+    let rh = (bh - pad * 2.0).max(8.0);
+    let bg = if active {
+        palette.accent.with_alpha(232)
+    } else {
+        palette.fg.with_alpha(28)
+    };
+    let fg = if active {
+        palette.bg.with_alpha(255)
+    } else {
+        palette.fg.with_alpha(228)
+    };
+    fill_rounded_rect(pixmap, rx, ry, rw, rh, 6.5 * hs, bg);
+    if active {
+        stroke_rounded_rect(
+            pixmap,
+            rx,
+            ry,
+            rw,
+            rh,
+            6.5 * hs,
+            1.1 * out_scale,
+            palette.fg.with_alpha(210),
+        );
+    }
+    font.draw_text_fitted(
+        &mut pixmap.as_mut(),
+        label,
+        rx + rw * 0.5,
+        ry + rh * 0.51,
+        font_px,
+        rw - 4.0 * out_scale,
+        fg,
+    );
+}
+
 fn scale_rect(r: (f64, f64, f64, f64), scale: f32) -> (f32, f32, f32, f32) {
     (
         (r.0 as f32) * scale,
@@ -1097,5 +1625,40 @@ mod tests {
             z.hit_test(z.btn_right.0 + 20.0, z.btn_right.1 + 20.0),
             TrackpadHit::BtnRight
         );
+    }
+
+    #[test]
+    fn draw_keyboard_renders_all_87_keys_and_shortcuts_without_panic() {
+        use crate::config::AppConfig;
+        use crate::keyboard::ModKind;
+
+        let cfg = AppConfig::default();
+        let palette = cfg.resolve_palette();
+        let font = FontRenderer::load_system_cjk();
+        let layout = KeyboardLayout::compute(1.0, cfg.keyboard.shortcuts.len(), true);
+        let mut pixmap = Pixmap::new(layout.width * 2, layout.height * 2).unwrap();
+        let mut pressed = [false; 87];
+        pressed[0] = true;
+        pressed[53] = true; // 'f'
+        pressed[82] = true; // Space
+        let mut mods = ModifierBank::default();
+        mods.on_mod_press(ModKind::Ctrl);
+        mods.toggle_caps_lock();
+
+        draw_keyboard(
+            &mut pixmap,
+            2.0,
+            &layout,
+            &cfg.keyboard.shortcuts,
+            &pressed,
+            Some(0),
+            &mods,
+            true,
+            &palette,
+            &font,
+        );
+
+        // 确认非全透明渲染输出
+        assert!(pixmap.data().chunks_exact(4).any(|px| px[3] > 0));
     }
 }

@@ -2,6 +2,7 @@ mod action;
 mod app;
 mod config;
 mod input;
+mod keyboard;
 mod modes;
 mod render;
 
@@ -35,12 +36,12 @@ fn install_signal_handlers() {
 
 fn print_help() {
     println!(
-        "gesturegear - Wayland / Hyprland 触屏悬浮球与虚拟鼠标工具\n\n\
+        "gesturegear - Wayland / Hyprland 触屏悬浮球、虚拟触控板与虚拟 87 键键盘工具\n\n\
          用法:\n\
            gesturegear [选项]\n\n\
          选项:\n\
            -c, --config <PATH>   指定自定义配置文件路径 (默认: ~/.config/gesturegear/config.toml)\n\
-           --reset-pos           重置悬浮球和虚拟触控板的保存位置\n\
+           --reset-pos           重置悬浮球、虚拟触控板和虚拟键盘的保存位置及缩放比例\n\
            -h, --help            显示帮助信息"
     );
 }

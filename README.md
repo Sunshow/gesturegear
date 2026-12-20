@@ -4,7 +4,7 @@
 
 # GestureGear
 
-**专为 Wayland / Hyprland 触屏平板打造的原生桌面悬浮球、环形快捷轮盘与虚拟触控板**
+**专为 Wayland / Hyprland 触屏平板打造的原生桌面悬浮球、环形快捷轮盘、虚拟触控板与可缩放 87 键虚拟键盘**
 
 纯 **Rust** 单二进制构建，直接基于 Wayland 原生协议（`zwlr_layer_shell_v1` · `zwlr_virtual_pointer_v1` · `zwp_virtual_keyboard_v1`）。<br/>**无需 root 或 `/dev/uinput` 权限，全局置顶且绝不抢占原窗口焦点**，让脱离物理键鼠的 Linux 平板也能从容框选、悬停、复制与粘贴。
 
@@ -57,7 +57,7 @@
 
 - **120Hz 零抖动自由拖放与近边自动吸附**：基于 Hyprland 触控原点精准追踪触点，手指按住即可丝滑拖动并停放在屏幕中间任意顺手位置（在屏幕内侧可完整展开 `360°` 环形轮盘）；仅当拖到靠近屏幕边缘（默认 `42px` 内）松手时自动贴边吸附，坐标持久化保存至 `~/.local/state/gesturegear/state.toml`。
 - **闲置自动半透明 & 主题自适应**：无操作 3 秒后自动柔化为半透明状态，不遮挡阅读；触碰即刻恢复高亮。默认自动提取 `~/.config/waybar/style.css` 的桌面主题色，与你的 Hyprland 视觉风格浑然一体。
-- **单击循环切换形态**：点击悬浮球即可在启用形态间循环切换——一期内置 **`仅悬浮球 ⇄ 悬浮虚拟触控板（鼠标态）`**，并在架构上预留了 `Keyboard` 等后续形态扩展槽位。
+- **单击循环切换形态**：点击悬浮球即可在启用形态间循环切换——内置 **`仅悬浮球 ⇄ 悬浮虚拟触控板（鼠标态） ⇄ 可缩放 87 键虚拟键盘（键盘态）`**。
 
 ---
 
@@ -94,6 +94,21 @@
 
 ---
 
+### 4. 可缩放完整 87 键虚拟键盘 & 常用快捷键栏（键盘形态）
+
+再次点击悬浮球切入**键盘形态**，展开完整标准 **ANSI 87 键（TKL）** 悬浮软键盘，同样保持 `KeyboardInteractivity::None` **全程零焦点抢占**，终端选区与输入框光标绝不丢失：
+
+- **标准完整 87 键物理分区**：完整涵盖顶部 **`Esc` + `F1 ~ F12` + `PrtSc / ScrLk / Pause`**、主字母数字双字符键区、**`Ins / Home / PgUp / Del / End / PgDn`** 六键编辑区、独立倒 T 型**方向键区**，以及左右 **`Ctrl / Super / Alt / Shift / Caps / Menu`**（含 `F / J` 定位横条与双色调机械键帽视觉）。
+- **顶部常用快捷键栏**：内置 **`复制 ^C`、`粘贴 ^V`、`剪切 ^X`、`全选 ^A`、`撤销 ^Z`、`重做 ^Y`、`保存 ^S`、`查找 ^F`、`新页 ^T`、`关页 ^W`** 一键直达（其中复制、粘贴、重做、新建/关闭标签均智能识别终端窗口自动切换 `Ctrl+Shift+...`），并支持在 `config.toml` 中自由增删改。
+- **无级拖拽缩放 + 快捷步进缩放**：
+  - 按住键盘**右下角斜纹缩放手柄 `◢`** 拖动，即可在 `55% ~ 190%` 之间实时无级缩放（自动贴合当前屏幕边界防溢出）；
+  - 也可点击顶部标题栏 **`[ − ]` / `100%` / `[ + ]`** 按钮按步进缩放或一键复位 `100%`，缩放比例与位置自动持久化至 `state.toml`。
+- **触屏友好的修饰键粘滞 / 双击锁定 / 多指组合 + 长按连发**：
+  - **单指轻点** `Shift / Ctrl / Alt / Super` 进入单次粘滞（输入下一个键后自动解除）；**快速双击**进入持续锁定（键帽右上角亮起锁定指示灯，再点一次解除）；同时也完整支持**双指按住修饰键组合打字**；
+  - 按住字母、数字、`Bksp`、`Space`、`Del` 或方向键自动触发平滑长按连发。
+
+---
+
 <a id="gestures"></a>
 
 ## 👆 手势操作速查
@@ -102,7 +117,7 @@
 
 | 操作手势 | 触发效果 |
 | --- | --- |
-| **单击（短按 `< 320ms`）** | 在已启用的形态间循环切换（默认：`悬浮球态 ⇄ 虚拟触控板态`） |
+| **单击（短按 `< 320ms`）** | 在已启用的形态间循环切换（默认：`悬浮球态 ⇄ 虚拟触控板态 ⇄ 87键虚拟键盘态`） |
 | **按住直接拖动** | 120Hz 实时移动悬浮球位置，松手自动记忆坐标 |
 | **长按（`≥ 320ms`）不松手滑向扇区后松开** | 立即执行对应扇区动作（如 `复制`、`粘贴`、`右键`、`全选`、`剪切`、`撤销`）并收起轮盘 |
 | **长按（`≥ 320ms`）在中心原地松手** | 轮盘保持粘滞展开，点击扇区执行动作，点击中心或外部关闭 |
@@ -117,6 +132,17 @@
 | **主触控区 · 单指双击不松手滑动** | 临时按住鼠标左键拖拽 / 框选文字，松手自动释放 |
 | **右侧独立滚轮条 · 单指上下滑动** | 单手单指平滑滚轮滚动（支持自然滚动方向配置） |
 | **底部 `[左键]` / `[拖选锁定]` / `[右键]`** | 左键点按（支持按住配合另一指滑动） / 切换左键长按拖选锁定 / 右键单击 |
+
+### 悬浮 87 键虚拟键盘手势
+
+| 触控区域 / 手势 | 触发效果 |
+| --- | --- |
+| **顶部标题栏拖动 / `[触控板]` / `[×]`** | 自由移动虚拟键盘位置并自动记忆；一键切回虚拟触控板；点击 **`×`** 收起回悬浮球态 |
+| **顶部 `[−]` / `[100%]` / `[+]`** | 缩小键盘 / 一键恢复默认缩放比例 / 放大键盘（自动记忆缩放倍率） |
+| **右下角斜纹抓手 `◢` 拖动** | `55% ~ 190%` 实时等比无级缩放键盘尺寸 |
+| **常用快捷键栏按钮点击** | 一键执行复制、粘贴、剪切、全选、撤销、重做、保存、查找、新标签、关标签等动作 |
+| **`Shift / Ctrl / Alt / Super` 轻点 / 双击 / 按住** | 轻点单次粘滞 / 快速双击持续锁定 / 双指按住实时组合输入 |
+| **字母、退格、空格、方向键等长按** | 超出初始延迟后自动连续重复输入 |
 
 ---
 
@@ -189,7 +215,7 @@ long_press_ms = 320         # 长按展开环形轮盘的触发毫秒数
 drag_threshold_px = 7.0     # 判定拖动悬浮球的位移阈值
 edge_snap = true            # 靠近屏幕边缘松手时自动贴边吸附（屏幕中间区域自由停放）
 edge_snap_distance_px = 42  # 触发贴边自动吸附的边缘距离阈值（逻辑像素）
-modes = ["ball", "mouse"]   # 点击循环切换的形态（"keyboard" 已预留扩展）
+modes = ["ball", "mouse", "keyboard"] # 点击循环切换的形态
 
 [trackpad]
 width = 376                 # 虚拟触控板宽度（逻辑像素）
@@ -199,6 +225,53 @@ acceleration = 0.65         # 快速滑动时的指针加速系数
 scroll_speed = 1.0          # 滚轮滚动速度倍率
 natural_scroll = true       # 自然滚动方向
 scroll_strip_width = 38.0   # 右侧独立单指滚轮条宽度
+
+[keyboard]
+scale = 1.0                 # 87 键虚拟键盘初始缩放倍率 (0.55 ~ 1.90)
+scale_step = 0.10           # 点击顶部 [-]/[+] 的单步缩放倍率
+repeat_delay_ms = 380       # 长按触发连发的等待毫秒数
+repeat_interval_ms = 55     # 长按连发的触发间隔毫秒数
+
+# 虚拟键盘顶部常用快捷键栏（可自由增删改，留空数组 shortcuts = [] 则隐藏快捷键栏）
+[[keyboard.shortcuts]]
+label = "复制 ^C"
+action = "copy"
+
+[[keyboard.shortcuts]]
+label = "粘贴 ^V"
+action = "paste"
+
+[[keyboard.shortcuts]]
+label = "剪切 ^X"
+action = "cut"
+
+[[keyboard.shortcuts]]
+label = "全选 ^A"
+action = "select_all"
+
+[[keyboard.shortcuts]]
+label = "撤销 ^Z"
+action = "undo"
+
+[[keyboard.shortcuts]]
+label = "重做 ^Y"
+action = "redo"
+
+[[keyboard.shortcuts]]
+label = "保存 ^S"
+action = "save"
+
+[[keyboard.shortcuts]]
+label = "查找 ^F"
+action = "find"
+
+[[keyboard.shortcuts]]
+label = "新页 ^T"
+action = "new_tab"
+
+[[keyboard.shortcuts]]
+label = "关页 ^W"
+action = "close_tab"
 
 [theme]
 auto_waybar_theme = true    # 自动读取 ~/.config/waybar/style.css 主题配色
@@ -245,12 +318,13 @@ action = "undo"
 # action = "close_window"
 ```
 
-### 轮盘支持的 `action` 动作类型
+### 轮盘与键盘快捷键栏支持的 `action` 动作类型
 
 | 动作写法 | 说明 |
 | --- | --- |
 | `copy` / `paste` | 智能识别焦点窗口（终端自动发 `Ctrl+Shift+C/V`，普通应用发 `Ctrl+C/V`） |
-| `cut` / `select_all` / `save` | 发送 `Ctrl+X` / `Ctrl+A` / `Ctrl+S` |
+| `cut` / `select_all` / `save` / `find` | 发送 `Ctrl+X` / `Ctrl+A` / `Ctrl+S` / `Ctrl+F` |
+| `new_tab` / `close_tab` | 智能识别焦点窗口（终端发 `Ctrl+Shift+T/W`，普通应用发 `Ctrl+T/W`） |
 | `undo` / `redo` | 发送 `Ctrl+Z` / 重做（普通窗口 `Ctrl+Shift+Z`，终端 `Ctrl+Y`） |
 | `right_click` / `middle_click` | 在当前鼠标指针位置触发虚拟鼠标右键 / 中键点击 |
 | `close_window` | 通过 Hyprland IPC 关闭当前活动窗口（兼容 0.57+ `hl.dsp.window.close()` 与旧版 `killactive`） |
@@ -269,8 +343,8 @@ A：**完全不需要。** GestureGear 不直接读写底层硬件节点，而�
 **Q：为什么在 GNOME / KDE Plasma 下无法直接运行？**  
 A：GNOME（Mutter）与 KDE（KWin）未完整实现 wlroots 生态的 `zwlr_virtual_pointer_v1` / `zwp_virtual_keyboard_v1` 协议；GestureGear 专门针对 **Hyprland**、Sway 等支持上述协议的 Wayland 合成器优化设计。
 
-**Q：后续计划扩展哪些形态？**  
-A：`src/modes.rs` 中已预留 `ModeId::Keyboard` 等形态循环接口，后续版本计划在点击循环中加入不抢焦点的轻量桌面悬浮软键盘（补齐 `Ctrl` / `Alt` / `Super` / `Esc` / 方向键等平板终端刚需按键）。
+**Q：在虚拟键盘上点击打字或点 `Ctrl+C` 会抢走原窗口焦点、导致刚框选好的文本高亮消失吗？**  
+A：**完全不会。** 虚拟键盘同样运行于 `zwlr_layer_shell_v1` 的 `Overlay` 置顶层并固定 `KeyboardInteractivity::None`，通过 `zwp_virtual_keyboard_v1` 直接注入完整 87 键 XKB 硬件级键码事件，原终端与编辑器的焦点和选区全程保持不变。
 
 ---
 

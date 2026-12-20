@@ -28,10 +28,11 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 use crate::action::execute_action;
 use crate::config::{AppConfig, PersistentState, ResolvedPalette};
 use crate::input::{hypr_ensure_noanim_layer_rule, VirtualInputEngine, BTN_LEFT, BTN_RIGHT};
+use crate::keyboard::{KeyKind, KeyboardHit, KeyboardLayout, ModifierBank, KEYS_87};
 use crate::modes::{ModeCycle, ModeId};
 use crate::render::{
-    copy_pixmap_to_argb8888, draw_ball, draw_radial_menu, draw_trackpad, FontRenderer, RadialHit,
-    RadialLayout, TrackpadHit, TrackpadZones,
+    copy_pixmap_to_argb8888, draw_ball, draw_keyboard, draw_radial_menu, draw_trackpad,
+    FontRenderer, RadialHit, RadialLayout, TrackpadHit, TrackpadZones,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +40,7 @@ pub enum SurfaceRole {
     Ball,
     Radial,
     Trackpad,
+    Keyboard,
 }
 
 #[allow(dead_code)]
@@ -169,6 +171,8 @@ pub struct LayerWindow {
     pub logical_h: u32,
     pub pos: SyncedPos,
     pub configured: bool,
+    pub configure_inflight: bool,
+    pub pending_resize: Option<(u32, u32)>,
     pub needs_redraw: bool,
     slots: [Option<ShmSlot>; 2],
     pixmap: Option<Pixmap>,
@@ -213,6 +217,8 @@ impl LayerWindow {
             logical_h: h,
             pos: SyncedPos::new(x, y),
             configured: false,
+            configure_inflight: false,
+            pending_resize: None,
             needs_redraw: true,
             slots: [None, None],
             pixmap: None,
@@ -230,8 +236,53 @@ impl LayerWindow {
         self.pos.target_y = new_y;
     }
 
+    /// 请求动态缩放与位移同步（严格串行等待合成器 Configure -> ack_configure 后再挂载新尺寸 Buffer）
+    pub fn request_resize_and_move(&mut self, new_w: u32, new_h: u32, new_x: i32, new_y: i32) {
+        self.pos.target_x = new_x;
+        self.pos.target_y = new_y;
+
+        if !self.configure_inflight && new_w == self.logical_w && new_h == self.logical_h {
+            self.pending_resize = None;
+            return;
+        }
+
+        self.pending_resize = Some((new_w, new_h));
+        if !self.configure_inflight {
+            self.configure_inflight = true;
+            self.pos.active_x = self.pos.target_x;
+            self.pos.active_y = self.pos.target_y;
+            self.layer_surface.set_size(new_w, new_h);
+            self.layer_surface
+                .set_margin(self.pos.active_y, 0, 0, self.pos.active_x);
+            self.wl_surface.commit();
+        }
+    }
+
+    /// 在合成器返回 Configure 并完成新 Buffer 提交后，若手指在往返期间继续滑动产生了更新的目标尺寸，则链式发起下一帧缩放
+    pub fn flush_chained_resize_after_configure(&mut self) {
+        if self.configure_inflight {
+            return;
+        }
+        if let Some((pw, ph)) = self.pending_resize {
+            if pw == self.logical_w && ph == self.logical_h {
+                self.pending_resize = None;
+            } else {
+                self.configure_inflight = true;
+                self.pos.active_x = self.pos.target_x;
+                self.pos.active_y = self.pos.target_y;
+                self.layer_surface.set_size(pw, ph);
+                self.layer_surface
+                    .set_margin(self.pos.active_y, 0, 0, self.pos.active_x);
+                self.wl_surface.commit();
+            }
+        }
+    }
+
     /// 在每轮输入事件批次结束时一次性提交最新坐标，零往返阻塞、120Hz 紧贴手指
     pub fn commit_pending_move(&mut self) {
+        if self.configure_inflight {
+            return;
+        }
         if self.pos.active_x == self.pos.target_x && self.pos.active_y == self.pos.target_y {
             return;
         }
@@ -261,7 +312,7 @@ impl LayerWindow {
     ) where
         F: FnOnce(&mut Pixmap, f32),
     {
-        if !self.configured {
+        if !self.configured || self.configure_inflight {
             self.needs_redraw = true;
             return;
         }
@@ -400,6 +451,44 @@ struct TrackpadState {
     touch_indicator: Option<(f32, f32)>,
 }
 
+#[derive(Debug, Clone)]
+struct KeyboardTouchPoint {
+    hit: KeyboardHit,
+    start_lx: f64,
+    start_ly: f64,
+    start_global_x: f64,
+    start_global_y: f64,
+    max_move: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct KeyRepeatState {
+    touch_id: i32,
+    keycode: u32,
+    next_fire_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResizeGrab {
+    orig_win_x: i32,
+    orig_win_y: i32,
+    start_lx: f64,
+    start_ly: f64,
+    start_w: u32,
+    start_h: u32,
+}
+
+struct KeyboardState {
+    window: LayerWindow,
+    layout: KeyboardLayout,
+    modifiers: ModifierBank,
+    touches: HashMap<i32, KeyboardTouchPoint>,
+    header_grab: Option<(i32, i32, f64, f64)>,
+    resize_grab: Option<ResizeGrab>,
+    repeat_state: Option<KeyRepeatState>,
+    shortcut_flash: Option<(usize, Instant)>,
+}
+
 pub struct AppState {
     pub running: bool,
     pub config: AppConfig,
@@ -434,6 +523,7 @@ pub struct AppState {
     ball_gesture: BallGesture,
     radial_state: Option<RadialMenuState>,
     trackpad_state: Option<TrackpadState>,
+    keyboard_state: Option<KeyboardState>,
 
     // 鼠标回退交互状态（便于同时支持触屏与鼠标测试）
     pointer_surface: Option<SurfaceRole>,
@@ -487,6 +577,7 @@ impl AppState {
             ball_gesture: BallGesture::Idle,
             radial_state: None,
             trackpad_state: None,
+            keyboard_state: None,
             pointer_surface: None,
             pointer_lx: 0.0,
             pointer_ly: 0.0,
@@ -596,6 +687,12 @@ impl AppState {
         (x.clamp(6, max_x), y.clamp(6, max_y))
     }
 
+    fn clamp_keyboard_pos(&self, x: i32, y: i32, kw: u32, kh: u32) -> (i32, i32) {
+        let max_x = (self.screen_w as i32 - kw as i32 - 6).max(6);
+        let max_y = (self.screen_h as i32 - kh as i32 - 6).max(6);
+        (x.clamp(6, max_x), y.clamp(6, max_y))
+    }
+
     pub fn touch_activity(&mut self) {
         self.last_activity = Instant::now();
         if self.is_idle_dimmed {
@@ -626,7 +723,19 @@ impl AppState {
             }
         }
 
-        // 3. 悬浮球闲置半透明定时器（仅在收起态且未打开轮盘时变淡）
+        // 3. 虚拟键盘快捷键栏闪烁复位与长按连发定时器
+        if let Some(kb) = &self.keyboard_state {
+            if let Some((_, until)) = kb.shortcut_flash {
+                let rem = until.saturating_duration_since(now);
+                min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
+            }
+            if let Some(rep) = &kb.repeat_state {
+                let rem = rep.next_fire_at.saturating_duration_since(now);
+                min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
+            }
+        }
+
+        // 4. 悬浮球闲置半透明定时器（仅在收起态且未打开轮盘时变淡）
         if !self.is_idle_dimmed
             && self.modes.current() == ModeId::Ball
             && self.radial_state.is_none()
@@ -680,7 +789,28 @@ impl AppState {
             }
         }
 
-        // 3. 检查悬浮球闲置半透明
+        // 3. 检查虚拟键盘快捷键栏闪烁复位与长按连发
+        let mut fire_repeat_key: Option<u32> = None;
+        let rep_interval = Duration::from_millis(self.config.keyboard.repeat_interval_ms.max(20));
+        if let Some(kb) = &mut self.keyboard_state {
+            if let Some((_, until)) = kb.shortcut_flash {
+                if now >= until {
+                    kb.shortcut_flash = None;
+                    kb.window.needs_redraw = true;
+                }
+            }
+            if let Some(rep) = &mut kb.repeat_state {
+                if now >= rep.next_fire_at {
+                    fire_repeat_key = Some(rep.keycode);
+                    rep.next_fire_at = now + rep_interval;
+                }
+            }
+        }
+        if let Some(keycode) = fire_repeat_key {
+            self.input_engine.vk_key_repeat(keycode);
+        }
+
+        // 4. 检查悬浮球闲置半透明
         if !self.is_idle_dimmed
             && self.modes.current() == ModeId::Ball
             && self.radial_state.is_none()
@@ -699,6 +829,9 @@ impl AppState {
         }
         if let Some(tp) = &mut self.trackpad_state {
             tp.window.commit_pending_move();
+        }
+        if let Some(kb) = &mut self.keyboard_state {
+            kb.window.commit_pending_move();
         }
         self.render_dirty_surfaces(qh);
         let _ = conn.flush();
@@ -721,7 +854,15 @@ impl AppState {
                 };
                 let diameter = self.config.ball_diameter as f32;
                 let mode = self.modes.current();
-                let drag_locked = self.input_engine.drag_locked;
+                let status_active = match mode {
+                    ModeId::Mouse => self.input_engine.drag_locked,
+                    ModeId::Keyboard => self
+                        .keyboard_state
+                        .as_ref()
+                        .map(|kb| kb.modifiers.has_any_active())
+                        .unwrap_or(false),
+                    ModeId::Ball => false,
+                };
                 let palette = self.palette;
                 let font = &self.font;
                 bw.render_with(&shm, qh, scale, |pixmap, s| {
@@ -731,7 +872,7 @@ impl AppState {
                         diameter,
                         mode,
                         pressed,
-                        drag_locked,
+                        status_active,
                         opacity,
                         &palette,
                         font,
@@ -772,6 +913,40 @@ impl AppState {
                         drag_locked,
                         right_flash,
                         indicator,
+                        &palette,
+                        font,
+                    );
+                });
+            }
+        }
+
+        if let Some(kb) = &mut self.keyboard_state {
+            if kb.window.needs_redraw && kb.window.configured && !kb.window.configure_inflight {
+                let mut pressed_keys = [false; 87];
+                for pt in kb.touches.values() {
+                    if let KeyboardHit::Key(idx) = pt.hit {
+                        if idx < 87 {
+                            pressed_keys[idx] = true;
+                        }
+                    }
+                }
+                let layout = kb.layout.clone();
+                let shortcuts = &self.config.keyboard.shortcuts;
+                let flashing = kb.shortcut_flash.map(|(idx, _)| idx);
+                let modifiers = kb.modifiers.clone();
+                let resizing = kb.resize_grab.is_some();
+                let palette = self.palette;
+                let font = &self.font;
+                kb.window.render_with(&shm, qh, scale, |pixmap, s| {
+                    draw_keyboard(
+                        pixmap,
+                        s,
+                        &layout,
+                        shortcuts,
+                        &pressed_keys,
+                        flashing,
+                        &modifiers,
+                        resizing,
                         &palette,
                         font,
                     );
@@ -836,22 +1011,31 @@ impl AppState {
         }
     }
 
-    fn switch_to_mode(&mut self, target: ModeId, qh: &QueueHandle<Self>) {
-        let prev = self.modes.current();
-        self.modes.set_mode(target);
-        let now_mode = self.modes.current();
-        if prev == now_mode {
+    fn apply_mode_transition(&mut self, prev: ModeId, next: ModeId, qh: &QueueHandle<Self>) {
+        if prev == next {
             return;
         }
-
-        if prev == ModeId::Mouse {
-            self.trackpad_state = None;
-            self.input_engine.on_leave_mouse_mode();
+        match prev {
+            ModeId::Mouse => {
+                self.trackpad_state = None;
+                self.input_engine.on_leave_mouse_mode();
+            }
+            ModeId::Keyboard => {
+                self.keyboard_state = None;
+                self.input_engine.on_leave_keyboard_mode();
+            }
+            ModeId::Ball => {}
         }
 
-        if now_mode == ModeId::Mouse {
-            self.input_engine.on_enter_mouse_mode();
-            self.open_trackpad_window(qh);
+        match next {
+            ModeId::Mouse => {
+                self.input_engine.on_enter_mouse_mode();
+                self.open_trackpad_window(qh);
+            }
+            ModeId::Keyboard => {
+                self.open_keyboard_window(qh);
+            }
+            ModeId::Ball => {}
         }
 
         if let Some(bw) = &mut self.ball_win {
@@ -859,22 +1043,109 @@ impl AppState {
         }
     }
 
+    fn switch_to_mode(&mut self, target: ModeId, qh: &QueueHandle<Self>) {
+        let prev = self.modes.current();
+        let next = self.modes.set_mode(target);
+        self.apply_mode_transition(prev, next, qh);
+    }
+
     fn cycle_next_mode(&mut self, qh: &QueueHandle<Self>) {
         let prev = self.modes.current();
         let next = self.modes.advance();
-        if prev == next {
+        self.apply_mode_transition(prev, next, qh);
+    }
+
+    fn open_keyboard_window(&mut self, qh: &QueueHandle<Self>) {
+        let (Some(compositor), Some(layer_shell)) = (&self.compositor, &self.layer_shell) else {
+            return;
+        };
+        let sc_count = self.config.keyboard.shortcuts.len();
+        let show_mouse_switch = self.modes.contains(ModeId::Mouse);
+        let init_scale = KeyboardLayout::clamp_scale_for_screen(
+            self.persist
+                .keyboard_scale
+                .unwrap_or(self.config.keyboard.scale),
+            self.screen_w,
+            self.screen_h,
+            sc_count,
+            show_mouse_switch,
+        );
+        let layout = KeyboardLayout::compute(init_scale, sc_count, show_mouse_switch);
+
+        let default_kx = ((self.screen_w as i32 - layout.width as i32) / 2).max(6);
+        let default_ky = (self.screen_h as i32 - layout.height as i32 - 26).max(6);
+        let (kx, ky) = match (self.persist.keyboard_x, self.persist.keyboard_y) {
+            (Some(px), Some(py)) => self.clamp_keyboard_pos(px, py, layout.width, layout.height),
+            _ => self.clamp_keyboard_pos(default_kx, default_ky, layout.width, layout.height),
+        };
+
+        let win = LayerWindow::create(
+            SurfaceRole::Keyboard,
+            "gesturegear-keyboard",
+            compositor,
+            layer_shell,
+            self.output.as_ref(),
+            qh,
+            kx,
+            ky,
+            layout.width,
+            layout.height,
+        );
+
+        self.keyboard_state = Some(KeyboardState {
+            window: win,
+            layout,
+            modifiers: ModifierBank::default(),
+            touches: HashMap::new(),
+            header_grab: None,
+            resize_grab: None,
+            repeat_state: None,
+            shortcut_flash: None,
+        });
+    }
+
+    fn apply_keyboard_scale(&mut self, desired_scale: f32, persist_immediately: bool) {
+        let sc_count = self.config.keyboard.shortcuts.len();
+        let show_mouse_switch = self.modes.contains(ModeId::Mouse);
+        let clamped_scale = KeyboardLayout::clamp_scale_for_screen(
+            desired_scale,
+            self.screen_w,
+            self.screen_h,
+            sc_count,
+            show_mouse_switch,
+        );
+
+        let Some(kb_ref) = &self.keyboard_state else {
+            return;
+        };
+        if (kb_ref.layout.scale - clamped_scale).abs() < 0.004 {
+            if persist_immediately {
+                self.persist.keyboard_scale = Some(kb_ref.layout.scale);
+                self.persist.keyboard_x = Some(kb_ref.window.pos.target_x);
+                self.persist.keyboard_y = Some(kb_ref.window.pos.target_y);
+                self.persist.save();
+            }
             return;
         }
-        if prev == ModeId::Mouse {
-            self.trackpad_state = None;
-            self.input_engine.on_leave_mouse_mode();
+
+        let new_layout = KeyboardLayout::compute(clamped_scale, sc_count, show_mouse_switch);
+        let cur_x = kb_ref.window.pos.target_x;
+        let cur_y = kb_ref.window.pos.target_y;
+        let (nx, ny) = self.clamp_keyboard_pos(cur_x, cur_y, new_layout.width, new_layout.height);
+
+        if let Some(kb) = &mut self.keyboard_state {
+            let nw = new_layout.width;
+            let nh = new_layout.height;
+            kb.layout = new_layout;
+            kb.window.request_resize_and_move(nw, nh, nx, ny);
+            kb.window.needs_redraw = true;
         }
-        if next == ModeId::Mouse {
-            self.input_engine.on_enter_mouse_mode();
-            self.open_trackpad_window(qh);
-        }
-        if let Some(bw) = &mut self.ball_win {
-            bw.needs_redraw = true;
+
+        if persist_immediately {
+            self.persist.keyboard_scale = Some(clamped_scale);
+            self.persist.keyboard_x = Some(nx);
+            self.persist.keyboard_y = Some(ny);
+            self.persist.save();
         }
     }
 
@@ -1462,6 +1733,400 @@ impl AppState {
         }
     }
 
+    // ====================== 悬浮可缩放 87 键虚拟键盘输入处理 ======================
+
+    fn on_keyboard_touch_down(
+        &mut self,
+        id: i32,
+        lx: f64,
+        ly: f64,
+        conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        self.touch_activity();
+        if self.radial_state.is_some() {
+            self.close_radial_menu();
+        }
+
+        let mut shortcut_action: Option<String> = None;
+        let mut sync_mods: Option<(u32, u32)> = None;
+        let mut press_key: Option<(u32, u32, u32)> = None;
+        let mut redraw_ball = false;
+        let repeat_delay = Duration::from_millis(self.config.keyboard.repeat_delay_ms.max(120));
+
+        if let Some(kb) = &mut self.keyboard_state {
+            let hit = kb.layout.hit_test(lx, ly);
+            let gx = kb.window.pos.active_x as f64 + lx;
+            let gy = kb.window.pos.active_y as f64 + ly;
+            let now = Instant::now();
+
+            match hit {
+                KeyboardHit::HeaderDrag => {
+                    kb.header_grab = Some((kb.window.pos.active_x, kb.window.pos.active_y, lx, ly));
+                }
+                KeyboardHit::ResizeHandle => {
+                    kb.resize_grab = Some(ResizeGrab {
+                        orig_win_x: kb.window.pos.active_x,
+                        orig_win_y: kb.window.pos.active_y,
+                        start_lx: lx,
+                        start_ly: ly,
+                        start_w: kb.layout.width,
+                        start_h: kb.layout.height,
+                    });
+                    kb.window.needs_redraw = true;
+                }
+                KeyboardHit::Shortcut(sc_idx) => {
+                    kb.repeat_state = None;
+                    kb.shortcut_flash = Some((sc_idx, now + Duration::from_millis(160)));
+                    kb.window.needs_redraw = true;
+                    shortcut_action = self
+                        .config
+                        .keyboard
+                        .shortcuts
+                        .get(sc_idx)
+                        .map(|s| s.action.clone());
+                }
+                KeyboardHit::Key(k_idx) => {
+                    if let Some(spec) = KEYS_87.get(k_idx).copied() {
+                        kb.window.needs_redraw = true;
+                        match spec.kind {
+                            KeyKind::Modifier(mk) => {
+                                kb.modifiers.on_mod_press(mk);
+                                sync_mods = Some((
+                                    kb.modifiers.live_held_depressed_mask(),
+                                    kb.modifiers.locked_caps_mask(),
+                                ));
+                                redraw_ball = true;
+                            }
+                            KeyKind::CapsLock => {
+                                kb.modifiers.toggle_caps_lock();
+                                sync_mods = Some((
+                                    kb.modifiers.live_held_depressed_mask(),
+                                    kb.modifiers.locked_caps_mask(),
+                                ));
+                                redraw_ball = true;
+                            }
+                            KeyKind::Alpha(_)
+                            | KeyKind::Dual
+                            | KeyKind::Function
+                            | KeyKind::Action => {
+                                let dep = kb.modifiers.effective_depressed_mask();
+                                let locked = kb.modifiers.locked_caps_mask();
+                                press_key = Some((dep, locked, spec.keycode));
+                                kb.modifiers.consume_after_normal_key();
+                                if spec.repeatable {
+                                    kb.repeat_state = Some(KeyRepeatState {
+                                        touch_id: id,
+                                        keycode: spec.keycode,
+                                        next_fire_at: now + repeat_delay,
+                                    });
+                                }
+                                redraw_ball = true;
+                            }
+                        }
+                    }
+                }
+                KeyboardHit::CloseBtn
+                | KeyboardHit::ZoomOutBtn
+                | KeyboardHit::ZoomResetBtn
+                | KeyboardHit::ZoomInBtn
+                | KeyboardHit::SwitchMouseBtn
+                | KeyboardHit::Background => {}
+            }
+
+            kb.touches.insert(
+                id,
+                KeyboardTouchPoint {
+                    hit,
+                    start_lx: lx,
+                    start_ly: ly,
+                    start_global_x: gx,
+                    start_global_y: gy,
+                    max_move: 0.0,
+                },
+            );
+        }
+
+        if let Some((dep, locked)) = sync_mods {
+            self.input_engine.sync_vk_modifiers(dep, locked);
+        }
+        if let Some((dep, locked, keycode)) = press_key {
+            self.input_engine.vk_key_down(dep, locked, keycode);
+        }
+        if let Some(act) = shortcut_action {
+            execute_action(&act, &mut self.input_engine, conn);
+        }
+        if redraw_ball {
+            if let Some(bw) = &mut self.ball_win {
+                bw.needs_redraw = true;
+            }
+        }
+    }
+
+    fn on_keyboard_touch_motion(
+        &mut self,
+        id: i32,
+        lx: f64,
+        ly: f64,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let mut new_move_pos: Option<(i32, i32)> = None;
+        let mut target_resize_w: Option<f64> = None;
+        let mut kw_kh: Option<(u32, u32)> = None;
+
+        if let Some(kb) = &mut self.keyboard_state {
+            let active_x = kb.window.pos.active_x;
+            let active_y = kb.window.pos.active_y;
+            let layout_w = kb.layout.width;
+            let layout_h = kb.layout.height;
+            let header_grab = kb.header_grab;
+            let resize_grab = kb.resize_grab;
+
+            let Some(pt) = kb.touches.get_mut(&id) else {
+                return;
+            };
+            let hit = pt.hit;
+
+            let move_dist = match hit {
+                KeyboardHit::HeaderDrag => {
+                    if let Some((orig_x, orig_y, _, _)) = header_grab {
+                        let bx = if id >= 0 { orig_x } else { active_x };
+                        let by = if id >= 0 { orig_y } else { active_y };
+                        let gx = bx as f64 + lx;
+                        let gy = by as f64 + ly;
+                        ((gx - pt.start_global_x).powi(2) + (gy - pt.start_global_y).powi(2)).sqrt()
+                    } else {
+                        ((lx - pt.start_lx).powi(2) + (ly - pt.start_ly).powi(2)).sqrt()
+                    }
+                }
+                KeyboardHit::ResizeHandle => {
+                    if let Some(grab) = resize_grab {
+                        let bx = if id >= 0 { grab.orig_win_x } else { active_x };
+                        let by = if id >= 0 { grab.orig_win_y } else { active_y };
+                        let gx = bx as f64 + lx;
+                        let gy = by as f64 + ly;
+                        ((gx - pt.start_global_x).powi(2) + (gy - pt.start_global_y).powi(2)).sqrt()
+                    } else {
+                        0.0
+                    }
+                }
+                _ => ((lx - pt.start_lx).powi(2) + (ly - pt.start_ly).powi(2)).sqrt(),
+            };
+            if move_dist > pt.max_move {
+                pt.max_move = move_dist;
+            }
+
+            match hit {
+                KeyboardHit::HeaderDrag => {
+                    if let Some((orig_x, orig_y, ox, oy)) = header_grab {
+                        let (base_x, base_y) = if id >= 0 {
+                            (orig_x, orig_y)
+                        } else {
+                            (active_x, active_y)
+                        };
+                        let nx = (base_x as f64 + lx - ox).round() as i32;
+                        let ny = (base_y as f64 + ly - oy).round() as i32;
+                        new_move_pos = Some((nx, ny));
+                        kw_kh = Some((layout_w, layout_h));
+                    }
+                }
+                KeyboardHit::ResizeHandle => {
+                    if let Some(grab) = resize_grab {
+                        let (base_x, base_y) = if id >= 0 {
+                            (grab.orig_win_x, grab.orig_win_y)
+                        } else {
+                            (active_x, active_y)
+                        };
+                        let start_gx = grab.orig_win_x as f64 + grab.start_lx;
+                        let start_gy = grab.orig_win_y as f64 + grab.start_ly;
+                        let cur_gx = base_x as f64 + lx;
+                        let cur_gy = base_y as f64 + ly;
+                        let dx = cur_gx - start_gx;
+                        let dy = cur_gy - start_gy;
+                        let aspect = (grab.start_w as f64) / (grab.start_h as f64).max(1.0);
+                        let delta_w = if dx.abs() >= (dy * aspect).abs() {
+                            dx
+                        } else {
+                            dy * aspect
+                        };
+                        target_resize_w = Some((grab.start_w as f64 + delta_w).max(280.0));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let (Some((nx, ny)), Some((kw, kh))) = (new_move_pos, kw_kh) {
+            let (cx, cy) = self.clamp_keyboard_pos(nx, ny, kw, kh);
+            if let Some(kb) = &mut self.keyboard_state {
+                kb.window.request_move(cx, cy, conn, qh);
+            }
+        }
+        if let Some(tw) = target_resize_w {
+            let sc_count = self.config.keyboard.shortcuts.len();
+            let show_mouse_switch = self.modes.contains(ModeId::Mouse);
+            let new_scale = KeyboardLayout::scale_from_target_width(
+                tw,
+                self.screen_w,
+                self.screen_h,
+                sc_count,
+                show_mouse_switch,
+            );
+            self.apply_keyboard_scale(new_scale, false);
+        }
+    }
+
+    fn on_keyboard_touch_up(&mut self, id: i32, qh: &QueueHandle<Self>) {
+        self.touch_activity();
+        let mut target_mode: Option<ModeId> = None;
+        let mut scale_request: Option<f32> = None;
+        let mut save_pos_and_scale: Option<(i32, i32, f32)> = None;
+        let mut sync_mods: Option<(u32, u32)> = None;
+        let mut release_key: Option<(u32, u32, u32)> = None;
+        let mut redraw_ball = false;
+
+        let step = self.config.keyboard.scale_step.clamp(0.04, 0.35);
+        let default_scale = self.config.keyboard.scale;
+
+        if let Some(kb) = &mut self.keyboard_state {
+            let Some(pt) = kb.touches.remove(&id) else {
+                return;
+            };
+            if kb
+                .repeat_state
+                .map(|r| r.touch_id == id)
+                .unwrap_or(false)
+            {
+                kb.repeat_state = None;
+            }
+
+            match pt.hit {
+                KeyboardHit::CloseBtn => {
+                    if pt.max_move < 20.0 {
+                        target_mode = Some(ModeId::Ball);
+                    }
+                }
+                KeyboardHit::SwitchMouseBtn => {
+                    if pt.max_move < 20.0 {
+                        target_mode = Some(ModeId::Mouse);
+                    }
+                }
+                KeyboardHit::ZoomOutBtn => {
+                    if pt.max_move < 20.0 {
+                        scale_request = Some(kb.layout.scale - step);
+                    }
+                }
+                KeyboardHit::ZoomInBtn => {
+                    if pt.max_move < 20.0 {
+                        scale_request = Some(kb.layout.scale + step);
+                    }
+                }
+                KeyboardHit::ZoomResetBtn => {
+                    if pt.max_move < 20.0 {
+                        scale_request = Some(default_scale);
+                    }
+                }
+                KeyboardHit::HeaderDrag => {
+                    kb.header_grab = None;
+                    save_pos_and_scale = Some((
+                        kb.window.pos.target_x,
+                        kb.window.pos.target_y,
+                        kb.layout.scale,
+                    ));
+                }
+                KeyboardHit::ResizeHandle => {
+                    kb.resize_grab = None;
+                    kb.window.needs_redraw = true;
+                    save_pos_and_scale = Some((
+                        kb.window.pos.target_x,
+                        kb.window.pos.target_y,
+                        kb.layout.scale,
+                    ));
+                }
+                KeyboardHit::Key(k_idx) => {
+                    kb.window.needs_redraw = true;
+                    if let Some(spec) = KEYS_87.get(k_idx).copied() {
+                        match spec.kind {
+                            KeyKind::Modifier(mk) => {
+                                kb.modifiers.on_mod_release(mk, Instant::now());
+                                sync_mods = Some((
+                                    kb.modifiers.live_held_depressed_mask(),
+                                    kb.modifiers.locked_caps_mask(),
+                                ));
+                                redraw_ball = true;
+                            }
+                            KeyKind::CapsLock => {}
+                            KeyKind::Alpha(_)
+                            | KeyKind::Dual
+                            | KeyKind::Function
+                            | KeyKind::Action => {
+                                let still_held = kb.touches.values().any(|other| {
+                                    if let KeyboardHit::Key(oi) = other.hit {
+                                        KEYS_87
+                                            .get(oi)
+                                            .map(|os| os.keycode == spec.keycode)
+                                            .unwrap_or(false)
+                                    } else {
+                                        false
+                                    }
+                                });
+                                if !still_held {
+                                    release_key = Some((
+                                        kb.modifiers.live_held_depressed_mask(),
+                                        kb.modifiers.locked_caps_mask(),
+                                        spec.keycode,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                KeyboardHit::Shortcut(_) | KeyboardHit::Background => {}
+            }
+        }
+
+        if let Some((dep, locked)) = sync_mods {
+            self.input_engine.sync_vk_modifiers(dep, locked);
+        }
+        if let Some((dep, locked, keycode)) = release_key {
+            self.input_engine.vk_key_up(dep, locked, keycode);
+        }
+        if redraw_ball {
+            if let Some(bw) = &mut self.ball_win {
+                bw.needs_redraw = true;
+            }
+        }
+        if let Some((kx, ky, ks)) = save_pos_and_scale {
+            self.persist.keyboard_x = Some(kx);
+            self.persist.keyboard_y = Some(ky);
+            self.persist.keyboard_scale = Some(ks);
+            self.persist.save();
+        }
+        if let Some(desired) = scale_request {
+            self.apply_keyboard_scale(desired, true);
+        }
+        if let Some(mode) = target_mode {
+            self.switch_to_mode(mode, qh);
+        }
+    }
+
+    fn on_keyboard_touch_cancel(&mut self) {
+        if let Some(kb) = &mut self.keyboard_state {
+            kb.touches.clear();
+            kb.header_grab = None;
+            kb.resize_grab = None;
+            kb.repeat_state = None;
+            kb.shortcut_flash = None;
+            kb.modifiers.clear_held_on_cancel();
+            kb.window.needs_redraw = true;
+        }
+        self.input_engine.release_all_vk_keys();
+        if let Some(bw) = &mut self.ball_win {
+            bw.needs_redraw = true;
+        }
+    }
+
     fn update_logical_screen_size(&mut self) {
         let s = self.output_scale.max(1) as u32;
         if self.output_phys_w > 0 && self.output_phys_h > 0 {
@@ -1602,6 +2267,9 @@ impl Dispatch<wl_output::WlOutput, ()> for AppState {
                     if let Some(tp) = &mut state.trackpad_state {
                         tp.window.needs_redraw = true;
                     }
+                    if let Some(kb) = &mut state.keyboard_state {
+                        kb.window.needs_redraw = true;
+                    }
                 }
             }
             _ => {}
@@ -1719,8 +2387,30 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceRole> for AppState {
                             }
                         }
                     }
+                    SurfaceRole::Keyboard => {
+                        if let Some(kb) = &mut state.keyboard_state {
+                            if kb.window.layer_surface.id() == layer_surface.id() {
+                                kb.window.configure_inflight = false;
+                                if width > 0 {
+                                    kb.window.logical_w = width;
+                                }
+                                if height > 0 {
+                                    kb.window.logical_h = height;
+                                }
+                                kb.window.configured = true;
+                                kb.window.needs_redraw = true;
+                            }
+                        }
+                    }
                 }
                 state.render_dirty_surfaces(qh);
+                if *role == SurfaceRole::Keyboard {
+                    if let Some(kb) = &mut state.keyboard_state {
+                        if kb.window.layer_surface.id() == layer_surface.id() {
+                            kb.window.flush_chained_resize_after_configure();
+                        }
+                    }
+                }
             }
             zwlr_layer_surface_v1::Event::Closed => {
                 if *role == SurfaceRole::Ball {
@@ -1749,6 +2439,9 @@ impl Dispatch<wl_callback::WlCallback, CallbackData> for AppState {
                         SurfaceRole::Radial => state.radial_state.as_mut().map(|r| &mut r.window),
                         SurfaceRole::Trackpad => {
                             state.trackpad_state.as_mut().map(|t| &mut t.window)
+                        }
+                        SurfaceRole::Keyboard => {
+                            state.keyboard_state.as_mut().map(|k| &mut k.window)
                         }
                     };
                     let _ = (conn, qh);
@@ -1789,6 +2482,11 @@ impl Dispatch<wl_buffer::WlBuffer, (SurfaceRole, usize)> for AppState {
                         tp.window.mark_buffer_released(*slot_id);
                     }
                 }
+                SurfaceRole::Keyboard => {
+                    if let Some(kb) = &mut state.keyboard_state {
+                        kb.window.mark_buffer_released(*slot_id);
+                    }
+                }
             }
         }
     }
@@ -1814,11 +2512,14 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     Some(SurfaceRole::Trackpad) => {
                         state.on_trackpad_touch_down(id, x, y, conn, qh)
                     }
+                    Some(SurfaceRole::Keyboard) => {
+                        state.on_keyboard_touch_down(id, x, y, conn, qh)
+                    }
                     None => {}
                 }
             }
             wl_touch::Event::Motion { id, x, y, .. } => {
-                // 判断该 touch id 属于悬浮球还是虚拟触控板
+                // 判断该 touch id 属于悬浮球、虚拟触控板还是虚拟键盘
                 let is_ball_touch = match &state.ball_gesture {
                     BallGesture::Pressed {
                         touch_id: Some(tid),
@@ -1843,6 +2544,13 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     .unwrap_or(false)
                 {
                     state.on_trackpad_touch_motion(id, x, y, conn, qh);
+                } else if state
+                    .keyboard_state
+                    .as_ref()
+                    .map(|k| k.touches.contains_key(&id))
+                    .unwrap_or(false)
+                {
+                    state.on_keyboard_touch_motion(id, x, y, conn, qh);
                 }
             }
             wl_touch::Event::Up { id, .. } => {
@@ -1870,6 +2578,13 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     .unwrap_or(false)
                 {
                     state.on_trackpad_touch_up(id, qh);
+                } else if state
+                    .keyboard_state
+                    .as_ref()
+                    .map(|k| k.touches.contains_key(&id))
+                    .unwrap_or(false)
+                {
+                    state.on_keyboard_touch_up(id, qh);
                 }
             }
             wl_touch::Event::Cancel => {
@@ -1884,6 +2599,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     tp.btn_left_finger_held = false;
                     tp.window.needs_redraw = true;
                 }
+                state.on_keyboard_touch_cancel();
             }
             _ => {}
         }
@@ -1930,6 +2646,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                         Some(SurfaceRole::Trackpad) => {
                             state.on_trackpad_touch_motion(-100, surface_x, surface_y, conn, qh);
                         }
+                        Some(SurfaceRole::Keyboard) => {
+                            state.on_keyboard_touch_motion(-100, surface_x, surface_y, conn, qh);
+                        }
                         _ => {}
                     }
                 }
@@ -1957,6 +2676,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                                         }
                                     }
                                 }
+                                Some(SurfaceRole::Keyboard) => {
+                                    state.on_keyboard_touch_down(-100, lx, ly, conn, qh);
+                                }
                                 None => {}
                             }
                         }
@@ -1966,6 +2688,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                                 Some(SurfaceRole::Ball) => state.on_ball_release(None, conn, qh),
                                 Some(SurfaceRole::Trackpad) => {
                                     state.on_trackpad_touch_up(-100, qh);
+                                }
+                                Some(SurfaceRole::Keyboard) => {
+                                    state.on_keyboard_touch_up(-100, qh);
                                 }
                                 _ => {}
                             }

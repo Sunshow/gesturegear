@@ -8,7 +8,7 @@ pub enum ModeId {
     Ball,
     /// 鼠标形态：展开不抢焦点的悬浮虚拟触控板
     Mouse,
-    /// 键盘形态（二期预留扩展）：展开不抢焦点的悬浮虚拟键盘
+    /// 键盘形态：展开不抢焦点的可缩放 87 键悬浮虚拟键盘
     Keyboard,
 }
 
@@ -18,7 +18,7 @@ impl ModeId {
         match self {
             ModeId::Ball => true,
             ModeId::Mouse => true,
-            ModeId::Keyboard => false, // 一期预留扩展槽位
+            ModeId::Keyboard => true,
         }
     }
 
@@ -80,12 +80,16 @@ impl ModeCycle {
         self.current()
     }
 
-    /// 主动切回指定形态（如点击虚拟触控板右上角收起按钮时回到 Ball）
+    /// 主动切回指定形态（如点击虚拟触控板/虚拟键盘右上角收起按钮时回到 Ball）
     pub fn set_mode(&mut self, target: ModeId) -> ModeId {
         if let Some(pos) = self.modes.iter().position(|&m| m == target) {
             self.current_idx = pos;
         }
         self.current()
+    }
+
+    pub fn contains(&self, target: ModeId) -> bool {
+        self.modes.contains(&target)
     }
 }
 
@@ -94,11 +98,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mode_cycle_skips_unimplemented_keyboard_and_cycles() {
+    fn mode_cycle_cycles_ball_mouse_and_keyboard() {
         let mut cycle = ModeCycle::new(&[ModeId::Ball, ModeId::Mouse, ModeId::Keyboard]);
         assert_eq!(cycle.current(), ModeId::Ball);
         assert_eq!(cycle.advance(), ModeId::Mouse);
+        assert_eq!(cycle.advance(), ModeId::Keyboard);
         assert_eq!(cycle.advance(), ModeId::Ball);
+    }
+
+    #[test]
+    fn mode_cycle_supports_direct_set_and_contains() {
+        let mut cycle = ModeCycle::new(&[ModeId::Ball, ModeId::Keyboard]);
+        assert!(cycle.contains(ModeId::Keyboard));
+        assert!(!cycle.contains(ModeId::Mouse));
+        assert_eq!(cycle.set_mode(ModeId::Keyboard), ModeId::Keyboard);
+        assert_eq!(cycle.set_mode(ModeId::Ball), ModeId::Ball);
     }
 
     #[test]

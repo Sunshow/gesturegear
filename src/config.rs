@@ -21,14 +21,39 @@ pub struct AppConfig {
     pub edge_snap: bool,
     /// 触发边缘自动吸附的距离阈值（逻辑像素，仅拖到距边缘该距离内才吸附）
     pub edge_snap_distance_px: i32,
-    /// 点击循环切换的形态列表（"keyboard" 已预留扩展）
+    /// 点击循环切换的形态列表（可选: "ball", "mouse", "keyboard"）
     pub modes: Vec<ModeId>,
     /// 虚拟触控板配置
     pub trackpad: TrackpadConfig,
+    /// 悬浮 87 键虚拟键盘配置
+    pub keyboard: KeyboardConfig,
     /// 环形轮盘菜单配置
     pub radial: RadialConfig,
     /// 主题配色配置
     pub theme: ThemeConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyboardConfig {
+    /// 虚拟键盘默认缩放倍率 (0.55 ~ 1.90)
+    pub scale: f32,
+    /// 点击顶部 [-]/[+] 时的单步缩放变化量
+    pub scale_step: f32,
+    /// 长按按键首次触发连发的延迟毫秒数
+    pub repeat_delay_ms: u64,
+    /// 连发触发间隔毫秒数
+    pub repeat_interval_ms: u64,
+    /// 键盘顶部常用快捷键栏（留空数组则隐藏快捷键栏）
+    pub shortcuts: Vec<ShortcutItemConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShortcutItemConfig {
+    /// 快捷键按钮显示标签（如 "复制 ^C"、"粘贴 ^V"）
+    pub label: String,
+    /// 动作类型（与 radial.items 相同：copy, paste, cut, select_all, undo, redo, save, find, new_tab, close_tab, key:CTRL+SHIFT+T, exec:命令）
+    pub action: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,7 +149,7 @@ pub struct ResolvedPalette {
     pub accent: RgbaColor,
 }
 
-/// 持久化位置状态 (~/.local/state/gesturegear/state.toml)
+/// 持久化位置与缩放状态 (~/.local/state/gesturegear/state.toml)
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistentState {
@@ -132,6 +157,9 @@ pub struct PersistentState {
     pub ball_y: Option<i32>,
     pub trackpad_x: Option<i32>,
     pub trackpad_y: Option<i32>,
+    pub keyboard_x: Option<i32>,
+    pub keyboard_y: Option<i32>,
+    pub keyboard_scale: Option<f32>,
 }
 
 impl Default for AppConfig {
@@ -144,8 +172,9 @@ impl Default for AppConfig {
             drag_threshold_px: 7.0,
             edge_snap: true,
             edge_snap_distance_px: 42,
-            modes: vec![ModeId::Ball, ModeId::Mouse],
+            modes: vec![ModeId::Ball, ModeId::Mouse, ModeId::Keyboard],
             trackpad: TrackpadConfig::default(),
+            keyboard: KeyboardConfig::default(),
             radial: RadialConfig::default(),
             theme: ThemeConfig::default(),
         }
@@ -162,6 +191,59 @@ impl Default for TrackpadConfig {
             scroll_speed: 1.0,
             natural_scroll: true,
             scroll_strip_width: 38.0,
+        }
+    }
+}
+
+impl Default for KeyboardConfig {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            scale_step: 0.10,
+            repeat_delay_ms: 380,
+            repeat_interval_ms: 55,
+            shortcuts: vec![
+                ShortcutItemConfig {
+                    label: "复制 ^C".into(),
+                    action: "copy".into(),
+                },
+                ShortcutItemConfig {
+                    label: "粘贴 ^V".into(),
+                    action: "paste".into(),
+                },
+                ShortcutItemConfig {
+                    label: "剪切 ^X".into(),
+                    action: "cut".into(),
+                },
+                ShortcutItemConfig {
+                    label: "全选 ^A".into(),
+                    action: "select_all".into(),
+                },
+                ShortcutItemConfig {
+                    label: "撤销 ^Z".into(),
+                    action: "undo".into(),
+                },
+                ShortcutItemConfig {
+                    label: "重做 ^Y".into(),
+                    action: "redo".into(),
+                },
+                ShortcutItemConfig {
+                    label: "保存 ^S".into(),
+                    action: "save".into(),
+                },
+                ShortcutItemConfig {
+                    label: "查找 ^F".into(),
+                    action: "find".into(),
+                },
+                ShortcutItemConfig {
+                    label: "新页 ^T".into(),
+                    action: "new_tab".into(),
+                },
+                ShortcutItemConfig {
+                    label: "关页 ^W".into(),
+                    action: "close_tab".into(),
+                },
+            ],
         }
     }
 }
@@ -228,11 +310,26 @@ impl AppConfig {
     }
 
     pub fn load_or_create(custom: Option<&str>) -> Self {
+        const CONFIG_HEADER: &str = "# GestureGear 配置文件\n\
+            # modes 可选: \"ball\", \"mouse\", \"keyboard\"\n\
+            # radial.items 与 keyboard.shortcuts 动作支持: copy, paste, cut, select_all, right_click, middle_click, undo, redo, save, find, new_tab, close_tab, close_window, key:CTRL+C, exec:命令\n\n";
+
         let path = Self::config_path(custom);
         if path.exists() {
             match fs::read_to_string(&path) {
                 Ok(raw) => match toml::from_str::<AppConfig>(&raw) {
-                    Ok(cfg) => return cfg,
+                    Ok(mut cfg) => {
+                        // 自动升级 v0.1.0 自动生成的旧版配置（当时 keyboard 尚未启用而未写入默认 modes）
+                        if raw.contains("(\"keyboard\" 为预留扩展)") {
+                            if !cfg.modes.contains(&ModeId::Keyboard) {
+                                cfg.modes.push(ModeId::Keyboard);
+                            }
+                            if let Ok(serialized) = toml::to_string_pretty(&cfg) {
+                                let _ = fs::write(&path, format!("{}{}", CONFIG_HEADER, serialized));
+                            }
+                        }
+                        return cfg;
+                    }
                     Err(e) => {
                         eprintln!(
                             "[gesturegear] 解析配置文件 {} 失败 ({}), 使用默认配置",
@@ -255,10 +352,7 @@ impl AppConfig {
                 let _ = fs::create_dir_all(parent);
             }
             if let Ok(serialized) = toml::to_string_pretty(&cfg) {
-                let header = "# GestureGear 配置文件\n\
-                              # modes 可选: \"ball\", \"mouse\" (\"keyboard\" 为预留扩展)\n\
-                              # radial.items 动作支持: copy, paste, cut, select_all, right_click, middle_click, undo, redo, close_window, key:CTRL+C, exec:命令\n\n";
-                let _ = fs::write(&path, format!("{}{}", header, serialized));
+                let _ = fs::write(&path, format!("{}{}", CONFIG_HEADER, serialized));
             }
             return cfg;
         }
