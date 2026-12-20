@@ -241,7 +241,7 @@ impl VirtualInputEngine {
         if dist < 1e-4 {
             return;
         }
-        let gain = sensitivity * (1.0 + acceleration * (dist / 6.0).min(2.8));
+        let gain = sensitivity * (1.0 + acceleration * (dist / 5.0).min(3.4));
         let t = self.now_ms();
         vp.motion(t, dx * gain, dy * gain);
         vp.frame();
@@ -422,6 +422,17 @@ fn hypr_set_hide_on_touch(val: bool) {
         .unwrap_or(false);
     if !ok {
         let _ = hypr_request(&format!("keyword cursor:hide_on_touch {}", bool_str));
+    }
+}
+
+/// 为 gesturegear 图层禁用 Hyprland 默认的 layers 缓动动画（否则 set_margin 拖动会有 ~380ms 橡皮筋拖影延迟）
+pub fn hypr_ensure_noanim_layer_rule() {
+    let lua_rule = r#"eval hl.layer_rule({ name = "gesturegear-noanim", match = { namespace = "^gesturegear-.*$" }, no_anim = true })"#;
+    let ok = hypr_request(lua_rule)
+        .map(|r| r.trim() == "ok")
+        .unwrap_or(false);
+    if !ok {
+        let _ = hypr_request("keyword layerrule noanim, ^(gesturegear-.*)$");
     }
 }
 

@@ -27,7 +27,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 
 use crate::action::execute_action;
 use crate::config::{AppConfig, PersistentState, ResolvedPalette};
-use crate::input::{VirtualInputEngine, BTN_LEFT, BTN_RIGHT};
+use crate::input::{hypr_ensure_noanim_layer_rule, VirtualInputEngine, BTN_LEFT, BTN_RIGHT};
 use crate::modes::{ModeCycle, ModeId};
 use crate::render::{
     copy_pixmap_to_argb8888, draw_ball, draw_radial_menu, draw_trackpad, FontRenderer, RadialHit,
@@ -41,6 +41,7 @@ pub enum SurfaceRole {
     Trackpad,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub enum CallbackData {
     PosSync {
@@ -222,37 +223,25 @@ impl LayerWindow {
         &mut self,
         new_x: i32,
         new_y: i32,
-        conn: &Connection,
-        qh: &QueueHandle<AppState>,
+        _conn: &Connection,
+        _qh: &QueueHandle<AppState>,
     ) {
-        if self.pos.target_x == new_x && self.pos.target_y == new_y {
-            return;
-        }
         self.pos.target_x = new_x;
         self.pos.target_y = new_y;
-        self.flush_pending_move(conn, qh);
     }
 
-    pub fn flush_pending_move(&mut self, conn: &Connection, qh: &QueueHandle<AppState>) {
-        if self.pos.sync_inflight {
-            return;
-        }
+    /// 在每轮输入事件批次结束时一次性提交最新坐标，零往返阻塞、120Hz 紧贴手指
+    pub fn commit_pending_move(&mut self) {
         if self.pos.active_x == self.pos.target_x && self.pos.active_y == self.pos.target_y {
             return;
         }
-        let tx = self.pos.target_x;
-        let ty = self.pos.target_y;
-        self.layer_surface.set_margin(ty, 0, 0, tx);
-        self.wl_surface.commit();
-        let _cb = conn.display().sync(
-            qh,
-            CallbackData::PosSync {
-                role: self.role,
-                x: tx,
-                y: ty,
-            },
-        );
-        self.pos.sync_inflight = true;
+        self.pos.active_x = self.pos.target_x;
+        self.pos.active_y = self.pos.target_y;
+        self.layer_surface
+            .set_margin(self.pos.active_y, 0, 0, self.pos.active_x);
+        if !self.needs_redraw || !self.configured {
+            self.wl_surface.commit();
+        }
     }
 
     pub fn mark_buffer_released(&mut self, slot_id: usize) {
@@ -512,6 +501,9 @@ impl AppState {
     }
 
     pub fn init_surfaces(&mut self, qh: &QueueHandle<Self>) {
+        // 先注册 no_anim 图层规则，消除 Hyprland 默认 ~380ms 的 layers 缓动拖影
+        hypr_ensure_noanim_layer_rule();
+
         let (Some(compositor), Some(layer_shell)) = (&self.compositor, &self.layer_shell) else {
             eprintln!("[gesturegear] 错误: 当前合成器不支持 zwlr_layer_shell_v1");
             self.running = false;
@@ -702,6 +694,12 @@ impl AppState {
             }
         }
 
+        if let Some(bw) = &mut self.ball_win {
+            bw.commit_pending_move();
+        }
+        if let Some(tp) = &mut self.trackpad_state {
+            tp.window.commit_pending_move();
+        }
         self.render_dirty_surfaces(qh);
         let _ = conn.flush();
     }
@@ -1753,11 +1751,11 @@ impl Dispatch<wl_callback::WlCallback, CallbackData> for AppState {
                             state.trackpad_state.as_mut().map(|t| &mut t.window)
                         }
                     };
+                    let _ = (conn, qh);
                     if let Some(win) = target_win {
                         win.pos.active_x = x;
                         win.pos.active_y = y;
                         win.pos.sync_inflight = false;
-                        win.flush_pending_move(conn, qh);
                     }
                 }
             }
