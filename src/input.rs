@@ -607,6 +607,55 @@ impl VirtualInputEngine {
         let _ = conn.flush();
     }
 
+    /// 直接通过 Wayland 虚拟键盘快速注入纯 ASCII 字符串（无需占用剪贴板，原生触发 TUI 的 `/` 与 `@` 自动补全）
+    pub fn type_ascii_sequence(&mut self, conn: &Connection, text: &str) -> bool {
+        let mut seq = Vec::with_capacity(text.len());
+        for ch in text.chars() {
+            if let Some(pair) = ascii_char_to_vk(ch) {
+                seq.push(pair);
+            } else {
+                return false;
+            }
+        }
+
+        self.ensure_keymap();
+        let saved_locked = self.vk_locked_mods;
+        self.release_all_vk_keys();
+        let Some(vk) = &self.vkeyboard else {
+            return false;
+        };
+
+        let mut cur_shift = false;
+        let mut t = self.now_ms();
+        for (need_shift, keycode) in seq {
+            if need_shift != cur_shift {
+                if need_shift {
+                    vk.key(t, KEY_LEFTSHIFT, 1);
+                    vk.modifiers(MOD_SHIFT, 0, 0, 0);
+                } else {
+                    vk.key(t, KEY_LEFTSHIFT, 0);
+                    vk.modifiers(0, 0, 0, 0);
+                }
+                cur_shift = need_shift;
+                t = t.wrapping_add(1);
+            }
+            vk.key(t, keycode, 1);
+            t = t.wrapping_add(1);
+            vk.key(t, keycode, 0);
+            t = t.wrapping_add(2);
+        }
+
+        if cur_shift {
+            vk.key(t, KEY_LEFTSHIFT, 0);
+        }
+        if cur_shift || saved_locked != 0 {
+            vk.modifiers(0, 0, saved_locked, 0);
+            self.vk_locked_mods = saved_locked;
+        }
+        let _ = conn.flush();
+        true
+    }
+
     /// 进入鼠标形态时：关闭 Hyprland 的触屏自动隐藏鼠标光标，保证手指操作虚拟触控板时光标常亮不闪烁
     pub fn on_enter_mouse_mode(&mut self) {
         if self.saved_hide_on_touch.is_none() {
@@ -656,6 +705,88 @@ impl Drop for VirtualInputEngine {
         self.release_all_vk_keys();
         self.on_leave_mouse_mode();
     }
+}
+
+pub fn ascii_char_to_vk(ch: char) -> Option<(bool, u32)> {
+    let pair = match ch {
+        ' ' => (false, KEY_SPACE),
+        '\n' => (false, KEY_ENTER),
+        '\t' => (false, KEY_TAB),
+        'a' => (false, KEY_A),
+        'b' => (false, KEY_B),
+        'c' => (false, KEY_C),
+        'd' => (false, KEY_D),
+        'e' => (false, KEY_E),
+        'f' => (false, KEY_F),
+        'g' => (false, KEY_G),
+        'h' => (false, KEY_H),
+        'i' => (false, KEY_I),
+        'j' => (false, KEY_J),
+        'k' => (false, KEY_K),
+        'l' => (false, KEY_L),
+        'm' => (false, KEY_M),
+        'n' => (false, KEY_N),
+        'o' => (false, KEY_O),
+        'p' => (false, KEY_P),
+        'q' => (false, KEY_Q),
+        'r' => (false, KEY_R),
+        's' => (false, KEY_S),
+        't' => (false, KEY_T),
+        'u' => (false, KEY_U),
+        'v' => (false, KEY_V),
+        'w' => (false, KEY_W),
+        'x' => (false, KEY_X),
+        'y' => (false, KEY_Y),
+        'z' => (false, KEY_Z),
+        'A'..='Z' => {
+            let (_, kc) = ascii_char_to_vk(ch.to_ascii_lowercase())?;
+            (true, kc)
+        }
+        '1' => (false, KEY_1),
+        '!' => (true, KEY_1),
+        '2' => (false, KEY_2),
+        '@' => (true, KEY_2),
+        '3' => (false, KEY_3),
+        '#' => (true, KEY_3),
+        '4' => (false, KEY_4),
+        '$' => (true, KEY_4),
+        '5' => (false, KEY_5),
+        '%' => (true, KEY_5),
+        '6' => (false, KEY_6),
+        '^' => (true, KEY_6),
+        '7' => (false, KEY_7),
+        '&' => (true, KEY_7),
+        '8' => (false, KEY_8),
+        '*' => (true, KEY_8),
+        '9' => (false, KEY_9),
+        '(' => (true, KEY_9),
+        '0' => (false, KEY_0),
+        ')' => (true, KEY_0),
+        '-' => (false, KEY_MINUS),
+        '_' => (true, KEY_MINUS),
+        '=' => (false, KEY_EQUAL),
+        '+' => (true, KEY_EQUAL),
+        '`' => (false, KEY_GRAVE),
+        '~' => (true, KEY_GRAVE),
+        '[' => (false, KEY_LEFTBRACE),
+        '{' => (true, KEY_LEFTBRACE),
+        ']' => (false, KEY_RIGHTBRACE),
+        '}' => (true, KEY_RIGHTBRACE),
+        '\\' => (false, KEY_BACKSLASH),
+        '|' => (true, KEY_BACKSLASH),
+        ';' => (false, KEY_SEMICOLON),
+        ':' => (true, KEY_SEMICOLON),
+        '\'' => (false, KEY_APOSTROPHE),
+        '"' => (true, KEY_APOSTROPHE),
+        ',' => (false, KEY_COMMA),
+        '<' => (true, KEY_COMMA),
+        '.' => (false, KEY_DOT),
+        '>' => (true, KEY_DOT),
+        '/' => (false, KEY_SLASH),
+        '?' => (true, KEY_SLASH),
+        _ => return None,
+    };
+    Some(pair)
 }
 
 fn hypr_socket_path() -> Option<String> {

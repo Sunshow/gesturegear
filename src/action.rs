@@ -1,4 +1,6 @@
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 use wayland_client::Connection;
 
 use crate::input::{
@@ -81,7 +83,21 @@ pub fn execute_action(action_spec: &str, engine: &mut VirtualInputEngine, conn: 
             }
         }
         other => {
-            if let Some(chord) = other.strip_prefix("key:") {
+            if let Some(seq_body) = other.strip_prefix("seq:") {
+                for (i, step) in seq_body.split(';').map(str::trim).filter(|s| !s.is_empty()).enumerate() {
+                    if i > 0 {
+                        std::thread::sleep(Duration::from_millis(16));
+                    }
+                    execute_action(step, engine, conn);
+                }
+            } else if let Some(txt) = other.strip_prefix("submit:") {
+                inject_text(txt, true, engine, conn);
+            } else if let Some(txt) = other
+                .strip_prefix("draft:")
+                .or_else(|| other.strip_prefix("text:"))
+            {
+                inject_text(txt, false, engine, conn);
+            } else if let Some(chord) = other.strip_prefix("key:") {
                 if let Some((mods, key)) = parse_key_chord(chord) {
                     engine.send_key_chord(conn, mods, key);
                 } else {
@@ -97,6 +113,99 @@ pub fn execute_action(action_spec: &str, engine: &mut VirtualInputEngine, conn: 
             }
         }
     }
+}
+
+/// 零焦点抢占向当前焦点窗口注入任意文本：
+/// - 纯短 ASCII 字符串（如 `/plan`、`@`、`commit and push`）：直接走 Wayland 虚拟键盘键入，不碰剪贴板，100% 触发 TUI 自动补全；
+/// - 含中文或长文本：自动暂存当前 Wayland 剪贴板 -> `wl-copy` 写入 -> 终端/GUI 智能粘贴 -> 可选回车提交 -> 后台还原原剪贴板。
+fn inject_text(text: &str, submit_enter: bool, engine: &mut VirtualInputEngine, conn: &Connection) {
+    if text.is_empty() {
+        if submit_enter {
+            engine.send_key_chord(conn, 0, KEY_ENTER);
+        }
+        return;
+    }
+
+    let is_fast_ascii = text.len() <= 80
+        && text
+            .chars()
+            .all(|c| c.is_ascii_graphic() || c == ' ');
+    if is_fast_ascii && engine.type_ascii_sequence(conn, text) {
+        if submit_enter {
+            std::thread::sleep(Duration::from_millis(12));
+            engine.send_key_chord(conn, 0, KEY_ENTER);
+        }
+        return;
+    }
+
+    let backup = snapshot_wayland_clipboard();
+    if !set_wayland_clipboard("text/plain;charset=utf-8", text.as_bytes()) {
+        eprintln!("[gesturegear] 调用 wl-copy 注入文本失败，请确认已安装 wl-clipboard");
+        return;
+    }
+
+    std::thread::sleep(Duration::from_millis(14));
+    if active_window_is_terminal() {
+        engine.send_key_chord(conn, MOD_CTRL | MOD_SHIFT, KEY_V);
+    } else {
+        engine.send_key_chord(conn, MOD_CTRL, KEY_V);
+    }
+
+    if submit_enter {
+        std::thread::sleep(Duration::from_millis(28));
+        engine.send_key_chord(conn, 0, KEY_ENTER);
+    }
+
+    if let Some((mime, old_bytes)) = backup {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(140));
+            let _ = set_wayland_clipboard(&mime, &old_bytes);
+        });
+    }
+}
+
+fn snapshot_wayland_clipboard() -> Option<(String, Vec<u8>)> {
+    let types_out = Command::new("wl-paste").arg("--list-types").output().ok()?;
+    if !types_out.status.success() {
+        return None;
+    }
+    let types_str = String::from_utf8_lossy(&types_out.stdout);
+    let chosen_mime = types_str
+        .lines()
+        .map(str::trim)
+        .find(|m| *m == "text/plain;charset=utf-8")
+        .or_else(|| types_str.lines().map(str::trim).find(|m| m.starts_with("text/plain")))
+        .or_else(|| types_str.lines().map(str::trim).find(|m| !m.is_empty()))?
+        .to_string();
+
+    let data_out = Command::new("wl-paste")
+        .args(["--no-newline", "--type", &chosen_mime])
+        .output()
+        .ok()?;
+    if !data_out.status.success() || data_out.stdout.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    Some((chosen_mime, data_out.stdout))
+}
+
+fn set_wayland_clipboard(mime: &str, bytes: &[u8]) -> bool {
+    let Ok(mut child) = Command::new("wl-copy")
+        .args(["--type", mime])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(bytes).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+    }
+    child.wait().map(|s| s.success()).unwrap_or(false)
 }
 
 pub fn parse_key_chord(spec: &str) -> Option<(u32, u32)> {

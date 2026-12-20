@@ -10,6 +10,7 @@ use tiny_skia::{
     Transform,
 };
 
+use crate::agent_pad::{AgentCardStyle, AgentPadLayout};
 use crate::config::{
     RadialItemConfig, ResolvedPalette, RgbaColor, ShortcutItemConfig, TrackpadConfig,
 };
@@ -18,29 +19,43 @@ use crate::keyboard::{KeyKind, KeyboardLayout, ModifierBank, StickyState, KEYS_8
 use crate::modes::ModeId;
 
 pub struct FontRenderer {
-    font: Option<FontArc>,
+    fonts: Vec<FontArc>,
+}
+
+enum PositionedGlyph {
+    FontGlyph {
+        font_idx: usize,
+        gid: ab_glyph::GlyphId,
+        x: f32,
+    },
+    VectorIcon {
+        ch: char,
+        x: f32,
+        advance: f32,
+    },
 }
 
 impl FontRenderer {
     pub fn load_system_cjk() -> Self {
-        let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut primary_candidates: Vec<PathBuf> = Vec::new();
         if let Ok(home) = env::var("HOME") {
             let h = PathBuf::from(home);
-            candidates.push(h.join(".local/share/fonts/maple-mono/MapleMono-NF-CN-Bold.ttf"));
-            candidates.push(h.join(".local/share/fonts/maple-mono/MapleMono-NF-CN-Regular.ttf"));
+            primary_candidates
+                .push(h.join(".local/share/fonts/maple-mono/MapleMono-NF-CN-Bold.ttf"));
+            primary_candidates
+                .push(h.join(".local/share/fonts/maple-mono/MapleMono-NF-CN-Regular.ttf"));
         }
-        candidates.push(PathBuf::from(
+        primary_candidates.push(PathBuf::from(
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
         ));
-        candidates.push(PathBuf::from(
+        primary_candidates.push(PathBuf::from(
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         ));
-        candidates.push(PathBuf::from(
+        primary_candidates.push(PathBuf::from(
             "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
         ));
-        candidates.push(PathBuf::from("/usr/share/fonts/truetype/arphic/uming.ttc"));
+        primary_candidates.push(PathBuf::from("/usr/share/fonts/truetype/arphic/uming.ttc"));
 
-        // 追加 fontconfig 动态匹配结果
         if let Ok(out) = Command::new("fc-match")
             .args(["-f", "%{file}", "sans-serif:lang=zh"])
             .output()
@@ -48,42 +63,143 @@ impl FontRenderer {
             if out.status.success() {
                 let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if !s.is_empty() {
-                    candidates.push(PathBuf::from(s));
+                    primary_candidates.push(PathBuf::from(s));
                 }
             }
         }
 
-        for path in candidates {
-            if !path.exists() {
+        let mut fonts: Vec<FontArc> = Vec::new();
+        let mut loaded_paths: Vec<PathBuf> = Vec::new();
+
+        // 1. 加载主中文字体（仅取首个可用的主字体以保证整体字重一致）
+        for path in primary_candidates {
+            if !path.exists() || loaded_paths.contains(&path) {
                 continue;
             }
             if let Ok(bytes) = fs::read(&path) {
                 if let Ok(font) = FontArc::try_from_vec(bytes) {
-                    return Self { font: Some(font) };
+                    fonts.push(font);
+                    loaded_paths.push(path);
+                    break;
                 }
             }
         }
 
-        eprintln!("[gesturegear] 警告: 未找到中文字体，轮盘标签可能无法渲染文本");
-        Self { font: None }
+        // 2. 加载符号与技术图标矢量回退字体链（覆盖 ✓ ⚡ ✕ ⏹ ↵ ⇄ ␣ ✦ ▲ ▼ 等 Unicode 符号）
+        let mut fallback_candidates: Vec<PathBuf> = vec![
+            PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+            PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansSymbols-Bold.ttf"),
+            PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf"),
+            PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf"),
+            PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        ];
+        for query in ["Noto Sans Symbols 2", "Noto Sans Symbols", "DejaVu Sans"] {
+            if let Ok(out) = Command::new("fc-match")
+                .args(["-f", "%{file}", query])
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        fallback_candidates.push(PathBuf::from(s));
+                    }
+                }
+            }
+        }
+
+        for path in fallback_candidates {
+            if !path.exists() || loaded_paths.contains(&path) {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(&path) {
+                if let Ok(font) = FontArc::try_from_vec(bytes) {
+                    fonts.push(font);
+                    loaded_paths.push(path);
+                }
+            }
+        }
+
+        if fonts.is_empty() {
+            eprintln!("[gesturegear] 警告: 未找到系统矢量字体，界面文字可能无法完整渲染");
+        }
+        Self { fonts }
+    }
+
+    /// 在字体回退链中按字符查找首个具备真实矢量轮廓的字形
+    pub fn resolve_char_glyph(&self, ch: char) -> Option<(usize, ab_glyph::GlyphId)> {
+        if self.fonts.is_empty() {
+            return None;
+        }
+        if ch.is_whitespace() {
+            return Some((0, self.fonts[0].glyph_id(ch)));
+        }
+        for (idx, font) in self.fonts.iter().enumerate() {
+            let gid = font.glyph_id(ch);
+            if gid.0 != 0 {
+                let probe =
+                    gid.with_scale_and_position(PxScale::from(24.0), ab_glyph::point(2.0, 22.0));
+                if let Some(outlined) = font.outline_glyph(probe) {
+                    let b = outlined.px_bounds();
+                    if b.width() >= 1.0 && b.height() >= 1.0 {
+                        return Some((idx, gid));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn layout_glyphs(&self, text: &str, px_size: f32) -> (Vec<PositionedGlyph>, f32) {
+        let mut pen_x = 0.0f32;
+        let mut prev_font_gid: Option<(usize, ab_glyph::GlyphId)> = None;
+        let mut positioned = Vec::with_capacity(text.chars().count());
+
+        for ch in text.chars() {
+            if let Some((f_idx, gid)) = self.resolve_char_glyph(ch) {
+                let scaled = self.fonts[f_idx].as_scaled(PxScale::from(px_size));
+                if let Some((pf_idx, prev_gid)) = prev_font_gid {
+                    if pf_idx == f_idx {
+                        pen_x += scaled.kern(prev_gid, gid);
+                    }
+                }
+                positioned.push(PositionedGlyph::FontGlyph {
+                    font_idx: f_idx,
+                    gid,
+                    x: pen_x,
+                });
+                pen_x += scaled.h_advance(gid);
+                prev_font_gid = Some((f_idx, gid));
+            } else if has_builtin_vector_icon(ch) {
+                let adv = px_size * 0.92;
+                positioned.push(PositionedGlyph::VectorIcon {
+                    ch,
+                    x: pen_x,
+                    advance: adv,
+                });
+                pen_x += adv;
+                prev_font_gid = None;
+            } else if let Some(primary) = self.fonts.first() {
+                let scaled = primary.as_scaled(PxScale::from(px_size));
+                let gid = scaled.glyph_id(ch);
+                positioned.push(PositionedGlyph::FontGlyph {
+                    font_idx: 0,
+                    gid,
+                    x: pen_x,
+                });
+                pen_x += scaled.h_advance(gid);
+                prev_font_gid = None;
+            }
+        }
+
+        (positioned, pen_x)
     }
 
     pub fn measure_text_width(&self, text: &str, px_size: f32) -> f32 {
-        let Some(font) = &self.font else {
+        if self.fonts.is_empty() || text.is_empty() {
             return 0.0;
-        };
-        let scaled = font.as_scaled(PxScale::from(px_size));
-        let mut pen_x = 0.0f32;
-        let mut prev_glyph = None;
-        for ch in text.chars() {
-            let gid = scaled.glyph_id(ch);
-            if let Some(prev) = prev_glyph {
-                pen_x += scaled.kern(prev, gid);
-            }
-            pen_x += scaled.h_advance(gid);
-            prev_glyph = Some(gid);
         }
-        pen_x
+        let (_, total_w) = self.layout_glyphs(text, px_size);
+        total_w
     }
 
     /// 居中绘制文本，当文本宽度超过 max_width_px 时自动等比缩小字号以适配窄键帽与缩放态
@@ -111,7 +227,7 @@ impl FontRenderer {
         self.draw_centered_text(pixmap, text, cx, cy, final_px, color);
     }
 
-    /// 在物理像素坐标系 (cx, cy) 居中绘制抗锯齿文本
+    /// 在物理像素坐标系 (cx, cy) 居中绘制抗锯齿文本（支持跨字体符号回退与内置矢量图标兜底）
     pub fn draw_centered_text(
         &self,
         pixmap: &mut PixmapMut,
@@ -121,79 +237,226 @@ impl FontRenderer {
         px_size: f32,
         color: RgbaColor,
     ) {
-        let Some(font) = &self.font else {
+        let Some(primary) = self.fonts.first() else {
             return;
         };
         if text.is_empty() || color.a == 0 {
             return;
         }
 
-        let scaled = font.as_scaled(PxScale::from(px_size));
-        let mut pen_x = 0.0f32;
-        let mut prev_glyph = None;
-        let mut positioned = Vec::with_capacity(text.chars().count());
-
-        for ch in text.chars() {
-            let gid = scaled.glyph_id(ch);
-            if let Some(prev) = prev_glyph {
-                pen_x += scaled.kern(prev, gid);
-            }
-            positioned.push((gid, pen_x));
-            pen_x += scaled.h_advance(gid);
-            prev_glyph = Some(gid);
-        }
-
-        let total_w = pen_x;
-        let ascent = scaled.ascent();
-        let descent = scaled.descent();
+        let (positioned, total_w) = self.layout_glyphs(text, px_size);
+        let primary_scaled = primary.as_scaled(PxScale::from(px_size));
+        let ascent = primary_scaled.ascent();
+        let descent = primary_scaled.descent();
         let start_x = cx - total_w * 0.5;
         let baseline_y = cy + (ascent + descent) * 0.42;
 
         let width_i = pixmap.width() as i32;
         let height_i = pixmap.height() as i32;
-        let pixels = pixmap.data_mut();
+        let mut vector_icons_to_draw: Vec<(char, f32, f32)> = Vec::new();
 
-        for (gid, gx) in positioned {
-            let glyph = gid.with_scale_and_position(
-                PxScale::from(px_size),
-                ab_glyph::point(start_x + gx, baseline_y),
-            );
-            if let Some(outlined) = font.outline_glyph(glyph) {
-                let bounds = outlined.px_bounds();
-                let min_x = bounds.min.x as i32;
-                let min_y = bounds.min.y as i32;
-                outlined.draw(|x, y, cov| {
-                    if cov <= 0.01 {
-                        return;
-                    }
-                    let px = min_x + x as i32;
-                    let py = min_y + y as i32;
-                    if px < 0 || py < 0 || px >= width_i || py >= height_i {
-                        return;
-                    }
-                    let alpha_f = (color.a as f32 / 255.0) * cov.clamp(0.0, 1.0);
-                    let src_a = (alpha_f * 255.0).round() as u32;
-                    if src_a == 0 {
-                        return;
-                    }
-                    let src_r = ((color.r as f32) * alpha_f).round() as u32;
-                    let src_g = ((color.g as f32) * alpha_f).round() as u32;
-                    let src_b = ((color.b as f32) * alpha_f).round() as u32;
+        {
+            let pixels = pixmap.data_mut();
+            for item in positioned {
+                match item {
+                    PositionedGlyph::FontGlyph { font_idx, gid, x } => {
+                        let font = &self.fonts[font_idx];
+                        let glyph = gid.with_scale_and_position(
+                            PxScale::from(px_size),
+                            ab_glyph::point(start_x + x, baseline_y),
+                        );
+                        if let Some(outlined) = font.outline_glyph(glyph) {
+                            let bounds = outlined.px_bounds();
+                            let min_x = bounds.min.x as i32;
+                            let min_y = bounds.min.y as i32;
+                            outlined.draw(|gx, gy, cov| {
+                                if cov <= 0.01 {
+                                    return;
+                                }
+                                let px = min_x + gx as i32;
+                                let py = min_y + gy as i32;
+                                if px < 0 || py < 0 || px >= width_i || py >= height_i {
+                                    return;
+                                }
+                                let alpha_f = (color.a as f32 / 255.0) * cov.clamp(0.0, 1.0);
+                                let src_a = (alpha_f * 255.0).round() as u32;
+                                if src_a == 0 {
+                                    return;
+                                }
+                                let src_r = ((color.r as f32) * alpha_f).round() as u32;
+                                let src_g = ((color.g as f32) * alpha_f).round() as u32;
+                                let src_b = ((color.b as f32) * alpha_f).round() as u32;
 
-                    let idx = ((py * width_i + px) as usize) * 4;
-                    let inv_a = 255 - src_a;
-                    let dst_r = pixels[idx] as u32;
-                    let dst_g = pixels[idx + 1] as u32;
-                    let dst_b = pixels[idx + 2] as u32;
-                    let dst_a = pixels[idx + 3] as u32;
+                                let idx = ((py * width_i + px) as usize) * 4;
+                                let inv_a = 255 - src_a;
+                                let dst_r = pixels[idx] as u32;
+                                let dst_g = pixels[idx + 1] as u32;
+                                let dst_b = pixels[idx + 2] as u32;
+                                let dst_a = pixels[idx + 3] as u32;
 
-                    pixels[idx] = (src_r + (dst_r * inv_a + 127) / 255).min(255) as u8;
-                    pixels[idx + 1] = (src_g + (dst_g * inv_a + 127) / 255).min(255) as u8;
-                    pixels[idx + 2] = (src_b + (dst_b * inv_a + 127) / 255).min(255) as u8;
-                    pixels[idx + 3] = (src_a + (dst_a * inv_a + 127) / 255).min(255) as u8;
-                });
+                                pixels[idx] = (src_r + (dst_r * inv_a + 127) / 255).min(255) as u8;
+                                pixels[idx + 1] =
+                                    (src_g + (dst_g * inv_a + 127) / 255).min(255) as u8;
+                                pixels[idx + 2] =
+                                    (src_b + (dst_b * inv_a + 127) / 255).min(255) as u8;
+                                pixels[idx + 3] =
+                                    (src_a + (dst_a * inv_a + 127) / 255).min(255) as u8;
+                            });
+                        }
+                    }
+                    PositionedGlyph::VectorIcon { ch, x, advance } => {
+                        vector_icons_to_draw.push((ch, start_x + x + advance * 0.5, cy));
+                    }
+                }
             }
         }
+
+        for (ch, icx, icy) in vector_icons_to_draw {
+            draw_builtin_vector_icon(pixmap, ch, icx, icy, px_size, color);
+        }
+    }
+}
+
+fn has_builtin_vector_icon(ch: char) -> bool {
+    matches!(
+        ch,
+        '✓' | '✔' | '⚡' | '✕' | '✖' | '⏹' | '↵' | '⇄' | '␣' | '✦' | '📋' | '🎤'
+    )
+}
+
+fn draw_builtin_vector_icon(
+    pixmap: &mut PixmapMut,
+    ch: char,
+    cx: f32,
+    cy: f32,
+    px_size: f32,
+    col: RgbaColor,
+) {
+    let r = px_size * 0.34;
+    let sw = (px_size * 0.115).max(1.3);
+    let mut stroke_paint = Paint::default();
+    stroke_paint.set_color(to_skia_color(col));
+    stroke_paint.anti_alias = true;
+    let stroke = Stroke {
+        width: sw,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+
+    match ch {
+        '✓' | '✔' => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.85, cy + r * 0.05);
+            pb.line_to(cx - r * 0.20, cy + r * 0.72);
+            pb.line_to(cx + r * 0.90, cy - r * 0.68);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '✕' | '✖' => {
+            let d = r * 0.68;
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - d, cy - d);
+            pb.line_to(cx + d, cy + d);
+            pb.move_to(cx + d, cy - d);
+            pb.line_to(cx - d, cy + d);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '⏹' => {
+            let s = r * 1.25;
+            if let Some(rect) = Rect::from_xywh(cx - s * 0.5, cy - s * 0.5, s, s) {
+                pixmap.fill_rect(rect, &stroke_paint, Transform::identity(), None);
+            }
+        }
+        '⚡' => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx + r * 0.18, cy - r * 0.95);
+            pb.line_to(cx - r * 0.58, cy + r * 0.08);
+            pb.line_to(cx + r * 0.05, cy + r * 0.08);
+            pb.line_to(cx - r * 0.18, cy + r * 0.95);
+            pb.line_to(cx + r * 0.58, cy - r * 0.08);
+            pb.line_to(cx - r * 0.05, cy - r * 0.08);
+            pb.close();
+            if let Some(p) = pb.finish() {
+                pixmap.fill_path(&p, &stroke_paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+        '↵' => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx + r * 0.65, cy - r * 0.55);
+            pb.line_to(cx + r * 0.65, cy + r * 0.22);
+            pb.line_to(cx - r * 0.65, cy + r * 0.22);
+            pb.move_to(cx - r * 0.25, cy - r * 0.18);
+            pb.line_to(cx - r * 0.68, cy + r * 0.22);
+            pb.line_to(cx - r * 0.25, cy + r * 0.62);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '⇄' => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.75, cy - r * 0.32);
+            pb.line_to(cx + r * 0.75, cy - r * 0.32);
+            pb.line_to(cx + r * 0.38, cy - r * 0.65);
+            pb.move_to(cx + r * 0.75, cy + r * 0.32);
+            pb.line_to(cx - r * 0.75, cy + r * 0.32);
+            pb.line_to(cx - r * 0.38, cy + r * 0.65);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '␣' => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.75, cy + r * 0.08);
+            pb.line_to(cx - r * 0.75, cy + r * 0.52);
+            pb.line_to(cx + r * 0.75, cy + r * 0.52);
+            pb.line_to(cx + r * 0.75, cy + r * 0.08);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '✦' => {
+            let inner = r * 0.26;
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx, cy - r);
+            pb.quad_to(cx + inner, cy - inner, cx + r, cy);
+            pb.quad_to(cx + inner, cy + inner, cx, cy + r);
+            pb.quad_to(cx - inner, cy + inner, cx - r, cy);
+            pb.quad_to(cx - inner, cy - inner, cx, cy - r);
+            pb.close();
+            if let Some(p) = pb.finish() {
+                pixmap.fill_path(&p, &stroke_paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+        '📋' => {
+            if let Some(path) =
+                build_rounded_rect_path(cx - r * 0.65, cy - r * 0.68, r * 1.3, r * 1.5, r * 0.2)
+            {
+                pixmap.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+            if let Some(clip) = Rect::from_xywh(cx - r * 0.32, cy - r * 0.85, r * 0.64, r * 0.30) {
+                pixmap.fill_rect(clip, &stroke_paint, Transform::identity(), None);
+            }
+        }
+        '🎤' => {
+            if let Some(path) =
+                build_rounded_rect_path(cx - r * 0.35, cy - r * 0.85, r * 0.70, r * 1.05, r * 0.35)
+            {
+                pixmap.fill_path(&path, &stroke_paint, FillRule::Winding, Transform::identity(), None);
+            }
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.62, cy - r * 0.10);
+            pb.quad_to(cx, cy + r * 0.68, cx + r * 0.62, cy - r * 0.10);
+            pb.move_to(cx, cy + r * 0.42);
+            pb.line_to(cx, cy + r * 0.85);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -362,6 +625,23 @@ pub fn draw_ball(
                     palette.accent,
                 );
             }
+        }
+        ModeId::Agent => {
+            // AI Agent 专属双星芒矢量徽标 (✦)
+            draw_sparkle_star(
+                pixmap,
+                cx - r * 0.06,
+                cy + r * 0.04,
+                r * 0.54,
+                palette.accent.scale_alpha(opacity),
+            );
+            draw_sparkle_star(
+                pixmap,
+                cx + r * 0.36,
+                cy - r * 0.34,
+                r * 0.22,
+                palette.fg.scale_alpha(opacity),
+            );
         }
     }
 }
@@ -1050,7 +1330,8 @@ pub fn draw_keyboard(
     };
 
     let right_controls_x = layout
-        .switch_mouse_btn
+        .switch_agent_btn
+        .or(layout.switch_mouse_btn)
         .unwrap_or(layout.zoom_out_btn)
         .0 as f32
         * out_scale;
@@ -1067,6 +1348,19 @@ pub fn draw_keyboard(
         title_col,
     );
 
+    if let Some(ag_rect) = layout.switch_agent_btn {
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs,
+            ag_rect,
+            "Agent",
+            11.0 * hs,
+            false,
+            palette,
+            font,
+        );
+    }
     if let Some(sw_rect) = layout.switch_mouse_btn {
         draw_header_chip(
             pixmap,
@@ -1426,6 +1720,441 @@ fn draw_header_chip(
     );
 }
 
+/// 渲染无传统按键、全区域可自定义的 AI Agent 键盘操控台
+#[allow(clippy::too_many_arguments)]
+pub fn draw_agent_pad(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    layout: &AgentPadLayout,
+    pressed_cards: &[bool],
+    flashing_card: Option<usize>,
+    scroll_indicator_y: Option<f32>,
+    resizing: bool,
+    palette: &ResolvedPalette,
+    font: &FontRenderer,
+) {
+    pixmap.fill(Color::TRANSPARENT);
+    let w = (layout.width as f32) * out_scale;
+    let h = (layout.height as f32) * out_scale;
+    let ks = layout.scale * out_scale;
+    let hs = layout.scale.clamp(0.82, 1.28) * out_scale;
+
+    // 1. 外层悬浮面板背景与边框
+    let card_r = (16.0 * layout.scale.clamp(0.75, 1.25)) * out_scale;
+    fill_rounded_rect(
+        pixmap,
+        1.0 * out_scale,
+        1.0 * out_scale,
+        w - 2.0 * out_scale,
+        h - 2.0 * out_scale,
+        card_r,
+        palette.bg,
+    );
+    let border_col = if resizing {
+        palette.accent
+    } else {
+        palette.accent.with_alpha(155)
+    };
+    stroke_rounded_rect(
+        pixmap,
+        1.5 * out_scale,
+        1.5 * out_scale,
+        w - 3.0 * out_scale,
+        h - 3.0 * out_scale,
+        card_r,
+        1.8 * out_scale,
+        border_col,
+    );
+
+    // 2. 顶部抓手、预设切换标签组与快捷控制按钮
+    let header_h = (layout.header_h as f32) * out_scale;
+    let grip_x = 12.0 * hs;
+    let grip_w = 22.0 * hs;
+    fill_rounded_rect(
+        pixmap,
+        grip_x,
+        header_h * 0.5 - 2.0 * out_scale,
+        grip_w,
+        4.0 * out_scale,
+        2.0 * out_scale,
+        palette.fg.with_alpha(115),
+    );
+
+    if layout.profile_tabs.is_empty() {
+        let right_x = layout
+            .switch_keyboard_btn
+            .or(layout.switch_mouse_btn)
+            .unwrap_or(layout.zoom_out_btn)
+            .0 as f32
+            * out_scale;
+        let left_x = grip_x + grip_w + 10.0 * out_scale;
+        let avail_w = (right_x - 8.0 * out_scale - left_x).max(40.0);
+        font.draw_text_fitted(
+            &mut pixmap.as_mut(),
+            "✦ Agent 键盘",
+            left_x + avail_w * 0.5,
+            header_h * 0.52,
+            12.6 * hs,
+            avail_w,
+            palette.fg.with_alpha(235),
+        );
+    } else {
+        for (idx, (name, rect)) in layout.profile_tabs.iter().enumerate() {
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs,
+                *rect,
+                name,
+                11.4 * hs,
+                idx == layout.active_profile_idx,
+                palette,
+                font,
+            );
+        }
+    }
+
+    if let Some(kb_rect) = layout.switch_keyboard_btn {
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs,
+            kb_rect,
+            "87键",
+            11.0 * hs,
+            false,
+            palette,
+            font,
+        );
+    }
+    if let Some(ms_rect) = layout.switch_mouse_btn {
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs,
+            ms_rect,
+            "触控",
+            11.0 * hs,
+            false,
+            palette,
+            font,
+        );
+    }
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs,
+        layout.zoom_out_btn,
+        "−",
+        14.8 * hs,
+        false,
+        palette,
+        font,
+    );
+    let pct_label = format!("{}%", (layout.scale * 100.0).round() as i32);
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs,
+        layout.zoom_reset_btn,
+        &pct_label,
+        11.0 * hs,
+        resizing,
+        palette,
+        font,
+    );
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs,
+        layout.zoom_in_btn,
+        "+",
+        14.8 * hs,
+        false,
+        palette,
+        font,
+    );
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs,
+        layout.close_btn,
+        "×",
+        16.2 * hs,
+        false,
+        palette,
+        font,
+    );
+
+    // 3. 自定义功能分区底框与微标题
+    let zone_r = (11.0 * layout.scale.clamp(0.75, 1.30)) * out_scale;
+    for zv in &layout.zone_visuals {
+        let (zx, zy, zw, zh) = scale_rect(zv.container_rect, out_scale);
+        fill_rounded_rect(
+            pixmap,
+            zx,
+            zy,
+            zw,
+            zh,
+            zone_r,
+            RgbaColor::new(palette.fg.r, palette.fg.g, palette.fg.b, 11),
+        );
+        stroke_rounded_rect(
+            pixmap,
+            zx,
+            zy,
+            zw,
+            zh,
+            zone_r,
+            1.0 * out_scale,
+            palette.fg.with_alpha(30),
+        );
+        if !zv.title.is_empty() {
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                &zv.title,
+                zx + zw * 0.5,
+                (zv.title_y as f32) * out_scale,
+                10.2 * ks.clamp(0.75 * out_scale, 1.35 * out_scale),
+                zw - 12.0 * out_scale,
+                palette.fg.with_alpha(145),
+            );
+        }
+    }
+
+    // 4. 渲染所有语义动作卡片
+    let item_r = (9.0 * layout.scale.clamp(0.72, 1.35)) * out_scale;
+    for (idx, card) in layout.cards.iter().enumerate() {
+        let (cx, cy, cw, ch) = scale_rect(card.rect, out_scale);
+        let active =
+            pressed_cards.get(idx).copied().unwrap_or(false) || flashing_card == Some(idx);
+        let (fill_col, border_col, border_w, main_fg, sub_fg) =
+            resolve_agent_card_colors(card.style, active, out_scale, palette);
+
+        fill_rounded_rect(pixmap, cx, cy, cw, ch, item_r, fill_col);
+        stroke_rounded_rect(pixmap, cx, cy, cw, ch, item_r, border_w, border_col);
+
+        if card.sub.is_empty() {
+            let base_px = if ch > 54.0 * out_scale {
+                14.5 * ks
+            } else {
+                12.6 * ks
+            };
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                &card.label,
+                cx + cw * 0.5,
+                cy + ch * 0.51,
+                base_px,
+                cw - 10.0 * out_scale,
+                main_fg,
+            );
+        } else {
+            let main_px = if ch > 62.0 * out_scale {
+                14.8 * ks
+            } else {
+                12.4 * ks
+            };
+            let sub_px = (9.8 * ks).max(8.0 * out_scale);
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                &card.label,
+                cx + cw * 0.5,
+                cy + ch * 0.38,
+                main_px,
+                cw - 10.0 * out_scale,
+                main_fg,
+            );
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                &card.sub,
+                cx + cw * 0.5,
+                cy + ch * 0.72,
+                sub_px,
+                cw - 10.0 * out_scale,
+                sub_fg,
+            );
+        }
+    }
+
+    // 5. 右侧可开关独立滚轮 / 拨轮条
+    if let Some(sr) = layout.scroll_rect {
+        let (sx, sy, sw, sh) = scale_rect(sr, out_scale);
+        let strip_r = (10.0 * layout.scale.clamp(0.75, 1.30)) * out_scale;
+        fill_rounded_rect(
+            pixmap,
+            sx,
+            sy,
+            sw,
+            sh,
+            strip_r,
+            RgbaColor::new(palette.accent.r, palette.accent.g, palette.accent.b, 26),
+        );
+        stroke_rounded_rect(
+            pixmap,
+            sx,
+            sy,
+            sw,
+            sh,
+            strip_r,
+            1.15 * out_scale,
+            palette.accent.with_alpha(90),
+        );
+        let sc_cx = sx + sw * 0.5;
+        if !layout.scroll_label.is_empty() {
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                &layout.scroll_label,
+                sc_cx,
+                sy + 15.0 * ks.clamp(0.80 * out_scale, 1.35 * out_scale),
+                10.4 * ks.clamp(0.78 * out_scale, 1.35 * out_scale),
+                sw - 4.0 * out_scale,
+                palette.fg.with_alpha(165),
+            );
+        }
+        for k in -3i32..=3 {
+            let ky = sy + sh * 0.53 + (k as f32) * 15.0 * ks.clamp(0.75 * out_scale, 1.35 * out_scale);
+            if ky > sy + 26.0 * out_scale && ky < sy + sh - 10.0 * out_scale {
+                let half_tick = if k == 0 { 8.0 } else { 5.5 } * out_scale;
+                draw_line(
+                    pixmap,
+                    sc_cx - half_tick,
+                    ky,
+                    sc_cx + half_tick,
+                    ky,
+                    1.4 * out_scale,
+                    palette.fg.with_alpha(if k == 0 { 120 } else { 70 }),
+                );
+            }
+        }
+        if let Some(ind_ly) = scroll_indicator_y {
+            let iy = (ind_ly * out_scale).clamp(sy + 12.0 * out_scale, sy + sh - 12.0 * out_scale);
+            fill_circle(pixmap, sc_cx, iy, 11.0 * out_scale, palette.accent.with_alpha(60));
+            fill_circle(pixmap, sc_cx, iy, 4.5 * out_scale, palette.accent.with_alpha(215));
+        }
+    }
+
+    // 6. 右下角拖拽无级缩放斜纹抓手 ◢
+    let grip_col = if resizing {
+        palette.accent
+    } else {
+        palette.fg.with_alpha(135)
+    };
+    for i in 0..3 {
+        let span = (5.0 + (i as f32) * 4.2) * out_scale;
+        let margin = 4.2 * out_scale;
+        draw_line(
+            pixmap,
+            w - margin,
+            h - margin - span,
+            w - margin - span,
+            h - margin,
+            1.5 * out_scale,
+            grip_col,
+        );
+    }
+}
+
+fn resolve_agent_card_colors(
+    style: AgentCardStyle,
+    active: bool,
+    out_scale: f32,
+    palette: &ResolvedPalette,
+) -> (RgbaColor, RgbaColor, f32, RgbaColor, RgbaColor) {
+    let green = RgbaColor::new(56, 214, 144, 255);
+    let red = RgbaColor::new(246, 98, 98, 255);
+    let amber = RgbaColor::new(248, 184, 76, 255);
+    let dark_ink = RgbaColor::new(11, 22, 36, 255);
+
+    if active {
+        let fill = match style {
+            AgentCardStyle::Success => green.with_alpha(242),
+            AgentCardStyle::Danger => red.with_alpha(242),
+            AgentCardStyle::Warning => amber.with_alpha(242),
+            AgentCardStyle::Normal | AgentCardStyle::Accent | AgentCardStyle::Primary => {
+                palette.accent.with_alpha(242)
+            }
+        };
+        let ink = match style {
+            AgentCardStyle::Success | AgentCardStyle::Warning => dark_ink,
+            AgentCardStyle::Danger => RgbaColor::new(255, 248, 246, 255),
+            _ => palette.bg.with_alpha(255),
+        };
+        return (
+            fill,
+            palette.fg.with_alpha(230),
+            1.5 * out_scale,
+            ink,
+            ink.with_alpha(210),
+        );
+    }
+
+    match style {
+        AgentCardStyle::Success => (
+            green.with_alpha(46),
+            green.with_alpha(185),
+            1.35 * out_scale,
+            palette.fg.with_alpha(252),
+            green.with_alpha(225),
+        ),
+        AgentCardStyle::Danger => (
+            red.with_alpha(42),
+            red.with_alpha(178),
+            1.30 * out_scale,
+            palette.fg.with_alpha(250),
+            red.with_alpha(225),
+        ),
+        AgentCardStyle::Warning => (
+            amber.with_alpha(44),
+            amber.with_alpha(182),
+            1.30 * out_scale,
+            palette.fg.with_alpha(250),
+            amber.with_alpha(225),
+        ),
+        AgentCardStyle::Primary => (
+            palette.accent.with_alpha(64),
+            palette.accent.with_alpha(210),
+            1.35 * out_scale,
+            palette.fg.with_alpha(252),
+            palette.accent.with_alpha(230),
+        ),
+        AgentCardStyle::Accent => (
+            palette.accent.with_alpha(26),
+            palette.accent.with_alpha(125),
+            1.15 * out_scale,
+            palette.fg.with_alpha(245),
+            palette.accent.with_alpha(205),
+        ),
+        AgentCardStyle::Normal => (
+            RgbaColor::new(palette.fg.r, palette.fg.g, palette.fg.b, 27),
+            palette.fg.with_alpha(65),
+            1.05 * out_scale,
+            palette.fg.with_alpha(242),
+            palette.fg.with_alpha(155),
+        ),
+    }
+}
+
+fn draw_sparkle_star(pixmap: &mut Pixmap, cx: f32, cy: f32, radius: f32, col: RgbaColor) {
+    if radius <= 0.0 || col.a == 0 {
+        return;
+    }
+    let inner = radius * 0.24;
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx, cy - radius);
+    pb.quad_to(cx + inner, cy - inner, cx + radius, cy);
+    pb.quad_to(cx + inner, cy + inner, cx, cy + radius);
+    pb.quad_to(cx - inner, cy + inner, cx - radius, cy);
+    pb.quad_to(cx - inner, cy - inner, cx, cy - radius);
+    pb.close();
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(to_skia_color(col));
+        paint.anti_alias = true;
+        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
 fn scale_rect(r: (f64, f64, f64, f64), scale: f32) -> (f32, f32, f32, f32) {
     (
         (r.0 as f32) * scale,
@@ -1660,5 +2389,69 @@ mod tests {
 
         // 确认非全透明渲染输出
         assert!(pixmap.data().chunks_exact(4).any(|px| px[3] > 0));
+    }
+
+    #[test]
+    fn draw_agent_pad_renders_custom_zones_and_sparkle_ball_without_panic() {
+        use crate::config::AppConfig;
+
+        let cfg = AppConfig::default();
+        let palette = cfg.resolve_palette();
+        let font = FontRenderer::load_system_cjk();
+        let layout = AgentPadLayout::compute(&cfg.agent, 1.0, 0, true, true);
+        let mut pixmap = Pixmap::new(layout.width * 2, layout.height * 2).unwrap();
+        let mut pressed = vec![false; layout.cards.len()];
+        if !pressed.is_empty() {
+            pressed[0] = true;
+        }
+        draw_agent_pad(
+            &mut pixmap,
+            2.0,
+            &layout,
+            &pressed,
+            Some(1),
+            Some(160.0),
+            false,
+            &palette,
+            &font,
+        );
+        assert!(pixmap.data().chunks_exact(4).any(|px| px[3] > 0));
+
+        let mut ball_px = Pixmap::new(136, 136).unwrap();
+        draw_ball(
+            &mut ball_px,
+            2.0,
+            54.0,
+            ModeId::Agent,
+            false,
+            false,
+            1.0,
+            &palette,
+            &font,
+        );
+        assert!(ball_px.data().chunks_exact(4).any(|px| px[3] > 0));
+    }
+
+    #[test]
+    fn every_icon_and_symbol_on_agent_and_keyboard_renders_visible_pixels() {
+        let font = FontRenderer::load_system_cjk();
+        let white = RgbaColor::new(255, 255, 255, 255);
+        let icons = [
+            '✓', '⚡', '✕', '⏹', '↵', '⇄', '␣', '✦', '▲', '▼', '↑', '↓', '←', '→', '−', '×', '📋',
+            '🎤',
+        ];
+        for ch in icons {
+            let mut px = Pixmap::new(64, 64).unwrap();
+            let s = ch.to_string();
+            font.draw_centered_text(&mut px.as_mut(), &s, 32.0, 32.0, 26.0, white);
+            let lit_pixels = px.data().chunks_exact(4).filter(|p| p[3] > 32).count();
+            assert!(
+                lit_pixels >= 10,
+                "icon '{}' (U+{:04X}) failed to render visible pixels (lit={})",
+                ch,
+                ch as u32,
+                lit_pixels
+            );
+        }
     }
 }

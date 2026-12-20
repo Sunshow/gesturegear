@@ -4,7 +4,7 @@
 
 # GestureGear
 
-**专为 Wayland / Hyprland 触屏平板打造的原生桌面悬浮球、环形快捷轮盘、虚拟触控板与可缩放 87 键虚拟键盘**
+**专为 Wayland / Hyprland 触屏平板打造的原生桌面悬浮球、环形快捷轮盘、虚拟触控板、可缩放 87 键键盘与全自定义 AI Agent 键盘**
 
 纯 **Rust** 单二进制构建，直接基于 Wayland 原生协议（`zwlr_layer_shell_v1` · `zwlr_virtual_pointer_v1` · `zwp_virtual_keyboard_v1`）。<br/>**无需 root 或 `/dev/uinput` 权限，全局置顶且绝不抢占原窗口焦点**，让脱离物理键鼠的 Linux 平板也能从容框选、悬停、复制与粘贴。
 
@@ -57,7 +57,7 @@
 
 - **120Hz 零抖动自由拖放与近边自动吸附**：基于 Hyprland 触控原点精准追踪触点，手指按住即可丝滑拖动并停放在屏幕中间任意顺手位置（在屏幕内侧可完整展开 `360°` 环形轮盘）；仅当拖到靠近屏幕边缘（默认 `42px` 内）松手时自动贴边吸附，坐标持久化保存至 `~/.local/state/gesturegear/state.toml`。
 - **闲置自动半透明 & 主题自适应**：无操作 3 秒后自动柔化为半透明状态，不遮挡阅读；触碰即刻恢复高亮。默认自动提取 `~/.config/waybar/style.css` 的桌面主题色，与你的 Hyprland 视觉风格浑然一体。
-- **单击循环切换形态**：点击悬浮球即可在启用形态间循环切换——内置 **`仅悬浮球 ⇄ 悬浮虚拟触控板（鼠标态） ⇄ 可缩放 87 键虚拟键盘（键盘态）`**。
+- **单击循环切换形态**：点击悬浮球即可在启用形态间循环切换——内置 **`悬浮球 ⇄ 虚拟触控板 ⇄ 87 键虚拟键盘 ⇄ AI Agent 键盘`**。
 
 ---
 
@@ -109,6 +109,18 @@
 
 ---
 
+### 5. 无传统按键 · 全区域可自定义 AI Agent 键盘（Agent 形态）
+
+针对 AI Coding Agent / Vibe Coding 工作流，彻底摒弃传统 A–Z 字母键位，把高频动作浓缩为**「审批控制 + 中文意图胶囊直发 + `/` 斜杠指令台 + 单指 Diff 拨轮」**：
+
+- **全区域数据驱动自定义**：顶栏多预设标签（内置 **`AGY`**、**`Pi / Claude`**、**`IDE`** 三套预设，可任意增删改）、左侧主控区（`left_zone`）、主工作区任意数量的自定义分区（`zones`：自定义区块标题、列数 `cols`、卡片跨列 `span`、行高权重 `row_weight` 与语义配色 `success / danger / warning / primary / accent / normal`）、右侧滚轮条（`scroll_strip`：可开关、可切换 `wheel` 平滑滚屏 / `up_down` 方向键拨轮 / `page` 翻页模式）均可在 `config.toml` 中自由拼装；任一区域留空时其余区域自动扩展铺满。
+- **零抢焦点中英文直注引擎（`submit:` / `draft:`）**：
+  - 纯 ASCII 指令（如 `/plan`、`@`、`commit and push`）直接走 Wayland 虚拟键盘极速键入，原生触发终端 TUI 的 `/` 与 `@` 交互补全；
+  - 中文与长句短语（如 `submit:先给我一个方案，暂时不要修改代码`）自动暂存当前剪贴板 → 写入并智能粘贴至终端或编辑器 → 自动回车提交 → 后台无感恢复原剪贴板。
+- **无级缩放与一键互切**：同样支持右下角 `◢` 拖拽缩放、顶栏 `[-][100%][+]` 缩放以及与 `[87键]` / `[触控]` 一键直达互切。
+
+---
+
 <a id="gestures"></a>
 
 ## 👆 手势操作速查
@@ -117,7 +129,7 @@
 
 | 操作手势 | 触发效果 |
 | --- | --- |
-| **单击（短按 `< 320ms`）** | 在已启用的形态间循环切换（默认：`悬浮球态 ⇄ 虚拟触控板态 ⇄ 87键虚拟键盘态`） |
+| **单击（短按 `< 320ms`）** | 在已启用的形态间循环切换（默认：`悬浮球 ⇄ 虚拟触控板 ⇄ 87键键盘 ⇄ Agent键盘`） |
 | **按住直接拖动** | 120Hz 实时移动悬浮球位置，松手自动记忆坐标 |
 | **长按（`≥ 320ms`）不松手滑向扇区后松开** | 立即执行对应扇区动作（如 `复制`、`粘贴`、`右键`、`全选`、`剪切`、`撤销`）并收起轮盘 |
 | **长按（`≥ 320ms`）在中心原地松手** | 轮盘保持粘滞展开，点击扇区执行动作，点击中心或外部关闭 |
@@ -143,6 +155,16 @@
 | **常用快捷键栏按钮点击** | 一键执行复制、粘贴、剪切、全选、撤销、重做、保存、查找、新标签、关标签等动作 |
 | **`Shift / Ctrl / Alt / Super` 轻点 / 双击 / 按住** | 轻点单次粘滞 / 快速双击持续锁定 / 双指按住实时组合输入 |
 | **字母、退格、空格、方向键等长按** | 超出初始延迟后自动连续重复输入 |
+
+### 悬浮 AI Agent 键盘手势
+
+| 触控区域 / 手势 | 触发效果 |
+| --- | --- |
+| **顶栏预设标签 (`[AGY]` / `[Pi/Claude]` / `[IDE]`)** | 一键切换不同 Agent 工具的专属自定义分区与卡片布局（自动记忆当前预设） |
+| **顶栏 `[87键]` / `[触控]` / `[-][100%][+]` / `[×]`** | 与 87 键键盘或触控板一键互切 / 缩放面板 / 收起回悬浮球态 |
+| **语义动作卡片点击 / 长按** | 一键发送审批（`Enter` / `Shift+Tab` / `Esc` / `^C`）、注入中英文意图短语或触发 `/` 斜杠指令 |
+| **右侧 `Diff` 独立滚轮条上下搓动** | 单指平滑滚动审阅长篇 Diff（可在配置中切换为 `up_down` 方向键选单拨轮或 `page` 翻页拨轮） |
+| **右下角斜纹抓手 `◢` 拖动** | `60% ~ 185%` 实时等比无级缩放面板尺寸 |
 
 ---
 
@@ -215,7 +237,7 @@ long_press_ms = 320         # 长按展开环形轮盘的触发毫秒数
 drag_threshold_px = 7.0     # 判定拖动悬浮球的位移阈值
 edge_snap = true            # 靠近屏幕边缘松手时自动贴边吸附（屏幕中间区域自由停放）
 edge_snap_distance_px = 42  # 触发贴边自动吸附的边缘距离阈值（逻辑像素）
-modes = ["ball", "mouse", "keyboard"] # 点击循环切换的形态
+modes = ["ball", "mouse", "keyboard", "agent"] # 点击循环切换的形态
 
 [trackpad]
 width = 376                 # 虚拟触控板宽度（逻辑像素）
@@ -273,6 +295,42 @@ action = "new_tab"
 label = "关页 ^W"
 action = "close_tab"
 
+[agent]
+width = 564                 # Agent 键盘 1.0x 基准宽度
+height = 344                # Agent 键盘 1.0x 基准高度
+scale = 1.0                 # 初始缩放倍率 (0.60 ~ 1.85)
+left_zone_ratio = 0.30      # 左侧控制区宽度占比（left_zone.items 为空时自动隐藏左区）
+
+[agent.scroll_strip]
+enabled = true              # 是否显示右侧滚轮条（false 则隐藏并将宽度让给卡片区）
+width = 40.0
+label = "Diff"
+mode = "wheel"              # "wheel" 平滑滚轮 | "up_down" 上下方向键拨轮 | "page" 翻页拨轮
+
+# 可自由定义 1..N 套预设页，每套预设的 left_zone 与多个 zones 均可任意定制列数、跨列与样式
+[[agent.profiles]]
+name = "AGY"
+
+[agent.profiles.left_zone]
+title = "审批控制"
+cols = 2
+items = [
+  { label = "✓ 确认 / 发送", sub = "Enter", action = "key:ENTER", style = "success", span = 2, row_weight = 1.65 },
+  { label = "⚡ 模式切换", sub = "Shift+Tab", action = "key:SHIFT+TAB", style = "accent", span = 2 },
+  { label = "✕ 取消", sub = "Esc", action = "key:ESC" },
+  { label = "⏹ 中断", sub = "Ctrl+C", action = "key:CTRL+C", style = "danger" },
+]
+
+[[agent.profiles.zones]]
+title = "意图直发"
+cols = 2
+items = [
+  { label = "继续推进 ↵", action = "submit:继续", style = "primary" },
+  { label = "先给方案", action = "submit:先给我一个方案，暂时不要修改代码", style = "accent" },
+  { label = "跑测试修错 ↵", action = "submit:运行测试并修复所有报错" },
+  { label = "Commit & Push ↵", action = "submit:commit and push" },
+]
+
 [theme]
 auto_waybar_theme = true    # 自动读取 ~/.config/waybar/style.css 主题配色
 bg_hex = "#0b192c"          # 未启用自动主题时的背景色
@@ -318,10 +376,13 @@ action = "undo"
 # action = "close_window"
 ```
 
-### 轮盘与键盘快捷键栏支持的 `action` 动作类型
+### 轮盘、键盘快捷键栏与 Agent 键盘支持的 `action` 动作类型
 
 | 动作写法 | 说明 |
 | --- | --- |
+| `submit:<文本>` | 零抢焦点向当前窗口注入任意中英文文本并自动回车提交（短 ASCII 走原生键码，中文走剪贴板暂存粘贴并无感还原） |
+| `draft:<文本>` | 零抢焦点注入任意中英文文本但不回车（如 `draft:@` 唤起文件补全，或填入提示词前缀） |
+| `seq:<动作1>;<动作2>` | 按顺序组合执行多个动作（如 `seq:key:CTRL+U;submit:/compact`） |
 | `copy` / `paste` | 智能识别焦点窗口（终端自动发 `Ctrl+Shift+C/V`，普通应用发 `Ctrl+C/V`） |
 | `cut` / `select_all` / `save` / `find` | 发送 `Ctrl+X` / `Ctrl+A` / `Ctrl+S` / `Ctrl+F` |
 | `new_tab` / `close_tab` | 智能识别焦点窗口（终端发 `Ctrl+Shift+T/W`，普通应用发 `Ctrl+T/W`） |

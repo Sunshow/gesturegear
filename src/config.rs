@@ -21,16 +21,137 @@ pub struct AppConfig {
     pub edge_snap: bool,
     /// 触发边缘自动吸附的距离阈值（逻辑像素，仅拖到距边缘该距离内才吸附）
     pub edge_snap_distance_px: i32,
-    /// 点击循环切换的形态列表（可选: "ball", "mouse", "keyboard"）
+    /// 点击循环切换的形态列表（可选: "ball", "mouse", "keyboard", "agent"）
     pub modes: Vec<ModeId>,
     /// 虚拟触控板配置
     pub trackpad: TrackpadConfig,
     /// 悬浮 87 键虚拟键盘配置
     pub keyboard: KeyboardConfig,
+    /// 无传统按键、全区域可自定义的 AI Agent 键盘配置
+    pub agent: AgentConfig,
     /// 环形轮盘菜单配置
     pub radial: RadialConfig,
     /// 主题配色配置
     pub theme: ThemeConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentConfig {
+    /// Agent 键盘 1.0x 基准宽度（逻辑像素）
+    pub width: u32,
+    /// Agent 键盘 1.0x 基准高度（逻辑像素）
+    pub height: u32,
+    /// 初始缩放倍率 (0.60 ~ 1.85)
+    pub scale: f32,
+    /// 点击顶栏 [-]/[+] 时的单步缩放量
+    pub scale_step: f32,
+    /// 左侧控制区宽度占比 (0.18 ~ 0.65；若当前预设 left_zone.items 为空则自动隐藏左区并由主区域占满宽度)
+    pub left_zone_ratio: f32,
+    /// 长按支持连发的卡片（如上下方向键）的首次连发延迟毫秒数
+    pub repeat_delay_ms: u64,
+    /// 连发触发间隔毫秒数
+    pub repeat_interval_ms: u64,
+    /// 右侧滚轮/拨轮区配置（可开关、改宽、改标题、改滚轮或方向键拨轮模式）
+    pub scroll_strip: AgentScrollStripConfig,
+    /// 可切换的多套 Agent 预设页（每套预设均可独立自定义左侧区域与主工作区的任意多个分区；若仅保留 1 套预设则自动隐藏顶栏预设标签）
+    pub profiles: Vec<AgentProfileConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentScrollStripConfig {
+    /// 是否启用右侧独立滚轮条（设为 false 则隐藏滚轮条并将空间分配给卡片区）
+    pub enabled: bool,
+    /// 滚轮条 1.0x 基准宽度（逻辑像素）
+    pub width: f64,
+    /// 滚轮条顶部显示标题（如 "Diff"、"滚屏"、"选单"）
+    pub label: String,
+    /// 搓动模式：
+    /// - "wheel"   : 连续像素级平滑鼠标滚轮（适合滚屏审阅长篇 Diff 与终端输出）
+    /// - "up_down" : 旋钮式离散上下方向键（适合在 TUI 列表或历史指令中上下拨动）
+    /// - "page"    : 离散 PgUp / PgDn 翻页
+    pub mode: String,
+    /// 滚动灵敏度倍率
+    pub scroll_speed: f64,
+    /// 自然滚动方向（仅 "wheel" 模式生效）
+    pub natural_scroll: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentProfileConfig {
+    /// 顶栏预设标签名称（如 "AGY"、"Pi / Claude"、"IDE"）
+    pub name: String,
+    /// 左侧独立控制区（可自由定义列数、标题与卡片；若 items 留空 [] 则自动收起左栏）
+    pub left_zone: AgentZoneConfig,
+    /// 主工作区自定义分区列表（按顺序从上到下自动按行数×权重排布，支持增删任意多个分区）
+    pub zones: Vec<AgentZoneConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentZoneConfig {
+    /// 可选分区小标题（留空 "" 则不渲染标题栏，面板更紧凑）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    /// 该分区的网格列数 (1 ~ 8)
+    pub cols: u32,
+    /// 该分区单行高度相对权重（默认 1.0）
+    #[serde(default = "default_one_f32", skip_serializing_if = "is_approx_one")]
+    pub weight: f32,
+    /// 该分区内的自定义动作卡片列表
+    pub items: Vec<AgentCardConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentCardConfig {
+    /// 卡片主文案（如 "✓ 确认 / 发送"、"继续推进 ↵"、"/plan"）
+    pub label: String,
+    /// 可选副文案/键位提示（显示在主文案下方，如 "Enter"、"Shift+Tab"、"Ctrl+C"）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sub: String,
+    /// 触发动作：
+    /// - "submit:<文本>" : 零抢焦点注入中英文文本并自动回车发送
+    /// - "draft:<文本>"  : 零抢焦点注入中英文文本（不回车，停留在输入框）
+    /// - "seq:<动作1>;<动作2>" : 顺序执行多个动作
+    /// - 以及 copy, paste, cut, select_all, undo, redo, key:CTRL+C, exec:命令 等
+    pub action: String,
+    /// 视觉风格: "normal" | "accent" | "primary" | "success" | "danger" | "warning"
+    #[serde(default = "default_normal_style", skip_serializing_if = "is_normal_style")]
+    pub style: String,
+    /// 横向跨越列数（默认 1）
+    #[serde(default = "default_span_one", skip_serializing_if = "is_span_one")]
+    pub span: u32,
+    /// 所在行的纵向高度权重（默认 1.0，例如主确认大键可设 1.65）
+    #[serde(default = "default_one_f32", skip_serializing_if = "is_approx_one")]
+    pub row_weight: f32,
+    /// 长按该卡片是否自动连续触发（适合 ▲/▼ 等导航卡片）
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub repeatable: bool,
+}
+
+fn default_normal_style() -> String {
+    "normal".into()
+}
+fn is_normal_style(s: &str) -> bool {
+    s.is_empty() || s == "normal"
+}
+fn default_span_one() -> u32 {
+    1
+}
+fn is_span_one(v: &u32) -> bool {
+    *v == 1
+}
+fn default_one_f32() -> f32 {
+    1.0
+}
+fn is_approx_one(v: &f32) -> bool {
+    (*v - 1.0).abs() < 0.001
+}
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +281,10 @@ pub struct PersistentState {
     pub keyboard_x: Option<i32>,
     pub keyboard_y: Option<i32>,
     pub keyboard_scale: Option<f32>,
+    pub agent_x: Option<i32>,
+    pub agent_y: Option<i32>,
+    pub agent_scale: Option<f32>,
+    pub agent_profile_idx: Option<usize>,
 }
 
 impl Default for AppConfig {
@@ -172,9 +297,15 @@ impl Default for AppConfig {
             drag_threshold_px: 7.0,
             edge_snap: true,
             edge_snap_distance_px: 42,
-            modes: vec![ModeId::Ball, ModeId::Mouse, ModeId::Keyboard],
+            modes: vec![
+                ModeId::Ball,
+                ModeId::Mouse,
+                ModeId::Keyboard,
+                ModeId::Agent,
+            ],
             trackpad: TrackpadConfig::default(),
             keyboard: KeyboardConfig::default(),
+            agent: AgentConfig::default(),
             radial: RadialConfig::default(),
             theme: ThemeConfig::default(),
         }
@@ -248,6 +379,305 @@ impl Default for KeyboardConfig {
     }
 }
 
+impl Default for AgentCardConfig {
+    fn default() -> Self {
+        Self {
+            label: String::new(),
+            sub: String::new(),
+            action: String::new(),
+            style: "normal".into(),
+            span: 1,
+            row_weight: 1.0,
+            repeatable: false,
+        }
+    }
+}
+
+impl AgentCardConfig {
+    pub fn card(label: &str, action: &str) -> Self {
+        Self {
+            label: label.into(),
+            action: action.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn styled(label: &str, sub: &str, action: &str, style: &str) -> Self {
+        Self {
+            label: label.into(),
+            sub: sub.into(),
+            action: action.into(),
+            style: style.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn hero(label: &str, sub: &str, action: &str, style: &str, span: u32, row_weight: f32) -> Self {
+        Self {
+            label: label.into(),
+            sub: sub.into(),
+            action: action.into(),
+            style: style.into(),
+            span,
+            row_weight,
+            repeatable: false,
+        }
+    }
+
+    pub fn repeat_card(label: &str, action: &str) -> Self {
+        Self {
+            label: label.into(),
+            action: action.into(),
+            repeatable: true,
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for AgentZoneConfig {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            cols: 2,
+            weight: 1.0,
+            items: Vec::new(),
+        }
+    }
+}
+
+impl Default for AgentScrollStripConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            width: 40.0,
+            label: "Diff".into(),
+            mode: "wheel".into(),
+            scroll_speed: 1.15,
+            natural_scroll: true,
+        }
+    }
+}
+
+impl Default for AgentProfileConfig {
+    fn default() -> Self {
+        default_agy_profile()
+    }
+}
+
+fn default_agy_profile() -> AgentProfileConfig {
+    AgentProfileConfig {
+        name: "AGY".into(),
+        left_zone: AgentZoneConfig {
+            title: "审批控制".into(),
+            cols: 2,
+            weight: 1.0,
+            items: vec![
+                AgentCardConfig::hero("✓ 确认 / 发送", "Enter", "key:ENTER", "success", 2, 1.65),
+                AgentCardConfig::hero("⚡ 模式切换", "Shift+Tab", "key:SHIFT+TAB", "accent", 2, 1.0),
+                AgentCardConfig::styled("✕ 取消", "Esc", "key:ESC", "normal"),
+                AgentCardConfig::styled("⏹ 中断", "Ctrl+C", "key:CTRL+C", "danger"),
+            ],
+        },
+        zones: vec![
+            AgentZoneConfig {
+                title: "意图直发".into(),
+                cols: 2,
+                weight: 1.05,
+                items: vec![
+                    AgentCardConfig::styled("继续推进 ↵", "", "submit:继续", "primary"),
+                    AgentCardConfig::styled(
+                        "先给方案",
+                        "",
+                        "submit:先给我一个方案，暂时不要修改代码",
+                        "accent",
+                    ),
+                    AgentCardConfig::card("跑测试修错 ↵", "submit:运行测试并修复所有报错"),
+                    AgentCardConfig::card(
+                        "Review 改动 ↵",
+                        "submit:Review 当前改动，检查潜在问题与边界情况",
+                    ),
+                    AgentCardConfig::card("Commit & Push ↵", "submit:commit and push"),
+                    AgentCardConfig::card("精简结论 ↵", "submit:请直接给出精简结论"),
+                ],
+            },
+            AgentZoneConfig {
+                title: "斜杠技能".into(),
+                cols: 4,
+                weight: 0.90,
+                items: vec![
+                    AgentCardConfig::styled("/plan", "", "submit:/plan", "accent"),
+                    AgentCardConfig::card("/compact", "submit:/compact"),
+                    AgentCardConfig::card("/boost", "submit:/boost"),
+                    AgentCardConfig::card("/grill-me", "submit:/grill-me"),
+                ],
+            },
+            AgentZoneConfig {
+                title: "上下文与选单".into(),
+                cols: 5,
+                weight: 0.92,
+                items: vec![
+                    AgentCardConfig::styled("@ 文件", "", "draft:@", "accent"),
+                    AgentCardConfig::card("粘贴", "paste"),
+                    AgentCardConfig::repeat_card("▲", "key:UP"),
+                    AgentCardConfig::repeat_card("▼", "key:DOWN"),
+                    AgentCardConfig::card("␣ 勾选", "key:SPACE"),
+                ],
+            },
+        ],
+    }
+}
+
+fn default_cli_agent_profile() -> AgentProfileConfig {
+    AgentProfileConfig {
+        name: "Pi / Claude".into(),
+        left_zone: AgentZoneConfig {
+            title: "审批控制".into(),
+            cols: 2,
+            weight: 1.0,
+            items: vec![
+                AgentCardConfig::hero("✓ 批准 / 发送", "Enter", "key:ENTER", "success", 2, 1.65),
+                AgentCardConfig::hero("⚡ 自动放行", "Shift+Tab", "key:SHIFT+TAB", "warning", 2, 1.0),
+                AgentCardConfig::styled("✕ 拒绝", "Esc", "key:ESC", "normal"),
+                AgentCardConfig::styled("⏹ 中断", "Ctrl+C", "key:CTRL+C", "danger"),
+            ],
+        },
+        zones: vec![
+            AgentZoneConfig {
+                title: "意图直发".into(),
+                cols: 2,
+                weight: 1.05,
+                items: vec![
+                    AgentCardConfig::styled("继续推进 ↵", "", "submit:继续", "primary"),
+                    AgentCardConfig::styled(
+                        "先给方案",
+                        "",
+                        "submit:先给我一个方案，暂时不要修改代码",
+                        "accent",
+                    ),
+                    AgentCardConfig::card("跑测试修错 ↵", "submit:运行测试并修复所有报错"),
+                    AgentCardConfig::card("Review 改动 ↵", "submit:Review 当前改动，检查潜在问题"),
+                    AgentCardConfig::card("Commit & Push ↵", "submit:commit and push"),
+                    AgentCardConfig::card("清空输入", "key:CTRL+U"),
+                ],
+            },
+            AgentZoneConfig {
+                title: "斜杠命令".into(),
+                cols: 4,
+                weight: 0.90,
+                items: vec![
+                    AgentCardConfig::styled("/compact", "", "submit:/compact", "accent"),
+                    AgentCardConfig::card("/clear", "submit:/clear"),
+                    AgentCardConfig::card("/model", "submit:/model"),
+                    AgentCardConfig::card("/diff", "submit:/diff"),
+                ],
+            },
+            AgentZoneConfig {
+                title: "上下文与选单".into(),
+                cols: 5,
+                weight: 0.92,
+                items: vec![
+                    AgentCardConfig::styled("@ 文件", "", "draft:@", "accent"),
+                    AgentCardConfig::card("粘贴", "paste"),
+                    AgentCardConfig::repeat_card("▲", "key:UP"),
+                    AgentCardConfig::repeat_card("▼", "key:DOWN"),
+                    AgentCardConfig::card("详情 ^O", "key:CTRL+O"),
+                ],
+            },
+        ],
+    }
+}
+
+fn default_ide_agent_profile() -> AgentProfileConfig {
+    AgentProfileConfig {
+        name: "IDE".into(),
+        left_zone: AgentZoneConfig {
+            title: "IDE 审批".into(),
+            cols: 2,
+            weight: 1.0,
+            items: vec![
+                AgentCardConfig::hero(
+                    "✓ 提交 / 接受",
+                    "Ctrl+Enter",
+                    "key:CTRL+ENTER",
+                    "success",
+                    2,
+                    1.65,
+                ),
+                AgentCardConfig::hero(
+                    "⇄ 切 Agent 窗",
+                    "Ctrl+Shift+A",
+                    "key:CTRL+SHIFT+A",
+                    "accent",
+                    2,
+                    1.0,
+                ),
+                AgentCardConfig::styled("✕ 拒绝", "Esc", "key:ESC", "normal"),
+                AgentCardConfig::styled("⏹ 停止", "Ctrl+Bksp", "key:CTRL+BACKSPACE", "danger"),
+            ],
+        },
+        zones: vec![
+            AgentZoneConfig {
+                title: "意图直发".into(),
+                cols: 2,
+                weight: 1.05,
+                items: vec![
+                    AgentCardConfig::styled("继续推进 ↵", "", "submit:继续", "primary"),
+                    AgentCardConfig::styled(
+                        "先给方案",
+                        "",
+                        "submit:先给我一个方案，暂时不要修改代码",
+                        "accent",
+                    ),
+                    AgentCardConfig::card("修复报错 ↵", "submit:修复当前文件中的报错与警告"),
+                    AgentCardConfig::card("补充单测 ↵", "submit:为当前改动补充单元测试"),
+                ],
+            },
+            AgentZoneConfig {
+                title: "面板控制".into(),
+                cols: 4,
+                weight: 0.92,
+                items: vec![
+                    AgentCardConfig::styled("Inline ^I", "", "key:CTRL+I", "accent"),
+                    AgentCardConfig::card("Chat ^L", "key:CTRL+L"),
+                    AgentCardConfig::card("补全 Tab", "key:TAB"),
+                    AgentCardConfig::card("终端 ^`", "key:CTRL+GRAVE"),
+                ],
+            },
+            AgentZoneConfig {
+                title: "上下文与编辑".into(),
+                cols: 4,
+                weight: 0.92,
+                items: vec![
+                    AgentCardConfig::styled("@ 引用", "", "draft:@", "accent"),
+                    AgentCardConfig::card("粘贴", "paste"),
+                    AgentCardConfig::card("复制", "copy"),
+                    AgentCardConfig::card("撤销 ^Z", "undo"),
+                ],
+            },
+        ],
+    }
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            width: 564,
+            height: 344,
+            scale: 1.0,
+            scale_step: 0.10,
+            left_zone_ratio: 0.30,
+            repeat_delay_ms: 380,
+            repeat_interval_ms: 65,
+            scroll_strip: AgentScrollStripConfig::default(),
+            profiles: vec![
+                default_agy_profile(),
+                default_cli_agent_profile(),
+                default_ide_agent_profile(),
+            ],
+        }
+    }
+}
+
 impl Default for RadialConfig {
     fn default() -> Self {
         Self {
@@ -311,18 +741,23 @@ impl AppConfig {
 
     pub fn load_or_create(custom: Option<&str>) -> Self {
         const CONFIG_HEADER: &str = "# GestureGear 配置文件\n\
-            # modes 可选: \"ball\", \"mouse\", \"keyboard\"\n\
-            # radial.items 与 keyboard.shortcuts 动作支持: copy, paste, cut, select_all, right_click, middle_click, undo, redo, save, find, new_tab, close_tab, close_window, key:CTRL+C, exec:命令\n\n";
+            # modes 可选: \"ball\", \"mouse\", \"keyboard\", \"agent\"\n\
+            # 动作支持: submit:<文本>(注入并回车), draft:<文本>(仅注入不回车), seq:<动作1>;<动作2>, copy, paste, cut, select_all, right_click, middle_click, undo, redo, save, find, new_tab, close_tab, close_window, key:CTRL+C, exec:命令\n\n";
 
         let path = Self::config_path(custom);
         if path.exists() {
             match fs::read_to_string(&path) {
                 Ok(raw) => match toml::from_str::<AppConfig>(&raw) {
                     Ok(mut cfg) => {
-                        // 自动升级 v0.1.0 自动生成的旧版配置（当时 keyboard 尚未启用而未写入默认 modes）
-                        if raw.contains("(\"keyboard\" 为预留扩展)") {
-                            if !cfg.modes.contains(&ModeId::Keyboard) {
+                        let from_v01 = raw.contains("(\"keyboard\" 为预留扩展)");
+                        let from_pre_agent =
+                            raw.contains("# modes 可选: \"ball\", \"mouse\", \"keyboard\"\n");
+                        if from_v01 || from_pre_agent {
+                            if from_v01 && !cfg.modes.contains(&ModeId::Keyboard) {
                                 cfg.modes.push(ModeId::Keyboard);
+                            }
+                            if !cfg.modes.contains(&ModeId::Agent) {
+                                cfg.modes.push(ModeId::Agent);
                             }
                             if let Ok(serialized) = toml::to_string_pretty(&cfg) {
                                 let _ = fs::write(&path, format!("{}{}", CONFIG_HEADER, serialized));

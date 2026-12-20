@@ -10,6 +10,8 @@ pub enum ModeId {
     Mouse,
     /// 键盘形态：展开不抢焦点的可缩放 87 键悬浮虚拟键盘
     Keyboard,
+    /// Agent 键盘形态：展开无传统字母键、全区域可自定义的 AI Agent 悬浮操控台
+    Agent,
 }
 
 impl ModeId {
@@ -19,6 +21,7 @@ impl ModeId {
             ModeId::Ball => true,
             ModeId::Mouse => true,
             ModeId::Keyboard => true,
+            ModeId::Agent => true,
         }
     }
 
@@ -28,6 +31,7 @@ impl ModeId {
             ModeId::Ball => "悬浮球",
             ModeId::Mouse => "鼠标",
             ModeId::Keyboard => "键盘",
+            ModeId::Agent => "Agent",
         }
     }
 }
@@ -98,11 +102,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mode_cycle_cycles_ball_mouse_and_keyboard() {
-        let mut cycle = ModeCycle::new(&[ModeId::Ball, ModeId::Mouse, ModeId::Keyboard]);
+    fn mode_cycle_cycles_ball_mouse_keyboard_and_agent() {
+        let mut cycle = ModeCycle::new(&[
+            ModeId::Ball,
+            ModeId::Mouse,
+            ModeId::Keyboard,
+            ModeId::Agent,
+        ]);
         assert_eq!(cycle.current(), ModeId::Ball);
         assert_eq!(cycle.advance(), ModeId::Mouse);
         assert_eq!(cycle.advance(), ModeId::Keyboard);
+        assert_eq!(cycle.advance(), ModeId::Agent);
         assert_eq!(cycle.advance(), ModeId::Ball);
     }
 

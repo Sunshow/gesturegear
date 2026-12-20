@@ -26,13 +26,17 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 };
 
 use crate::action::execute_action;
+use crate::agent_pad::{AgentHit, AgentPadLayout, ScrollStripMode};
 use crate::config::{AppConfig, PersistentState, ResolvedPalette};
-use crate::input::{hypr_ensure_noanim_layer_rule, VirtualInputEngine, BTN_LEFT, BTN_RIGHT};
+use crate::input::{
+    hypr_ensure_noanim_layer_rule, VirtualInputEngine, BTN_LEFT, BTN_RIGHT, KEY_DOWN, KEY_PAGEDOWN,
+    KEY_PAGEUP, KEY_UP,
+};
 use crate::keyboard::{KeyKind, KeyboardHit, KeyboardLayout, ModifierBank, KEYS_87};
 use crate::modes::{ModeCycle, ModeId};
 use crate::render::{
-    copy_pixmap_to_argb8888, draw_ball, draw_keyboard, draw_radial_menu, draw_trackpad,
-    FontRenderer, RadialHit, RadialLayout, TrackpadHit, TrackpadZones,
+    copy_pixmap_to_argb8888, draw_agent_pad, draw_ball, draw_keyboard, draw_radial_menu,
+    draw_trackpad, FontRenderer, RadialHit, RadialLayout, TrackpadHit, TrackpadZones,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +45,7 @@ pub enum SurfaceRole {
     Radial,
     Trackpad,
     Keyboard,
+    Agent,
 }
 
 #[allow(dead_code)]
@@ -489,6 +494,37 @@ struct KeyboardState {
     shortcut_flash: Option<(usize, Instant)>,
 }
 
+#[derive(Debug, Clone)]
+struct AgentTouchPoint {
+    hit: AgentHit,
+    start_lx: f64,
+    start_ly: f64,
+    last_ly: f64,
+    start_global_x: f64,
+    start_global_y: f64,
+    max_move: f64,
+}
+
+#[derive(Debug, Clone)]
+struct AgentRepeatState {
+    touch_id: i32,
+    action: String,
+    next_fire_at: Instant,
+}
+
+struct AgentPadState {
+    window: LayerWindow,
+    layout: AgentPadLayout,
+    profile_idx: usize,
+    touches: HashMap<i32, AgentTouchPoint>,
+    header_grab: Option<(i32, i32, f64, f64)>,
+    resize_grab: Option<ResizeGrab>,
+    repeat_state: Option<AgentRepeatState>,
+    card_flash: Option<(usize, Instant)>,
+    scroll_indicator_y: Option<f32>,
+    scroll_detent_acc: f64,
+}
+
 pub struct AppState {
     pub running: bool,
     pub config: AppConfig,
@@ -524,6 +560,7 @@ pub struct AppState {
     radial_state: Option<RadialMenuState>,
     trackpad_state: Option<TrackpadState>,
     keyboard_state: Option<KeyboardState>,
+    agent_state: Option<AgentPadState>,
 
     // 鼠标回退交互状态（便于同时支持触屏与鼠标测试）
     pointer_surface: Option<SurfaceRole>,
@@ -578,6 +615,7 @@ impl AppState {
             radial_state: None,
             trackpad_state: None,
             keyboard_state: None,
+            agent_state: None,
             pointer_surface: None,
             pointer_lx: 0.0,
             pointer_ly: 0.0,
@@ -735,7 +773,19 @@ impl AppState {
             }
         }
 
-        // 4. 悬浮球闲置半透明定时器（仅在收起态且未打开轮盘时变淡）
+        // 4. Agent 键盘卡片闪烁与导航连发定时器
+        if let Some(ag) = &self.agent_state {
+            if let Some((_, until)) = ag.card_flash {
+                let rem = until.saturating_duration_since(now);
+                min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
+            }
+            if let Some(rep) = &ag.repeat_state {
+                let rem = rep.next_fire_at.saturating_duration_since(now);
+                min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
+            }
+        }
+
+        // 5. 悬浮球闲置半透明定时器（仅在收起态且未打开轮盘时变淡）
         if !self.is_idle_dimmed
             && self.modes.current() == ModeId::Ball
             && self.radial_state.is_none()
@@ -810,7 +860,29 @@ impl AppState {
             self.input_engine.vk_key_repeat(keycode);
         }
 
-        // 4. 检查悬浮球闲置半透明
+        // 4. 检查 Agent 键盘闪烁复位与连发动作
+        let mut fire_agent_action: Option<String> = None;
+        let agent_rep_interval =
+            Duration::from_millis(self.config.agent.repeat_interval_ms.max(25));
+        if let Some(ag) = &mut self.agent_state {
+            if let Some((_, until)) = ag.card_flash {
+                if now >= until {
+                    ag.card_flash = None;
+                    ag.window.needs_redraw = true;
+                }
+            }
+            if let Some(rep) = &mut ag.repeat_state {
+                if now >= rep.next_fire_at {
+                    fire_agent_action = Some(rep.action.clone());
+                    rep.next_fire_at = now + agent_rep_interval;
+                }
+            }
+        }
+        if let Some(act) = fire_agent_action {
+            execute_action(&act, &mut self.input_engine, conn);
+        }
+
+        // 5. 检查悬浮球闲置半透明
         if !self.is_idle_dimmed
             && self.modes.current() == ModeId::Ball
             && self.radial_state.is_none()
@@ -832,6 +904,9 @@ impl AppState {
         }
         if let Some(kb) = &mut self.keyboard_state {
             kb.window.commit_pending_move();
+        }
+        if let Some(ag) = &mut self.agent_state {
+            ag.window.commit_pending_move();
         }
         self.render_dirty_surfaces(qh);
         let _ = conn.flush();
@@ -861,7 +936,7 @@ impl AppState {
                         .as_ref()
                         .map(|kb| kb.modifiers.has_any_active())
                         .unwrap_or(false),
-                    ModeId::Ball => false,
+                    ModeId::Ball | ModeId::Agent => false,
                 };
                 let palette = self.palette;
                 let font = &self.font;
@@ -953,6 +1028,38 @@ impl AppState {
                 });
             }
         }
+
+        if let Some(ag) = &mut self.agent_state {
+            if ag.window.needs_redraw && ag.window.configured && !ag.window.configure_inflight {
+                let mut pressed_cards = vec![false; ag.layout.cards.len()];
+                for pt in ag.touches.values() {
+                    if let AgentHit::Card(idx) = pt.hit {
+                        if let Some(slot) = pressed_cards.get_mut(idx) {
+                            *slot = true;
+                        }
+                    }
+                }
+                let layout = ag.layout.clone();
+                let flashing = ag.card_flash.map(|(idx, _)| idx);
+                let scroll_ind = ag.scroll_indicator_y;
+                let resizing = ag.resize_grab.is_some();
+                let palette = self.palette;
+                let font = &self.font;
+                ag.window.render_with(&shm, qh, scale, |pixmap, s| {
+                    draw_agent_pad(
+                        pixmap,
+                        s,
+                        &layout,
+                        &pressed_cards,
+                        flashing,
+                        scroll_ind,
+                        resizing,
+                        &palette,
+                        font,
+                    );
+                });
+            }
+        }
     }
 
     fn open_radial_menu(&mut self, qh: &QueueHandle<Self>, sticky: bool) {
@@ -1024,6 +1131,10 @@ impl AppState {
                 self.keyboard_state = None;
                 self.input_engine.on_leave_keyboard_mode();
             }
+            ModeId::Agent => {
+                self.agent_state = None;
+                self.input_engine.on_leave_keyboard_mode();
+            }
             ModeId::Ball => {}
         }
 
@@ -1034,6 +1145,9 @@ impl AppState {
             }
             ModeId::Keyboard => {
                 self.open_keyboard_window(qh);
+            }
+            ModeId::Agent => {
+                self.open_agent_window(qh);
             }
             ModeId::Ball => {}
         }
@@ -1061,6 +1175,7 @@ impl AppState {
         };
         let sc_count = self.config.keyboard.shortcuts.len();
         let show_mouse_switch = self.modes.contains(ModeId::Mouse);
+        let show_agent_switch = self.modes.contains(ModeId::Agent);
         let init_scale = KeyboardLayout::clamp_scale_for_screen(
             self.persist
                 .keyboard_scale
@@ -1070,7 +1185,8 @@ impl AppState {
             sc_count,
             show_mouse_switch,
         );
-        let layout = KeyboardLayout::compute(init_scale, sc_count, show_mouse_switch);
+        let layout = KeyboardLayout::compute(init_scale, sc_count, show_mouse_switch)
+            .with_agent_switch(show_agent_switch);
 
         let default_kx = ((self.screen_w as i32 - layout.width as i32) / 2).max(6);
         let default_ky = (self.screen_h as i32 - layout.height as i32 - 26).max(6);
@@ -1107,6 +1223,7 @@ impl AppState {
     fn apply_keyboard_scale(&mut self, desired_scale: f32, persist_immediately: bool) {
         let sc_count = self.config.keyboard.shortcuts.len();
         let show_mouse_switch = self.modes.contains(ModeId::Mouse);
+        let show_agent_switch = self.modes.contains(ModeId::Agent);
         let clamped_scale = KeyboardLayout::clamp_scale_for_screen(
             desired_scale,
             self.screen_w,
@@ -1128,7 +1245,8 @@ impl AppState {
             return;
         }
 
-        let new_layout = KeyboardLayout::compute(clamped_scale, sc_count, show_mouse_switch);
+        let new_layout = KeyboardLayout::compute(clamped_scale, sc_count, show_mouse_switch)
+            .with_agent_switch(show_agent_switch);
         let cur_x = kb_ref.window.pos.target_x;
         let cur_y = kb_ref.window.pos.target_y;
         let (nx, ny) = self.clamp_keyboard_pos(cur_x, cur_y, new_layout.width, new_layout.height);
@@ -1147,6 +1265,159 @@ impl AppState {
             self.persist.keyboard_y = Some(ny);
             self.persist.save();
         }
+    }
+
+    fn open_agent_window(&mut self, qh: &QueueHandle<Self>) {
+        let (Some(compositor), Some(layer_shell)) = (&self.compositor, &self.layer_shell) else {
+            return;
+        };
+        let show_kb_switch = self.modes.contains(ModeId::Keyboard);
+        let show_mouse_switch = self.modes.contains(ModeId::Mouse);
+        let p_count = self.config.agent.profiles.len().max(1);
+        let profile_idx = self.persist.agent_profile_idx.unwrap_or(0).min(p_count - 1);
+
+        let init_scale = AgentPadLayout::clamp_scale_for_screen(
+            &self.config.agent,
+            self.persist.agent_scale.unwrap_or(self.config.agent.scale),
+            self.screen_w,
+            self.screen_h,
+        );
+        let layout = AgentPadLayout::compute(
+            &self.config.agent,
+            init_scale,
+            profile_idx,
+            show_kb_switch,
+            show_mouse_switch,
+        );
+
+        let (default_ax, default_ay) = if let Some(bw) = &self.ball_win {
+            let bx = bw.pos.active_x;
+            let by = bw.pos.active_y;
+            let bsize = self.ball_surface_size() as i32;
+            let ax = if bx > (self.screen_w as i32) / 2 {
+                bx - layout.width as i32 - 14
+            } else {
+                bx + bsize + 14
+            };
+            let ay = by - (layout.height as i32) / 3;
+            self.clamp_keyboard_pos(ax, ay, layout.width, layout.height)
+        } else {
+            self.clamp_keyboard_pos(
+                (self.screen_w as i32 - layout.width as i32 - 60).max(6),
+                (self.screen_h as i32 - layout.height as i32 - 50).max(6),
+                layout.width,
+                layout.height,
+            )
+        };
+
+        let (ax, ay) = match (self.persist.agent_x, self.persist.agent_y) {
+            (Some(px), Some(py)) => self.clamp_keyboard_pos(px, py, layout.width, layout.height),
+            _ => (default_ax, default_ay),
+        };
+
+        let win = LayerWindow::create(
+            SurfaceRole::Agent,
+            "gesturegear-agent",
+            compositor,
+            layer_shell,
+            self.output.as_ref(),
+            qh,
+            ax,
+            ay,
+            layout.width,
+            layout.height,
+        );
+
+        self.agent_state = Some(AgentPadState {
+            window: win,
+            layout,
+            profile_idx,
+            touches: HashMap::new(),
+            header_grab: None,
+            resize_grab: None,
+            repeat_state: None,
+            card_flash: None,
+            scroll_indicator_y: None,
+            scroll_detent_acc: 0.0,
+        });
+    }
+
+    fn apply_agent_scale(&mut self, desired_scale: f32, persist_immediately: bool) {
+        let show_kb_switch = self.modes.contains(ModeId::Keyboard);
+        let show_mouse_switch = self.modes.contains(ModeId::Mouse);
+        let clamped_scale = AgentPadLayout::clamp_scale_for_screen(
+            &self.config.agent,
+            desired_scale,
+            self.screen_w,
+            self.screen_h,
+        );
+
+        let Some(ag_ref) = &self.agent_state else {
+            return;
+        };
+        if (ag_ref.layout.scale - clamped_scale).abs() < 0.004 {
+            if persist_immediately {
+                self.persist.agent_scale = Some(ag_ref.layout.scale);
+                self.persist.agent_x = Some(ag_ref.window.pos.target_x);
+                self.persist.agent_y = Some(ag_ref.window.pos.target_y);
+                self.persist.save();
+            }
+            return;
+        }
+
+        let p_idx = ag_ref.profile_idx;
+        let new_layout = AgentPadLayout::compute(
+            &self.config.agent,
+            clamped_scale,
+            p_idx,
+            show_kb_switch,
+            show_mouse_switch,
+        );
+        let cur_x = ag_ref.window.pos.target_x;
+        let cur_y = ag_ref.window.pos.target_y;
+        let (nx, ny) = self.clamp_keyboard_pos(cur_x, cur_y, new_layout.width, new_layout.height);
+
+        if let Some(ag) = &mut self.agent_state {
+            let nw = new_layout.width;
+            let nh = new_layout.height;
+            ag.layout = new_layout;
+            ag.window.request_resize_and_move(nw, nh, nx, ny);
+            ag.window.needs_redraw = true;
+        }
+
+        if persist_immediately {
+            self.persist.agent_scale = Some(clamped_scale);
+            self.persist.agent_x = Some(nx);
+            self.persist.agent_y = Some(ny);
+            self.persist.save();
+        }
+    }
+
+    fn switch_agent_profile(&mut self, new_idx: usize) {
+        let p_count = self.config.agent.profiles.len();
+        if p_count == 0 || new_idx >= p_count {
+            return;
+        }
+        let show_kb_switch = self.modes.contains(ModeId::Keyboard);
+        let show_mouse_switch = self.modes.contains(ModeId::Mouse);
+        if let Some(ag) = &mut self.agent_state {
+            if ag.profile_idx == new_idx {
+                return;
+            }
+            ag.profile_idx = new_idx;
+            ag.repeat_state = None;
+            ag.card_flash = None;
+            ag.layout = AgentPadLayout::compute(
+                &self.config.agent,
+                ag.layout.scale,
+                new_idx,
+                show_kb_switch,
+                show_mouse_switch,
+            );
+            ag.window.needs_redraw = true;
+        }
+        self.persist.agent_profile_idx = Some(new_idx);
+        self.persist.save();
     }
 
     fn open_trackpad_window(&mut self, qh: &QueueHandle<Self>) {
@@ -1831,6 +2102,7 @@ impl AppState {
                 | KeyboardHit::ZoomResetBtn
                 | KeyboardHit::ZoomInBtn
                 | KeyboardHit::SwitchMouseBtn
+                | KeyboardHit::SwitchAgentBtn
                 | KeyboardHit::Background => {}
             }
 
@@ -2012,6 +2284,11 @@ impl AppState {
                         target_mode = Some(ModeId::Mouse);
                     }
                 }
+                KeyboardHit::SwitchAgentBtn => {
+                    if pt.max_move < 20.0 {
+                        target_mode = Some(ModeId::Agent);
+                    }
+                }
                 KeyboardHit::ZoomOutBtn => {
                     if pt.max_move < 20.0 {
                         scale_request = Some(kb.layout.scale - step);
@@ -2125,6 +2402,376 @@ impl AppState {
         if let Some(bw) = &mut self.ball_win {
             bw.needs_redraw = true;
         }
+    }
+
+    // ====================== 全区域可自定义 AI Agent 键盘输入处理 ======================
+
+    fn on_agent_touch_down(
+        &mut self,
+        id: i32,
+        lx: f64,
+        ly: f64,
+        conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        self.touch_activity();
+        if self.radial_state.is_some() {
+            self.close_radial_menu();
+        }
+
+        let mut card_action: Option<String> = None;
+        let repeat_delay = Duration::from_millis(self.config.agent.repeat_delay_ms.max(120));
+
+        if let Some(ag) = &mut self.agent_state {
+            let hit = ag.layout.hit_test(lx, ly);
+            let gx = ag.window.pos.active_x as f64 + lx;
+            let gy = ag.window.pos.active_y as f64 + ly;
+            let now = Instant::now();
+
+            match hit {
+                AgentHit::HeaderDrag => {
+                    ag.header_grab = Some((ag.window.pos.active_x, ag.window.pos.active_y, lx, ly));
+                }
+                AgentHit::ResizeHandle => {
+                    ag.resize_grab = Some(ResizeGrab {
+                        orig_win_x: ag.window.pos.active_x,
+                        orig_win_y: ag.window.pos.active_y,
+                        start_lx: lx,
+                        start_ly: ly,
+                        start_w: ag.layout.width,
+                        start_h: ag.layout.height,
+                    });
+                    ag.window.needs_redraw = true;
+                }
+                AgentHit::ScrollStrip => {
+                    ag.scroll_indicator_y = Some(ly as f32);
+                    ag.scroll_detent_acc = 0.0;
+                    ag.window.needs_redraw = true;
+                }
+                AgentHit::Card(c_idx) => {
+                    if let Some(card) = ag.layout.cards.get(c_idx) {
+                        ag.card_flash = Some((c_idx, now + Duration::from_millis(150)));
+                        ag.window.needs_redraw = true;
+                        card_action = Some(card.action.clone());
+                        if card.repeatable && !card.action.is_empty() {
+                            ag.repeat_state = Some(AgentRepeatState {
+                                touch_id: id,
+                                action: card.action.clone(),
+                                next_fire_at: now + repeat_delay,
+                            });
+                        } else {
+                            ag.repeat_state = None;
+                        }
+                    }
+                }
+                AgentHit::ProfileTab(_)
+                | AgentHit::SwitchKeyboardBtn
+                | AgentHit::SwitchMouseBtn
+                | AgentHit::ZoomOutBtn
+                | AgentHit::ZoomResetBtn
+                | AgentHit::ZoomInBtn
+                | AgentHit::CloseBtn
+                | AgentHit::Background => {}
+            }
+
+            ag.touches.insert(
+                id,
+                AgentTouchPoint {
+                    hit,
+                    start_lx: lx,
+                    start_ly: ly,
+                    last_ly: ly,
+                    start_global_x: gx,
+                    start_global_y: gy,
+                    max_move: 0.0,
+                },
+            );
+        }
+
+        if let Some(act) = card_action {
+            if !act.trim().is_empty() {
+                execute_action(&act, &mut self.input_engine, conn);
+            }
+        }
+    }
+
+    fn on_agent_touch_motion(
+        &mut self,
+        id: i32,
+        lx: f64,
+        ly: f64,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let mut new_move_pos: Option<(i32, i32, u32, u32)> = None;
+        let mut target_resize_w: Option<f64> = None;
+        let mut wheel_dy: Option<f64> = None;
+        let mut discrete_keys: Vec<u32> = Vec::new();
+
+        let natural = self.config.agent.scroll_strip.natural_scroll;
+        let sp = self.config.agent.scroll_strip.scroll_speed.clamp(0.2, 5.0);
+
+        if let Some(ag) = &mut self.agent_state {
+            let active_x = ag.window.pos.active_x;
+            let active_y = ag.window.pos.active_y;
+            let layout_w = ag.layout.width;
+            let layout_h = ag.layout.height;
+            let scroll_mode = ag.layout.scroll_mode;
+            let header_grab = ag.header_grab;
+            let resize_grab = ag.resize_grab;
+
+            let Some(pt) = ag.touches.get_mut(&id) else {
+                return;
+            };
+            let hit = pt.hit;
+            let dy = ly - pt.last_ly;
+            pt.last_ly = ly;
+
+            let move_dist = match hit {
+                AgentHit::HeaderDrag => {
+                    if let Some((orig_x, orig_y, _, _)) = header_grab {
+                        let bx = if id >= 0 { orig_x } else { active_x };
+                        let by = if id >= 0 { orig_y } else { active_y };
+                        ((bx as f64 + lx - pt.start_global_x).powi(2)
+                            + (by as f64 + ly - pt.start_global_y).powi(2))
+                        .sqrt()
+                    } else {
+                        ((lx - pt.start_lx).powi(2) + (ly - pt.start_ly).powi(2)).sqrt()
+                    }
+                }
+                AgentHit::ResizeHandle => {
+                    if let Some(grab) = resize_grab {
+                        let bx = if id >= 0 { grab.orig_win_x } else { active_x };
+                        let by = if id >= 0 { grab.orig_win_y } else { active_y };
+                        ((bx as f64 + lx - pt.start_global_x).powi(2)
+                            + (by as f64 + ly - pt.start_global_y).powi(2))
+                        .sqrt()
+                    } else {
+                        0.0
+                    }
+                }
+                _ => ((lx - pt.start_lx).powi(2) + (ly - pt.start_ly).powi(2)).sqrt(),
+            };
+            if move_dist > pt.max_move {
+                pt.max_move = move_dist;
+            }
+
+            match hit {
+                AgentHit::HeaderDrag => {
+                    if let Some((orig_x, orig_y, ox, oy)) = header_grab {
+                        let (bx, by) = if id >= 0 {
+                            (orig_x, orig_y)
+                        } else {
+                            (active_x, active_y)
+                        };
+                        let nx = (bx as f64 + lx - ox).round() as i32;
+                        let ny = (by as f64 + ly - oy).round() as i32;
+                        new_move_pos = Some((nx, ny, layout_w, layout_h));
+                    }
+                }
+                AgentHit::ResizeHandle => {
+                    if let Some(grab) = resize_grab {
+                        let (bx, by) = if id >= 0 {
+                            (grab.orig_win_x, grab.orig_win_y)
+                        } else {
+                            (active_x, active_y)
+                        };
+                        let dx = (bx as f64 + lx) - (grab.orig_win_x as f64 + grab.start_lx);
+                        let dy_g = (by as f64 + ly) - (grab.orig_win_y as f64 + grab.start_ly);
+                        let aspect = (grab.start_w as f64) / (grab.start_h as f64).max(1.0);
+                        let delta_w = if dx.abs() >= (dy_g * aspect).abs() {
+                            dx
+                        } else {
+                            dy_g * aspect
+                        };
+                        target_resize_w = Some((grab.start_w as f64 + delta_w).max(260.0));
+                    }
+                }
+                AgentHit::ScrollStrip => {
+                    ag.scroll_indicator_y = Some(ly as f32);
+                    ag.window.needs_redraw = true;
+                    match scroll_mode {
+                        ScrollStripMode::Wheel => {
+                            let sign = if natural { -1.0 } else { 1.0 };
+                            wheel_dy = Some(dy * sign * sp * 1.45);
+                        }
+                        ScrollStripMode::UpDown => {
+                            ag.scroll_detent_acc += dy * sp;
+                            let step_px = 18.0;
+                            while ag.scroll_detent_acc >= step_px {
+                                ag.scroll_detent_acc -= step_px;
+                                discrete_keys.push(KEY_DOWN);
+                            }
+                            while ag.scroll_detent_acc <= -step_px {
+                                ag.scroll_detent_acc += step_px;
+                                discrete_keys.push(KEY_UP);
+                            }
+                        }
+                        ScrollStripMode::Page => {
+                            ag.scroll_detent_acc += dy * sp;
+                            let step_px = 34.0;
+                            while ag.scroll_detent_acc >= step_px {
+                                ag.scroll_detent_acc -= step_px;
+                                discrete_keys.push(KEY_PAGEDOWN);
+                            }
+                            while ag.scroll_detent_acc <= -step_px {
+                                ag.scroll_detent_acc += step_px;
+                                discrete_keys.push(KEY_PAGEUP);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some((nx, ny, aw, ah)) = new_move_pos {
+            let (cx, cy) = self.clamp_keyboard_pos(nx, ny, aw, ah);
+            if let Some(ag) = &mut self.agent_state {
+                ag.window.request_move(cx, cy, conn, qh);
+            }
+        }
+        if let Some(tw) = target_resize_w {
+            let new_scale = AgentPadLayout::scale_from_target_width(
+                &self.config.agent,
+                tw,
+                self.screen_w,
+                self.screen_h,
+            );
+            self.apply_agent_scale(new_scale, false);
+        }
+        if let Some(sdy) = wheel_dy {
+            self.input_engine.scroll(0.0, sdy);
+        }
+        for kc in discrete_keys {
+            self.input_engine.send_key_chord(conn, 0, kc);
+        }
+    }
+
+    fn on_agent_touch_up(&mut self, id: i32, qh: &QueueHandle<Self>) {
+        self.touch_activity();
+        let mut target_mode: Option<ModeId> = None;
+        let mut target_profile: Option<usize> = None;
+        let mut scale_request: Option<f32> = None;
+        let mut save_pos_and_scale: Option<(i32, i32, f32)> = None;
+        let mut stop_wheel = false;
+
+        let step = self.config.agent.scale_step.clamp(0.04, 0.35);
+        let default_scale = self.config.agent.scale;
+
+        if let Some(ag) = &mut self.agent_state {
+            let Some(pt) = ag.touches.remove(&id) else {
+                return;
+            };
+            if ag
+                .repeat_state
+                .as_ref()
+                .map(|r| r.touch_id == id)
+                .unwrap_or(false)
+            {
+                ag.repeat_state = None;
+            }
+
+            match pt.hit {
+                AgentHit::CloseBtn => {
+                    if pt.max_move < 20.0 {
+                        target_mode = Some(ModeId::Ball);
+                    }
+                }
+                AgentHit::SwitchKeyboardBtn => {
+                    if pt.max_move < 20.0 {
+                        target_mode = Some(ModeId::Keyboard);
+                    }
+                }
+                AgentHit::SwitchMouseBtn => {
+                    if pt.max_move < 20.0 {
+                        target_mode = Some(ModeId::Mouse);
+                    }
+                }
+                AgentHit::ProfileTab(p_idx) => {
+                    if pt.max_move < 20.0 {
+                        target_profile = Some(p_idx);
+                    }
+                }
+                AgentHit::ZoomOutBtn => {
+                    if pt.max_move < 20.0 {
+                        scale_request = Some(ag.layout.scale - step);
+                    }
+                }
+                AgentHit::ZoomInBtn => {
+                    if pt.max_move < 20.0 {
+                        scale_request = Some(ag.layout.scale + step);
+                    }
+                }
+                AgentHit::ZoomResetBtn => {
+                    if pt.max_move < 20.0 {
+                        scale_request = Some(default_scale);
+                    }
+                }
+                AgentHit::HeaderDrag => {
+                    ag.header_grab = None;
+                    save_pos_and_scale = Some((
+                        ag.window.pos.target_x,
+                        ag.window.pos.target_y,
+                        ag.layout.scale,
+                    ));
+                }
+                AgentHit::ResizeHandle => {
+                    ag.resize_grab = None;
+                    ag.window.needs_redraw = true;
+                    save_pos_and_scale = Some((
+                        ag.window.pos.target_x,
+                        ag.window.pos.target_y,
+                        ag.layout.scale,
+                    ));
+                }
+                AgentHit::ScrollStrip => {
+                    ag.scroll_indicator_y = None;
+                    ag.scroll_detent_acc = 0.0;
+                    ag.window.needs_redraw = true;
+                    if ag.layout.scroll_mode == ScrollStripMode::Wheel {
+                        stop_wheel = true;
+                    }
+                }
+                AgentHit::Card(_) => {
+                    ag.window.needs_redraw = true;
+                }
+                AgentHit::Background => {}
+            }
+        }
+
+        if stop_wheel {
+            self.input_engine.scroll_stop();
+        }
+        if let Some(p_idx) = target_profile {
+            self.switch_agent_profile(p_idx);
+        }
+        if let Some((ax, ay, sc)) = save_pos_and_scale {
+            self.persist.agent_x = Some(ax);
+            self.persist.agent_y = Some(ay);
+            self.persist.agent_scale = Some(sc);
+            self.persist.save();
+        }
+        if let Some(desired) = scale_request {
+            self.apply_agent_scale(desired, true);
+        }
+        if let Some(mode) = target_mode {
+            self.switch_to_mode(mode, qh);
+        }
+    }
+
+    fn on_agent_touch_cancel(&mut self) {
+        if let Some(ag) = &mut self.agent_state {
+            ag.touches.clear();
+            ag.header_grab = None;
+            ag.resize_grab = None;
+            ag.repeat_state = None;
+            ag.card_flash = None;
+            ag.scroll_indicator_y = None;
+            ag.scroll_detent_acc = 0.0;
+            ag.window.needs_redraw = true;
+        }
+        self.input_engine.release_all_vk_keys();
     }
 
     fn update_logical_screen_size(&mut self) {
@@ -2270,6 +2917,9 @@ impl Dispatch<wl_output::WlOutput, ()> for AppState {
                     if let Some(kb) = &mut state.keyboard_state {
                         kb.window.needs_redraw = true;
                     }
+                    if let Some(ag) = &mut state.agent_state {
+                        ag.window.needs_redraw = true;
+                    }
                 }
             }
             _ => {}
@@ -2402,12 +3052,33 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceRole> for AppState {
                             }
                         }
                     }
+                    SurfaceRole::Agent => {
+                        if let Some(ag) = &mut state.agent_state {
+                            if ag.window.layer_surface.id() == layer_surface.id() {
+                                ag.window.configure_inflight = false;
+                                if width > 0 {
+                                    ag.window.logical_w = width;
+                                }
+                                if height > 0 {
+                                    ag.window.logical_h = height;
+                                }
+                                ag.window.configured = true;
+                                ag.window.needs_redraw = true;
+                            }
+                        }
+                    }
                 }
                 state.render_dirty_surfaces(qh);
                 if *role == SurfaceRole::Keyboard {
                     if let Some(kb) = &mut state.keyboard_state {
                         if kb.window.layer_surface.id() == layer_surface.id() {
                             kb.window.flush_chained_resize_after_configure();
+                        }
+                    }
+                } else if *role == SurfaceRole::Agent {
+                    if let Some(ag) = &mut state.agent_state {
+                        if ag.window.layer_surface.id() == layer_surface.id() {
+                            ag.window.flush_chained_resize_after_configure();
                         }
                     }
                 }
@@ -2443,6 +3114,7 @@ impl Dispatch<wl_callback::WlCallback, CallbackData> for AppState {
                         SurfaceRole::Keyboard => {
                             state.keyboard_state.as_mut().map(|k| &mut k.window)
                         }
+                        SurfaceRole::Agent => state.agent_state.as_mut().map(|a| &mut a.window),
                     };
                     let _ = (conn, qh);
                     if let Some(win) = target_win {
@@ -2487,6 +3159,11 @@ impl Dispatch<wl_buffer::WlBuffer, (SurfaceRole, usize)> for AppState {
                         kb.window.mark_buffer_released(*slot_id);
                     }
                 }
+                SurfaceRole::Agent => {
+                    if let Some(ag) = &mut state.agent_state {
+                        ag.window.mark_buffer_released(*slot_id);
+                    }
+                }
             }
         }
     }
@@ -2515,11 +3192,14 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     Some(SurfaceRole::Keyboard) => {
                         state.on_keyboard_touch_down(id, x, y, conn, qh)
                     }
+                    Some(SurfaceRole::Agent) => {
+                        state.on_agent_touch_down(id, x, y, conn, qh)
+                    }
                     None => {}
                 }
             }
             wl_touch::Event::Motion { id, x, y, .. } => {
-                // 判断该 touch id 属于悬浮球、虚拟触控板还是虚拟键盘
+                // 判断该 touch id 属于悬浮球、虚拟触控板、虚拟键盘还是 Agent 键盘
                 let is_ball_touch = match &state.ball_gesture {
                     BallGesture::Pressed {
                         touch_id: Some(tid),
@@ -2551,6 +3231,13 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     .unwrap_or(false)
                 {
                     state.on_keyboard_touch_motion(id, x, y, conn, qh);
+                } else if state
+                    .agent_state
+                    .as_ref()
+                    .map(|a| a.touches.contains_key(&id))
+                    .unwrap_or(false)
+                {
+                    state.on_agent_touch_motion(id, x, y, conn, qh);
                 }
             }
             wl_touch::Event::Up { id, .. } => {
@@ -2585,6 +3272,13 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     .unwrap_or(false)
                 {
                     state.on_keyboard_touch_up(id, qh);
+                } else if state
+                    .agent_state
+                    .as_ref()
+                    .map(|a| a.touches.contains_key(&id))
+                    .unwrap_or(false)
+                {
+                    state.on_agent_touch_up(id, qh);
                 }
             }
             wl_touch::Event::Cancel => {
@@ -2600,6 +3294,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     tp.window.needs_redraw = true;
                 }
                 state.on_keyboard_touch_cancel();
+                state.on_agent_touch_cancel();
             }
             _ => {}
         }
@@ -2649,6 +3344,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                         Some(SurfaceRole::Keyboard) => {
                             state.on_keyboard_touch_motion(-100, surface_x, surface_y, conn, qh);
                         }
+                        Some(SurfaceRole::Agent) => {
+                            state.on_agent_touch_motion(-100, surface_x, surface_y, conn, qh);
+                        }
                         _ => {}
                     }
                 }
@@ -2679,6 +3377,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                                 Some(SurfaceRole::Keyboard) => {
                                     state.on_keyboard_touch_down(-100, lx, ly, conn, qh);
                                 }
+                                Some(SurfaceRole::Agent) => {
+                                    state.on_agent_touch_down(-100, lx, ly, conn, qh);
+                                }
                                 None => {}
                             }
                         }
@@ -2691,6 +3392,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                                 }
                                 Some(SurfaceRole::Keyboard) => {
                                     state.on_keyboard_touch_up(-100, qh);
+                                }
+                                Some(SurfaceRole::Agent) => {
+                                    state.on_agent_touch_up(-100, qh);
                                 }
                                 _ => {}
                             }
