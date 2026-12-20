@@ -17,8 +17,10 @@ pub struct AppConfig {
     pub long_press_ms: u64,
     /// 判定拖动悬浮球的位移阈值（逻辑像素）
     pub drag_threshold_px: f64,
-    /// 松手后是否自动贴边吸附（默认 false，完全停留在用户拖放的位置）
+    /// 松手后靠近屏幕边缘时是否自动贴边吸附（屏幕中间区域自由停放）
     pub edge_snap: bool,
+    /// 触发边缘自动吸附的距离阈值（逻辑像素，仅拖到距边缘该距离内才吸附）
+    pub edge_snap_distance_px: i32,
     /// 点击循环切换的形态列表（"keyboard" 已预留扩展）
     pub modes: Vec<ModeId>,
     /// 虚拟触控板配置
@@ -140,7 +142,8 @@ impl Default for AppConfig {
             idle_timeout_ms: 3000,
             long_press_ms: 320,
             drag_threshold_px: 10.0,
-            edge_snap: false,
+            edge_snap: true,
+            edge_snap_distance_px: 42,
             modes: vec![ModeId::Ball, ModeId::Mouse],
             trackpad: TrackpadConfig::default(),
             radial: RadialConfig::default(),

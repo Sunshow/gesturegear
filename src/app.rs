@@ -354,6 +354,8 @@ enum BallGesture {
     Pressed {
         touch_id: Option<i32>, // None 表示物理鼠标左键操作
         down_at: Instant,
+        origin_win_x: i32,
+        origin_win_y: i32,
         start_global_x: f64,
         start_global_y: f64,
         grab_offset_x: f64,
@@ -361,11 +363,15 @@ enum BallGesture {
     },
     Dragging {
         touch_id: Option<i32>,
+        origin_win_x: i32,
+        origin_win_y: i32,
         grab_offset_x: f64,
         grab_offset_y: f64,
     },
     RadialHold {
         touch_id: Option<i32>,
+        origin_win_x: i32,
+        origin_win_y: i32,
     },
 }
 
@@ -393,7 +399,7 @@ struct TrackpadState {
     window: LayerWindow,
     zones: TrackpadZones,
     touches: HashMap<i32, TrackpadTouchPoint>,
-    header_grab_offset: Option<(f64, f64)>,
+    header_grab: Option<(i32, i32, f64, f64)>,
     two_finger_gesture: bool,
     two_finger_start: Option<Instant>,
     two_finger_last_center: Option<(f64, f64)>,
@@ -528,7 +534,8 @@ impl AppState {
         }
 
         let bsize = self.ball_surface_size();
-        let default_x = (self.screen_w as i32 - bsize as i32 - 18).max(8);
+        // 默认位置在屏幕内侧留足半径余量，开箱长按即可完整展开 360° 环形轮盘
+        let default_x = (self.screen_w as i32 - bsize as i32 - 200).max(8);
         let default_y = ((self.screen_h as i32) * 2 / 5).clamp(40, (self.screen_h as i32 - bsize as i32 - 12).max(40));
 
         let (bx, by) = self.clamp_ball_pos(
@@ -553,16 +560,48 @@ impl AppState {
     fn clamp_ball_pos(&self, x: i32, y: i32) -> (i32, i32) {
         let bsize = self.ball_surface_size() as i32;
         let max_x = (self.screen_w as i32 - bsize - 4).max(4);
-        let max_y = (self.screen_h as i32 - bsize - 4).max(34);
-        (x.clamp(4, max_x), y.clamp(34, max_y))
+        let max_y = (self.screen_h as i32 - bsize - 4).max(4);
+        (x.clamp(4, max_x), y.clamp(4, max_y))
+    }
+
+    /// 仅当悬浮球被拖到靠近屏幕边缘 (<= snap_dist) 时自动贴边吸附；在屏幕中间区域完全自由停放
+    pub fn snap_ball_pos(
+        x: i32,
+        y: i32,
+        bsize: i32,
+        screen_w: i32,
+        screen_h: i32,
+        snap_dist: i32,
+    ) -> (i32, i32) {
+        let min_x = 6;
+        let max_x = (screen_w - bsize - 6).max(min_x);
+        let min_y = 6;
+        let max_y = (screen_h - bsize - 6).max(min_y);
+        let mut sx = x.clamp(min_x, max_x);
+        let mut sy = y.clamp(min_y, max_y);
+        let d = snap_dist.max(0);
+
+        if sx <= min_x + d {
+            sx = min_x;
+        } else if sx >= max_x - d {
+            sx = max_x;
+        }
+
+        let top_bar_y = 34.min(max_y);
+        if sy <= top_bar_y + d {
+            sy = top_bar_y;
+        } else if sy >= max_y - d {
+            sy = max_y;
+        }
+        (sx, sy)
     }
 
     fn clamp_trackpad_pos(&self, x: i32, y: i32) -> (i32, i32) {
         let tw = self.config.trackpad.width as i32;
         let th = self.config.trackpad.height as i32;
         let max_x = (self.screen_w as i32 - tw - 6).max(6);
-        let max_y = (self.screen_h as i32 - th - 6).max(34);
-        (x.clamp(6, max_x), y.clamp(34, max_y))
+        let max_y = (self.screen_h as i32 - th - 6).max(6);
+        (x.clamp(6, max_x), y.clamp(6, max_y))
     }
 
     pub fn touch_activity(&mut self) {
@@ -617,17 +656,25 @@ impl AppState {
         let now = Instant::now();
 
         // 1. 检查悬浮球长按展开环形轮盘菜单
-        let mut trigger_long_press: Option<Option<i32>> = None;
+        let mut trigger_long_press: Option<(Option<i32>, i32, i32)> = None;
         if let BallGesture::Pressed {
-            touch_id, down_at, ..
+            touch_id,
+            down_at,
+            origin_win_x,
+            origin_win_y,
+            ..
         } = &self.ball_gesture
         {
             if now.duration_since(*down_at) >= Duration::from_millis(self.config.long_press_ms) {
-                trigger_long_press = Some(*touch_id);
+                trigger_long_press = Some((*touch_id, *origin_win_x, *origin_win_y));
             }
         }
-        if let Some(tid) = trigger_long_press {
-            self.ball_gesture = BallGesture::RadialHold { touch_id: tid };
+        if let Some((tid, ox, oy)) = trigger_long_press {
+            self.ball_gesture = BallGesture::RadialHold {
+                touch_id: tid,
+                origin_win_x: ox,
+                origin_win_y: oy,
+            };
             self.open_radial_menu(qh, false);
         }
 
@@ -882,7 +929,7 @@ impl AppState {
             window: win,
             zones,
             touches: HashMap::new(),
-            header_grab_offset: None,
+            header_grab: None,
             two_finger_gesture: false,
             two_finger_start: None,
             two_finger_last_center: None,
@@ -910,13 +957,17 @@ impl AppState {
         let Some(bw) = &mut self.ball_win else {
             return;
         };
-        let gx = bw.pos.active_x as f64 + lx;
-        let gy = bw.pos.active_y as f64 + ly;
+        let origin_win_x = bw.pos.active_x;
+        let origin_win_y = bw.pos.active_y;
+        let gx = origin_win_x as f64 + lx;
+        let gy = origin_win_y as f64 + ly;
         bw.needs_redraw = true;
 
         self.ball_gesture = BallGesture::Pressed {
             touch_id,
             down_at: Instant::now(),
+            origin_win_x,
+            origin_win_y,
             start_global_x: gx,
             start_global_y: gy,
             grab_offset_x: lx,
@@ -935,22 +986,34 @@ impl AppState {
         let Some(bw) = &self.ball_win else {
             return;
         };
-        let gx = bw.pos.active_x as f64 + lx;
-        let gy = bw.pos.active_y as f64 + ly;
+        let cur_active_x = bw.pos.active_x;
+        let cur_active_y = bw.pos.active_y;
 
         match self.ball_gesture.clone() {
             BallGesture::Pressed {
                 touch_id: active_tid,
+                origin_win_x,
+                origin_win_y,
                 start_global_x,
                 start_global_y,
                 grab_offset_x,
                 grab_offset_y,
                 ..
             } if active_tid == touch_id => {
+                // Hyprland 的 wl_touch 在按下时锁存 touchSurfaceOrigin，拖动期间局部坐标均相对于按下时的窗口原点
+                let (base_x, base_y) = if touch_id.is_some() {
+                    (origin_win_x, origin_win_y)
+                } else {
+                    (cur_active_x, cur_active_y)
+                };
+                let gx = base_x as f64 + lx;
+                let gy = base_y as f64 + ly;
                 let dist = ((gx - start_global_x).powi(2) + (gy - start_global_y).powi(2)).sqrt();
                 if dist >= self.config.drag_threshold_px {
                     self.ball_gesture = BallGesture::Dragging {
                         touch_id,
+                        origin_win_x,
+                        origin_win_y,
                         grab_offset_x,
                         grab_offset_y,
                     };
@@ -964,9 +1027,18 @@ impl AppState {
             }
             BallGesture::Dragging {
                 touch_id: active_tid,
+                origin_win_x,
+                origin_win_y,
                 grab_offset_x,
                 grab_offset_y,
             } if active_tid == touch_id => {
+                let (base_x, base_y) = if touch_id.is_some() {
+                    (origin_win_x, origin_win_y)
+                } else {
+                    (cur_active_x, cur_active_y)
+                };
+                let gx = base_x as f64 + lx;
+                let gy = base_y as f64 + ly;
                 let new_x = (gx - grab_offset_x).round() as i32;
                 let new_y = (gy - grab_offset_y).round() as i32;
                 let (cx, cy) = self.clamp_ball_pos(new_x, new_y);
@@ -976,7 +1048,16 @@ impl AppState {
             }
             BallGesture::RadialHold {
                 touch_id: active_tid,
+                origin_win_x,
+                origin_win_y,
             } if active_tid == touch_id => {
+                let (base_x, base_y) = if touch_id.is_some() {
+                    (origin_win_x, origin_win_y)
+                } else {
+                    (cur_active_x, cur_active_y)
+                };
+                let gx = base_x as f64 + lx;
+                let gy = base_y as f64 + ly;
                 if let Some(rs) = &mut self.radial_state {
                     let next_sector = match rs.layout.hit_test_global(gx as f32, gy as f32, true) {
                         RadialHit::Sector(idx) => Some(idx),
@@ -1015,17 +1096,21 @@ impl AppState {
                 self.ball_gesture = BallGesture::Idle;
                 let bsize = self.ball_surface_size() as i32;
                 let edge_snap = self.config.edge_snap;
+                let snap_dist = self.config.edge_snap_distance_px;
                 let screen_w = self.screen_w as i32;
+                let screen_h = self.screen_h as i32;
                 if let Some(bw) = &mut self.ball_win {
                     let mut final_x = bw.pos.target_x;
-                    let final_y = bw.pos.target_y;
+                    let mut final_y = bw.pos.target_y;
                     if edge_snap {
-                        if final_x + bsize / 2 < screen_w / 2 {
-                            final_x = 6;
-                        } else {
-                            final_x = (screen_w - bsize - 6).max(6);
+                        let (sx, sy) = Self::snap_ball_pos(
+                            final_x, final_y, bsize, screen_w, screen_h, snap_dist,
+                        );
+                        if sx != final_x || sy != final_y {
+                            final_x = sx;
+                            final_y = sy;
+                            bw.request_move(final_x, final_y, conn, qh);
                         }
-                        bw.request_move(final_x, final_y, conn, qh);
                     }
                     bw.needs_redraw = true;
                     self.persist.ball_x = Some(final_x);
@@ -1035,6 +1120,7 @@ impl AppState {
             }
             BallGesture::RadialHold {
                 touch_id: active_tid,
+                ..
             } if active_tid == touch_id => {
                 self.ball_gesture = BallGesture::Idle;
                 let chosen = self.radial_state.as_ref().and_then(|r| r.active_sector);
@@ -1112,7 +1198,7 @@ impl AppState {
 
         match zone {
             TrackpadHit::HeaderDrag => {
-                tp.header_grab_offset = Some((lx, ly));
+                tp.header_grab = Some((tp.window.pos.active_x, tp.window.pos.active_y, lx, ly));
             }
             TrackpadHit::BtnLeft => {
                 if self.input_engine.drag_locked {
@@ -1223,9 +1309,14 @@ impl AppState {
 
         match zone {
             TrackpadHit::HeaderDrag => {
-                if let Some((ox, oy)) = tp.header_grab_offset {
-                    let nx = (gx - ox).round() as i32;
-                    let ny = (gy - oy).round() as i32;
+                if let Some((orig_x, orig_y, ox, oy)) = tp.header_grab {
+                    let (base_x, base_y) = if id >= 0 {
+                        (orig_x, orig_y)
+                    } else {
+                        (tp.window.pos.active_x, tp.window.pos.active_y)
+                    };
+                    let nx = (base_x as f64 + lx - ox).round() as i32;
+                    let ny = (base_y as f64 + ly - oy).round() as i32;
                     let (cx, cy) = self.clamp_trackpad_pos(nx, ny);
                     if let Some(tp_mut) = &mut self.trackpad_state {
                         tp_mut.window.request_move(cx, cy, conn, qh);
@@ -1301,7 +1392,7 @@ impl AppState {
                     }
                 }
                 TrackpadHit::HeaderDrag => {
-                    tp.header_grab_offset = None;
+                    tp.header_grab = None;
                     save_trackpad_pos = Some((tp.window.pos.target_x, tp.window.pos.target_y));
                 }
                 TrackpadHit::BtnLeft => {
@@ -1741,6 +1832,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     }
                     | BallGesture::RadialHold {
                         touch_id: Some(tid),
+                        ..
                     } => *tid == id,
                     _ => false,
                 };
@@ -1767,6 +1859,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     }
                     | BallGesture::RadialHold {
                         touch_id: Some(tid),
+                        ..
                     } => *tid == id,
                     _ => false,
                 };
@@ -1789,6 +1882,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     tp.touch_indicator = None;
                     tp.two_finger_gesture = false;
                     tp.double_tap_dragging = false;
+                    tp.header_grab = None;
                     tp.btn_left_finger_held = false;
                     tp.window.needs_redraw = true;
                 }
@@ -1996,5 +2090,20 @@ impl Dispatch<ZwpVirtualKeyboardV1, ()> for AppState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_ball_pos_keeps_interior_free_and_snaps_only_near_edges() {
+        assert_eq!(AppState::snap_ball_pos(820, 540, 68, 1696, 1200, 42), (820, 540));
+        assert_eq!(AppState::snap_ball_pos(300, 260, 68, 1696, 1200, 42), (300, 260));
+        assert_eq!(AppState::snap_ball_pos(38, 540, 68, 1696, 1200, 42), (6, 540));
+        assert_eq!(AppState::snap_ball_pos(1595, 540, 68, 1696, 1200, 42), (1622, 540));
+        assert_eq!(AppState::snap_ball_pos(820, 60, 68, 1696, 1200, 42), (820, 34));
+        assert_eq!(AppState::snap_ball_pos(820, 1100, 68, 1696, 1200, 42), (820, 1126));
     }
 }

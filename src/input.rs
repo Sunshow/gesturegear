@@ -88,6 +88,7 @@ const MINIMAL_XKB_KEYMAP: &str = r#"xkb_keymap {
         interpret Super_L { action = SetMods(modifiers=Mod4); };
     };
     xkb_symbols "minimal" {
+        name[Group1] = "English (US)";
         key <ESC>  { [ Escape ] };
         key <AE01> { [ 1, exclam ] };
         key <AE02> { [ 2, at ] };
