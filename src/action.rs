@@ -10,12 +10,39 @@ use crate::input::{
     KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_GRAVE, KEY_HOME, KEY_INSERT,
     KEY_LEFT, KEY_LEFTBRACE, KEY_MINUS, KEY_PAGEDOWN, KEY_PAGEUP, KEY_PAUSE, KEY_RIGHT,
     KEY_RIGHTBRACE, KEY_S, KEY_SCROLLLOCK, KEY_SEMICOLON, KEY_SLASH, KEY_SPACE, KEY_SYSRQ,
-    KEY_T, KEY_TAB, KEY_UP, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z, MOD_ALT, MOD_CTRL, MOD_SHIFT,
-    MOD_SUPER,
+    KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL,
+    KEY_RIGHTMETA, KEY_RIGHTSHIFT, KEY_K, KEY_T, KEY_TAB, KEY_U, KEY_UP, KEY_V, KEY_W, KEY_X,
+    KEY_Y, KEY_Z, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER,
 };
 
+/// 按下语音触发键并保持按住（用于物理按键同款的按住说话、松开停止）
+pub fn press_voice_key(
+    engine: &mut VirtualInputEngine,
+    conn: &Connection,
+    voice_key: &str,
+) -> bool {
+    if let Some((mods, key)) = parse_key_chord(voice_key) {
+        engine.hold_chord_down(conn, mods, key);
+        true
+    } else {
+        eprintln!("[gesturegear] 无法解析语音输入快捷键: {}", voice_key);
+        false
+    }
+}
+
+/// 松开当前按住的语音触发键
+pub fn release_voice_key(engine: &mut VirtualInputEngine, conn: Option<&Connection>) {
+    engine.hold_chord_up(conn);
+}
+
 /// 执行环形轮盘菜单或虚拟键盘快捷键栏配置的动作
-pub fn execute_action(action_spec: &str, engine: &mut VirtualInputEngine, conn: &Connection) {
+/// `voice_key` 为 Agent 配置中自定义的语音输入触发键（例如 RIGHTALT / RIGHTSUPER）
+pub fn execute_action(
+    action_spec: &str,
+    engine: &mut VirtualInputEngine,
+    conn: &Connection,
+    voice_key: &str,
+) {
     let spec = action_spec.trim();
     match spec {
         "copy" => {
@@ -74,6 +101,19 @@ pub fn execute_action(action_spec: &str, engine: &mut VirtualInputEngine, conn: 
         "middle_click" => {
             engine.click_button(BTN_MIDDLE);
         }
+        "voice" | "voice_input" => {
+            if let Some((mods, key)) = parse_key_chord(voice_key) {
+                engine.send_key_chord(conn, mods, key);
+            } else {
+                eprintln!("[gesturegear] 无法解析语音输入快捷键: {}", voice_key);
+            }
+        }
+        "clear_input" | "clear_line" | "delete_line" | "clear_agent_input" => {
+            // 先删除光标前内容再删除光标后内容，整行/整个 Agent 输入区一次清空
+            engine.send_key_chord(conn, MOD_CTRL, KEY_U);
+            std::thread::sleep(Duration::from_millis(18));
+            engine.send_key_chord(conn, MOD_CTRL, KEY_K);
+        }
         "close_window" => {
             let ok = hypr_request("dispatch hl.dsp.window.close()")
                 .map(|r| r.trim() == "ok")
@@ -88,7 +128,7 @@ pub fn execute_action(action_spec: &str, engine: &mut VirtualInputEngine, conn: 
                     if i > 0 {
                         std::thread::sleep(Duration::from_millis(16));
                     }
-                    execute_action(step, engine, conn);
+                    execute_action(step, engine, conn, voice_key);
                 }
             } else if let Some(txt) = other.strip_prefix("submit:") {
                 inject_text(txt, true, engine, conn);
@@ -219,6 +259,18 @@ pub fn parse_key_chord(spec: &str) -> Option<(u32, u32)> {
             "SHIFT" => mods |= MOD_SHIFT,
             "ALT" => mods |= MOD_ALT,
             "SUPER" | "WIN" | "META" => mods |= MOD_SUPER,
+            "RIGHTALT" | "RALT" | "ALT_R" | "RIGHT_ALT" => key = Some(KEY_RIGHTALT),
+            "RIGHTSUPER" | "RSUPER" | "SUPER_R" | "RIGHT_SUPER" | "RWIN" | "RIGHTMETA" => {
+                key = Some(KEY_RIGHTMETA)
+            }
+            "LEFTALT" | "LALT" | "ALT_L" | "LEFT_ALT" => key = Some(KEY_LEFTALT),
+            "LEFTSUPER" | "LSUPER" | "SUPER_L" | "LEFT_SUPER" | "LWIN" | "LEFTMETA" => {
+                key = Some(KEY_LEFTMETA)
+            }
+            "RIGHTCTRL" | "RCTRL" | "CTRL_R" => key = Some(KEY_RIGHTCTRL),
+            "LEFTCTRL" | "LCTRL" | "CTRL_L" => key = Some(KEY_LEFTCTRL),
+            "RIGHTSHIFT" | "RSHIFT" | "SHIFT_R" => key = Some(KEY_RIGHTSHIFT),
+            "LEFTSHIFT" | "LSHIFT" | "SHIFT_L" => key = Some(KEY_LEFTSHIFT),
             "ESC" | "ESCAPE" => key = Some(KEY_ESC),
             "F1" => key = Some(KEY_F1),
             "F2" => key = Some(KEY_F2),
@@ -319,5 +371,9 @@ mod tests {
         assert_eq!(parse_key_chord("SUPER+1"), Some((MOD_SUPER, 2)));
         assert_eq!(parse_key_chord("CTRL+/"), Some((MOD_CTRL, KEY_SLASH)));
         assert_eq!(parse_key_chord("PGUP"), Some((0, KEY_PAGEUP)));
+        assert_eq!(parse_key_chord("RIGHTALT"), Some((0, KEY_RIGHTALT)));
+        assert_eq!(parse_key_chord("ALT_R"), Some((0, KEY_RIGHTALT)));
+        assert_eq!(parse_key_chord("RIGHTSUPER"), Some((0, KEY_RIGHTMETA)));
+        assert_eq!(parse_key_chord("CTRL+RIGHTALT"), Some((MOD_CTRL, KEY_RIGHTALT)));
     }
 }

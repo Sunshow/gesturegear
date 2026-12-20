@@ -11,6 +11,10 @@ use tiny_skia::{
 };
 
 use crate::agent_pad::{AgentCardStyle, AgentPadLayout};
+use crate::config_ui::{
+    ConfigField, ConfigHit, ConfigUiLayout, ConfigUiState, ACTION_PRESETS, CARD_STYLES,
+    VOICE_KEY_PRESETS,
+};
 use crate::config::{
     RadialItemConfig, ResolvedPalette, RgbaColor, ShortcutItemConfig, TrackpadConfig,
 };
@@ -1728,6 +1732,7 @@ pub fn draw_agent_pad(
     layout: &AgentPadLayout,
     pressed_cards: &[bool],
     flashing_card: Option<usize>,
+    voice_flash: bool,
     scroll_indicator_y: Option<f32>,
     resizing: bool,
     palette: &ResolvedPalette,
@@ -1836,6 +1841,32 @@ pub fn draw_agent_pad(
             "触控",
             11.0 * hs,
             false,
+            palette,
+            font,
+        );
+    }
+    if let Some(cfg_rect) = layout.config_btn {
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs,
+            cfg_rect,
+            "配置",
+            11.0 * hs,
+            false,
+            palette,
+            font,
+        );
+    }
+    if let Some(voice_rect) = layout.voice_btn {
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs,
+            voice_rect,
+            "🎤 语音",
+            11.0 * hs,
+            voice_flash,
             palette,
             font,
         );
@@ -2286,6 +2317,651 @@ fn draw_line(
     }
 }
 
+
+/// 渲染 Agent 键盘的可视化配置界面（卡片/分区/预设/语音绑定全触控编辑）
+#[allow(clippy::too_many_arguments)]
+pub fn draw_agent_config(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    agent_layout: &AgentPadLayout,
+    cfg_layout: &ConfigUiLayout,
+    cfg: &crate::config::AgentConfig,
+    state: &ConfigUiState,
+    voice_flash: bool,
+    palette: &ResolvedPalette,
+    font: &FontRenderer,
+) {
+    pixmap.fill(Color::TRANSPARENT);
+    let w = cfg_layout.width as f32 * out_scale;
+    let h = cfg_layout.height as f32 * out_scale;
+    let s = cfg_layout.scale as f32;
+    let ss = s * out_scale;
+    let hs = s.clamp(0.82, 1.28) * out_scale;
+
+    // 1. 背景与外边框
+    let card_r = (16.0 * s.clamp(0.75, 1.25)) * out_scale;
+    fill_rounded_rect(
+        pixmap,
+        1.0 * out_scale,
+        1.0 * out_scale,
+        w - 2.0 * out_scale,
+        h - 2.0 * out_scale,
+        card_r,
+        palette.bg,
+    );
+    stroke_rounded_rect(
+        pixmap,
+        1.5 * out_scale,
+        1.5 * out_scale,
+        w - 3.0 * out_scale,
+        h - 3.0 * out_scale,
+        card_r,
+        1.8 * out_scale,
+        palette.accent.with_alpha(180),
+    );
+
+    // 2. 顶栏（拖动、标题与快捷控制）
+    let header_h = cfg_layout.header_h as f32 * out_scale;
+    let grip_x = 12.0 * hs;
+    let grip_w = 22.0 * hs;
+    fill_rounded_rect(
+        pixmap,
+        grip_x,
+        header_h * 0.5 - 2.0 * out_scale,
+        grip_w,
+        4.0 * out_scale,
+        2.0 * out_scale,
+        palette.fg.with_alpha(115),
+    );
+    let title_left = grip_x + grip_w + 10.0 * out_scale;
+    let controls_left = agent_layout
+        .switch_keyboard_btn
+        .or(agent_layout.switch_mouse_btn)
+        .or(agent_layout.voice_btn)
+        .or(agent_layout.config_btn)
+        .unwrap_or(agent_layout.zoom_out_btn)
+        .0 as f32
+        * out_scale;
+    let title_w = (controls_left - 6.0 * out_scale - title_left).max(30.0);
+    let title_txt = if state
+        .saved_flash_until
+        .map(|t| std::time::Instant::now() < t)
+        .unwrap_or(false)
+    {
+        "Agent 配置 · 已保存 ✓"
+    } else {
+        "Agent 配置"
+    };
+    font.draw_text_fitted(
+        &mut pixmap.as_mut(),
+        title_txt,
+        title_left + title_w * 0.5,
+        header_h * 0.52,
+        12.4 * hs,
+        title_w,
+        palette.accent,
+    );
+
+    if let Some(r) = agent_layout.switch_keyboard_btn {
+        draw_header_chip(pixmap, out_scale, hs, r, "87键", 11.0 * hs, false, palette, font);
+    }
+    if let Some(r) = agent_layout.switch_mouse_btn {
+        draw_header_chip(pixmap, out_scale, hs, r, "触控", 11.0 * hs, false, palette, font);
+    }
+    if let Some(r) = agent_layout.voice_btn {
+        draw_header_chip(pixmap, out_scale, hs, r, "🎤 语音", 11.0 * hs, voice_flash, palette, font);
+    }
+    if let Some(r) = agent_layout.config_btn {
+        draw_header_chip(pixmap, out_scale, hs, r, "返回", 11.0 * hs, true, palette, font);
+    }
+    draw_header_chip(pixmap, out_scale, hs, agent_layout.zoom_out_btn, "−", 14.8 * hs, false, palette, font);
+    let pct_label = format!("{}%", (agent_layout.scale * 100.0).round() as i32);
+    draw_header_chip(pixmap, out_scale, hs, agent_layout.zoom_reset_btn, &pct_label, 11.0 * hs, false, palette, font);
+    draw_header_chip(pixmap, out_scale, hs, agent_layout.zoom_in_btn, "+", 14.8 * hs, false, palette, font);
+    draw_header_chip(pixmap, out_scale, hs, agent_layout.close_btn, "×", 16.2 * hs, false, palette, font);
+
+    let field_font = (10.6 * ss).clamp(7.0 * out_scale, 22.0 * out_scale);
+    let chip_font = (10.0 * ss).clamp(6.5 * out_scale, 20.0 * out_scale);
+    let label_font = (10.4 * ss).clamp(6.5 * out_scale, 20.0 * out_scale);
+
+    // 3. 语音快捷键行
+    let (vlx, vly, vlw, vlh) = scale_rect(cfg_layout.voice_label_rect, out_scale);
+    font.draw_text_fitted(
+        &mut pixmap.as_mut(),
+        "🎤 语音键",
+        vlx + vlw * 0.5,
+        vly + vlh * 0.52,
+        label_font,
+        vlw - 2.0 * out_scale,
+        palette.fg.with_alpha(225),
+    );
+    let current_voice = cfg.voice_key.trim().to_ascii_uppercase();
+    for (i, r) in &cfg_layout.voice_buttons {
+        let (key, label) = VOICE_KEY_PRESETS[*i];
+        let active = current_voice == key;
+        draw_header_chip(pixmap, out_scale, s, *r, label, chip_font, active, palette, font);
+    }
+    let is_preset = VOICE_KEY_PRESETS
+        .iter()
+        .any(|(k, _)| current_voice == *k);
+    let voice_editing = state
+        .editing
+        .as_ref()
+        .map(|e| e.field == ConfigField::VoiceKey)
+        .unwrap_or(false);
+    let custom_label = if voice_editing {
+        format!(
+            "{}▏",
+            state
+                .field_value(cfg, ConfigField::VoiceKey)
+                .chars()
+                .rev()
+                .take(7)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect::<String>()
+        )
+    } else if is_preset {
+        "自定义".to_string()
+    } else {
+        cfg.voice_key.chars().take(7).collect::<String>()
+    };
+    let (cx, cy, cw, ch) = scale_rect(cfg_layout.voice_custom_rect, out_scale);
+    fill_rounded_rect(
+        pixmap,
+        cx + 1.5 * out_scale,
+        cy + 1.5 * out_scale,
+        cw - 3.0 * out_scale,
+        ch - 3.0 * out_scale,
+        6.5 * hs,
+        if voice_editing || !is_preset {
+            palette.accent.with_alpha(225)
+        } else {
+            palette.fg.with_alpha(28)
+        },
+    );
+    if voice_editing {
+        stroke_rounded_rect(
+            pixmap,
+            cx + 1.5 * out_scale,
+            cy + 1.5 * out_scale,
+            cw - 3.0 * out_scale,
+            ch - 3.0 * out_scale,
+            6.5 * hs,
+            1.2 * out_scale,
+            palette.fg.with_alpha(235),
+        );
+    }
+    let custom_fg = if voice_editing || !is_preset {
+        palette.bg.with_alpha(255)
+    } else {
+        palette.fg.with_alpha(228)
+    };
+    font.draw_text_fitted(
+        &mut pixmap.as_mut(),
+        &custom_label,
+        cx + cw * 0.5,
+        cy + ch * 0.51,
+        chip_font,
+        cw - 4.0 * out_scale,
+        custom_fg,
+    );
+
+    // 4. 左侧：预设选择行
+    draw_header_chip(pixmap, out_scale, s, cfg_layout.prev_profile, "◀", chip_font, false, palette, font);
+    draw_header_chip(pixmap, out_scale, s, cfg_layout.next_profile, "▶", chip_font, false, palette, font);
+    draw_header_chip(pixmap, out_scale, s, cfg_layout.add_profile, "+", chip_font, false, palette, font);
+    draw_header_chip(pixmap, out_scale, s, cfg_layout.del_profile, "×", chip_font, false, palette, font);
+
+    let (fnx, fny, fnw, fnh) = scale_rect(cfg_layout.profile_name_rect, out_scale);
+    let profile_editing = state
+        .editing
+        .as_ref()
+        .map(|e| e.field == ConfigField::ProfileName)
+        .unwrap_or(false);
+    draw_config_field_box(
+        pixmap,
+        out_scale,
+        s,
+        (fnx, fny, fnw, fnh),
+        "预设",
+        &state.field_value(cfg, ConfigField::ProfileName),
+        profile_editing,
+        palette,
+        font,
+        field_font,
+    );
+
+    // 5. 左侧：分区选择行
+    for (sel, r) in &cfg_layout.zone_buttons {
+        let label = match sel {
+            crate::config_ui::ZoneSel::Left => "左区".to_string(),
+            crate::config_ui::ZoneSel::Main(i) => {
+                let z = cfg.profiles.get(state.profile_idx).and_then(|p| p.zones.get(*i));
+                match z {
+                    Some(z) if !z.title.trim().is_empty() => z.title.chars().take(4).collect(),
+                    _ => format!("主{}", i + 1),
+                }
+            }
+        };
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            s,
+            *r,
+            &label,
+            chip_font,
+            state.zone_sel == *sel,
+            palette,
+            font,
+        );
+    }
+    draw_header_chip(pixmap, out_scale, s, cfg_layout.add_zone, "+分区", chip_font, false, palette, font);
+    draw_header_chip(pixmap, out_scale, s, cfg_layout.del_zone, "删整区", chip_font, false, palette, font);
+
+    // 6. 左侧：当前分区卡片列表
+    let (lx, ly, lw, lh) = scale_rect(
+        (
+            cfg_layout.left_x,
+            cfg_layout.card_list_y,
+            cfg_layout.left_w,
+            cfg_layout.card_list_h,
+        ),
+        out_scale,
+    );
+    fill_rounded_rect(
+        pixmap,
+        lx,
+        ly,
+        lw,
+        lh,
+        (9.0 * s).clamp(5.0, 14.0) * out_scale,
+        RgbaColor::new(palette.fg.r, palette.fg.g, palette.fg.b, 14),
+    );
+    stroke_rounded_rect(
+        pixmap,
+        lx,
+        ly,
+        lw,
+        lh,
+        (9.0 * s).clamp(5.0, 14.0) * out_scale,
+        1.0 * out_scale,
+        palette.fg.with_alpha(34),
+    );
+    let header_h_card = cfg_layout.card_list_header_h as f32 * out_scale;
+    font.draw_text_fitted(
+        &mut pixmap.as_mut(),
+        "卡片列表 · 选中卡片后在右侧编辑",
+        lx + lw * 0.5,
+        ly + header_h_card * 0.55,
+        (9.4 * ss).clamp(6.2 * out_scale, 18.0 * out_scale),
+        lw - 8.0 * out_scale,
+        palette.fg.with_alpha(150),
+    );
+    if cfg_layout.card_rects.is_empty() {
+        font.draw_text_fitted(
+            &mut pixmap.as_mut(),
+            "暂无卡片，点下方 +卡片 新增",
+            lx + lw * 0.5,
+            ly + header_h_card + (lh - header_h_card) * 0.5,
+            label_font,
+            lw - 8.0 * out_scale,
+            palette.fg.with_alpha(120),
+        );
+    }
+    for (idx, r) in &cfg_layout.card_rects {
+        let (cx, cy, cw, ch) = scale_rect(*r, out_scale);
+        let selected = *idx == state.card_idx;
+        let card = state
+            .selected_zone(cfg)
+            .and_then(|z| z.items.get(*idx));
+        let label = card.map(|c| c.label.as_str()).unwrap_or("(空)");
+        let fill = if selected {
+            palette.accent.with_alpha(110)
+        } else {
+            RgbaColor::new(palette.fg.r, palette.fg.g, palette.fg.b, 18)
+        };
+        fill_rounded_rect(pixmap, cx, cy, cw, ch, 6.5 * out_scale, fill);
+        if selected {
+            stroke_rounded_rect(
+                pixmap,
+                cx,
+                cy,
+                cw,
+                ch,
+                6.5 * out_scale,
+                1.15 * out_scale,
+                palette.accent.with_alpha(235),
+            );
+        }
+        font.draw_text_fitted(
+            &mut pixmap.as_mut(),
+            label,
+            cx + cw * 0.5,
+            cy + ch * 0.52,
+            chip_font,
+            cw - 8.0 * out_scale,
+            palette.fg.with_alpha(if selected { 255 } else { 215 }),
+        );
+    }
+
+    // 7. 左侧底部卡片工具条
+    let foot_btns = [
+        (cfg_layout.add_card, "+卡片", false),
+        (cfg_layout.del_card, "删卡片", false),
+        (cfg_layout.del_row, "删整行", false),
+        (cfg_layout.card_up, "上移", false),
+        (cfg_layout.card_down, "下移", false),
+    ];
+    for (r, label, active) in foot_btns {
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            s,
+            r,
+            label,
+            chip_font,
+            active,
+            palette,
+            font,
+        );
+    }
+
+    // 8. 右侧属性编辑面板
+    let panel_r = (10.0 * s).clamp(6.0, 16.0) * out_scale;
+    let (pnx, pny, pnw, pnh) = scale_rect(
+        (
+            cfg_layout.right_x,
+            cfg_layout.main_y,
+            cfg_layout.right_w,
+            (cfg_layout.content_bottom - cfg_layout.main_y).max(20.0),
+        ),
+        out_scale,
+    );
+    fill_rounded_rect(
+        pixmap,
+        pnx,
+        pny,
+        pnw,
+        pnh,
+        panel_r,
+        RgbaColor::new(palette.fg.r, palette.fg.g, palette.fg.b, 12),
+    );
+    stroke_rounded_rect(
+        pixmap,
+        pnx,
+        pny,
+        pnw,
+        pnh,
+        panel_r,
+        1.0 * out_scale,
+        palette.fg.with_alpha(32),
+    );
+
+    let selected_card = state.selected_card(cfg);
+    for (field, r) in &cfg_layout.field_rects {
+        let (fx, fy, fw, fh) = scale_rect(*r, out_scale);
+        let editing = state
+            .editing
+            .as_ref()
+            .map(|e| e.field == *field)
+            .unwrap_or(false);
+        let val = state.field_value(cfg, *field);
+        draw_config_field_box(
+            pixmap,
+            out_scale,
+            s,
+            (fx, fy, fw, fh),
+            field.title(),
+            &val,
+            editing,
+            palette,
+            font,
+            field_font,
+        );
+    }
+
+    for (i, r) in &cfg_layout.action_preset_rects {
+        let (label, action) = ACTION_PRESETS[*i];
+        let active = selected_card.map(|c| c.action == action).unwrap_or(false);
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            s,
+            *r,
+            label,
+            chip_font,
+            active,
+            palette,
+            font,
+        );
+    }
+
+    for (i, r) in &cfg_layout.style_rects {
+        let (style, label) = CARD_STYLES[*i];
+        let active = selected_card.map(|c| c.style == style).unwrap_or(false);
+        draw_style_chip(
+            pixmap,
+            out_scale,
+            s,
+            *r,
+            label,
+            active,
+            palette,
+            font,
+            chip_font,
+        );
+    }
+
+    // 参数行：跨列 / 行高 / 连发
+    let param_font = (9.8 * ss).clamp(6.3 * out_scale, 19.0 * out_scale);
+    let (smx, smy, smw, smh) = scale_rect(cfg_layout.span_minus, out_scale);
+    draw_header_chip(pixmap, out_scale, s, cfg_layout.span_minus, "−", chip_font, false, palette, font);
+    let (spx, _, _, _) = scale_rect(cfg_layout.span_plus, out_scale);
+    draw_header_chip(pixmap, out_scale, s, cfg_layout.span_plus, "+", chip_font, false, palette, font);
+    let span_txt = format!("跨列 {}", selected_card.map(|c| c.span).unwrap_or(1));
+    font.draw_text_fitted(
+        &mut pixmap.as_mut(),
+        &span_txt,
+        (smx + smw + spx) * 0.5,
+        smy + smh * 0.52,
+        param_font,
+        (spx - (smx + smw)).max(10.0),
+        palette.fg.with_alpha(220),
+    );
+    let (wmx, wmy, wmw, wmh) = scale_rect(cfg_layout.weight_minus, out_scale);
+    draw_header_chip(pixmap, out_scale, s, cfg_layout.weight_minus, "−", chip_font, false, palette, font);
+    let (wpx, _, _, _) = scale_rect(cfg_layout.weight_plus, out_scale);
+    draw_header_chip(pixmap, out_scale, s, cfg_layout.weight_plus, "+", chip_font, false, palette, font);
+    let weight_txt = format!(
+        "行高 {:.2}",
+        selected_card.map(|c| c.row_weight).unwrap_or(1.0)
+    );
+    font.draw_text_fitted(
+        &mut pixmap.as_mut(),
+        &weight_txt,
+        (wmx + wmw + wpx) * 0.5,
+        wmy + wmh * 0.52,
+        param_font,
+        (wpx - (wmx + wmw)).max(10.0),
+        palette.fg.with_alpha(220),
+    );
+    let repeat_on = selected_card.map(|c| c.repeatable).unwrap_or(false);
+    let repeat_label = if repeat_on { "连发 开" } else { "连发 关" };
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        s,
+        cfg_layout.repeat_toggle,
+        repeat_label,
+        param_font,
+        repeat_on,
+        palette,
+        font,
+    );
+
+    // 底部撤销 / 恢复预设 / 完成按钮
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        s,
+        cfg_layout.undo_btn,
+        "撤销",
+        10.2 * ss,
+        state.undo_snapshot.is_some(),
+        palette,
+        font,
+    );
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        s,
+        cfg_layout.reset_profile_btn,
+        "恢复预设",
+        10.2 * ss,
+        false,
+        palette,
+        font,
+    );
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        s,
+        cfg_layout.done_btn,
+        "完成并返回键盘",
+        10.6 * ss,
+        true,
+        palette,
+        font,
+    );
+
+    // 右下角缩放抓手
+    let grip_col = palette.fg.with_alpha(135);
+    for i in 0..3 {
+        let span = (5.0 + (i as f32) * 4.2) * out_scale;
+        let margin = 4.2 * out_scale;
+        draw_line(
+            pixmap,
+            w - margin,
+            h - margin - span,
+            w - margin - span,
+            h - margin,
+            1.5 * out_scale,
+            grip_col,
+        );
+    }
+    let _ = ConfigHit::Background;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_config_field_box(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    s: f32,
+    rect: (f32, f32, f32, f32),
+    title: &str,
+    value: &str,
+    editing: bool,
+    palette: &ResolvedPalette,
+    font: &FontRenderer,
+    font_px: f32,
+) {
+    let (fx, fy, fw, fh) = rect;
+    let r = 6.5 * s * out_scale;
+    fill_rounded_rect(
+        pixmap,
+        fx,
+        fy,
+        fw,
+        fh,
+        r,
+        RgbaColor::new(palette.fg.r, palette.fg.g, palette.fg.b, 18),
+    );
+    stroke_rounded_rect(
+        pixmap,
+        fx,
+        fy,
+        fw,
+        fh,
+        r,
+        1.1 * out_scale,
+        if editing {
+            palette.accent
+        } else {
+            palette.fg.with_alpha(45)
+        },
+    );
+    let title_w = (fw * 0.30).clamp(22.0 * out_scale, 90.0 * out_scale);
+    font.draw_text_fitted(
+        &mut pixmap.as_mut(),
+        title,
+        fx + title_w * 0.5 + 2.0 * out_scale,
+        fy + fh * 0.52,
+        font_px,
+        title_w - 4.0 * out_scale,
+        palette.fg.with_alpha(150),
+    );
+    let vx = fx + title_w + 3.0 * out_scale;
+    let vw = (fw - title_w - 6.0 * out_scale).max(10.0);
+    let shown = if editing {
+        format!("{}▏", value)
+    } else if value.is_empty() {
+        "（空）".to_string()
+    } else {
+        value.to_string()
+    };
+    font.draw_text_fitted(
+        &mut pixmap.as_mut(),
+        &shown,
+        vx + vw * 0.5,
+        fy + fh * 0.52,
+        font_px,
+        vw,
+        palette.fg.with_alpha(if editing { 255 } else { 225 }),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_style_chip(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    s: f32,
+    rect: (f64, f64, f64, f64),
+    label: &str,
+    active: bool,
+    palette: &ResolvedPalette,
+    font: &FontRenderer,
+    font_px: f32,
+) {
+    let (bx, by, bw, bh) = scale_rect(rect, out_scale);
+    let pad = 1.5 * out_scale;
+    let rx = bx + pad;
+    let ry = by + pad;
+    let rw = (bw - pad * 2.0).max(8.0);
+    let rh = (bh - pad * 2.0).max(8.0);
+    let style = match label {
+        "成功" => AgentCardStyle::Success,
+        "危险" => AgentCardStyle::Danger,
+        "警告" => AgentCardStyle::Warning,
+        "主要" => AgentCardStyle::Primary,
+        "强调" => AgentCardStyle::Accent,
+        _ => AgentCardStyle::Normal,
+    };
+    let (fill, border, bw_px, fg, _) = resolve_agent_card_colors(style, active, out_scale, palette);
+    fill_rounded_rect(pixmap, rx, ry, rw, rh, 6.5 * s * out_scale, fill);
+    stroke_rounded_rect(pixmap, rx, ry, rw, rh, 6.5 * s * out_scale, bw_px, border);
+    font.draw_text_fitted(
+        &mut pixmap.as_mut(),
+        label,
+        rx + rw * 0.5,
+        ry + rh * 0.52,
+        font_px,
+        rw - 4.0 * out_scale,
+        fg,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2410,6 +3086,7 @@ mod tests {
             &layout,
             &pressed,
             Some(1),
+            false,
             Some(160.0),
             false,
             &palette,
@@ -2430,6 +3107,36 @@ mod tests {
             &font,
         );
         assert!(ball_px.data().chunks_exact(4).any(|px| px[3] > 0));
+    }
+
+    #[test]
+    fn draw_agent_config_renders_all_controls_without_panic() {
+        use crate::config::AppConfig;
+        use crate::config_ui::{ConfigUiLayout, ConfigUiState};
+
+        let cfg = AppConfig::default();
+        let palette = cfg.resolve_palette();
+        let font = FontRenderer::load_system_cjk();
+        let pad = AgentPadLayout::compute(&cfg.agent, 1.15, 0, true, true);
+        let state = ConfigUiState::new(0, 1.0);
+        let layout = ConfigUiLayout::compute(&cfg.agent, &state, &pad);
+        let mut pixmap = Pixmap::new(
+            (layout.width * 2.0).ceil() as u32,
+            (layout.height * 2.0).ceil() as u32,
+        )
+        .unwrap();
+        draw_agent_config(
+            &mut pixmap,
+            2.0,
+            &pad,
+            &layout,
+            &cfg.agent,
+            &state,
+            true,
+            &palette,
+            &font,
+        );
+        assert!(pixmap.data().chunks_exact(4).any(|px| px[3] > 0));
     }
 
     #[test]

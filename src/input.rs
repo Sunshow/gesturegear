@@ -286,6 +286,8 @@ pub struct VirtualInputEngine {
     vk_down_keys: Vec<u32>,
     vk_depressed_mods: u32,
     vk_locked_mods: u32,
+    /// 当前按住未抬起的长按语音组合键 (mods, keycode)
+    held_chord: Option<(u32, u32)>,
 }
 
 impl VirtualInputEngine {
@@ -301,6 +303,7 @@ impl VirtualInputEngine {
             vk_down_keys: Vec::new(),
             vk_depressed_mods: 0,
             vk_locked_mods: 0,
+            held_chord: None,
         }
     }
 
@@ -549,10 +552,91 @@ impl VirtualInputEngine {
         self.vk_down_keys.clear();
         self.vk_depressed_mods = 0;
         self.vk_locked_mods = 0;
+        self.held_chord = None;
     }
 
     pub fn on_leave_keyboard_mode(&mut self) {
         self.release_all_vk_keys();
+    }
+
+    /// 按住语音/组合键（触摸按下时调用，抬起时由 hold_chord_up 释放）
+    pub fn hold_chord_down(&mut self, conn: &Connection, mods: u32, keycode: u32) {
+        self.ensure_keymap();
+        if self.held_chord.is_some() {
+            self.hold_chord_up(None);
+        }
+        let saved_locked = self.vk_locked_mods;
+        self.release_all_vk_keys();
+        let Some(vk) = &self.vkeyboard else {
+            return;
+        };
+        let t = self.now_ms();
+
+        if (mods & MOD_CTRL) != 0 {
+            vk.key(t, KEY_LEFTCTRL, 1);
+            self.vk_down_keys.push(KEY_LEFTCTRL);
+        }
+        if (mods & MOD_SHIFT) != 0 {
+            vk.key(t, KEY_LEFTSHIFT, 1);
+            self.vk_down_keys.push(KEY_LEFTSHIFT);
+        }
+        if (mods & MOD_ALT) != 0 {
+            vk.key(t, KEY_LEFTALT, 1);
+            self.vk_down_keys.push(KEY_LEFTALT);
+        }
+        if (mods & MOD_SUPER) != 0 {
+            vk.key(t, KEY_LEFTMETA, 1);
+            self.vk_down_keys.push(KEY_LEFTMETA);
+        }
+        if mods != 0 {
+            vk.modifiers(mods, 0, 0, 0);
+            self.vk_depressed_mods = mods;
+        } else if saved_locked != 0 {
+            vk.modifiers(0, 0, saved_locked, 0);
+        }
+
+        vk.key(t.wrapping_add(2), keycode, 1);
+        self.vk_down_keys.push(keycode);
+        self.held_chord = Some((mods, keycode));
+        let _ = conn.flush();
+    }
+
+    /// 抬起当前按住的语音/组合键（传 None 时仅写入事件，由主循环 flush）
+    pub fn hold_chord_up(&mut self, conn: Option<&Connection>) {
+        let Some((mods, keycode)) = self.held_chord.take() else {
+            return;
+        };
+        let saved_locked = self.vk_locked_mods;
+        let Some(vk) = &self.vkeyboard else {
+            return;
+        };
+        let t = self.now_ms();
+        vk.key(t, keycode, 0);
+        self.vk_down_keys.retain(|&k| k != keycode);
+
+        if (mods & MOD_CTRL) != 0 {
+            vk.key(t, KEY_LEFTCTRL, 0);
+            self.vk_down_keys.retain(|&k| k != KEY_LEFTCTRL);
+        }
+        if (mods & MOD_SHIFT) != 0 {
+            vk.key(t, KEY_LEFTSHIFT, 0);
+            self.vk_down_keys.retain(|&k| k != KEY_LEFTSHIFT);
+        }
+        if (mods & MOD_ALT) != 0 {
+            vk.key(t, KEY_LEFTALT, 0);
+            self.vk_down_keys.retain(|&k| k != KEY_LEFTALT);
+        }
+        if (mods & MOD_SUPER) != 0 {
+            vk.key(t, KEY_LEFTMETA, 0);
+            self.vk_down_keys.retain(|&k| k != KEY_LEFTMETA);
+        }
+        if mods != 0 || saved_locked != 0 {
+            vk.modifiers(0, 0, saved_locked, 0);
+        }
+        self.vk_depressed_mods = 0;
+        if let Some(c) = conn {
+            let _ = c.flush();
+        }
     }
 
     /// 发送组合快捷键（如 MOD_CTRL + KEY_C）

@@ -66,6 +66,8 @@ pub enum AgentHit {
     ProfileTab(usize),
     SwitchKeyboardBtn,
     SwitchMouseBtn,
+    VoiceBtn,
+    ConfigBtn,
     ZoomOutBtn,
     ZoomResetBtn,
     ZoomInBtn,
@@ -86,6 +88,8 @@ pub struct AgentPadLayout {
     pub active_profile_idx: usize,
     pub switch_keyboard_btn: Option<(f64, f64, f64, f64)>,
     pub switch_mouse_btn: Option<(f64, f64, f64, f64)>,
+    pub voice_btn: Option<(f64, f64, f64, f64)>,
+    pub config_btn: Option<(f64, f64, f64, f64)>,
     pub zoom_out_btn: (f64, f64, f64, f64),
     pub zoom_reset_btn: (f64, f64, f64, f64),
     pub zoom_in_btn: (f64, f64, f64, f64),
@@ -135,6 +139,14 @@ fn pack_zone_rows(zone: &AgentZoneConfig) -> (u32, Vec<PackedRow>) {
         });
     }
     (cols, rows)
+}
+
+/// 返回分区内按自动换行规则划分的每一行所包含的卡片索引（用于整行删除等行级操作）
+pub fn zone_row_groups(zone: &AgentZoneConfig) -> Vec<Vec<usize>> {
+    let (_, rows) = pack_zone_rows(zone);
+    rows.into_iter()
+        .map(|r| r.cells.into_iter().map(|(idx, _, _)| idx).collect())
+        .collect()
 }
 
 impl AgentPadLayout {
@@ -193,6 +205,27 @@ impl AgentPadLayout {
             None
         };
 
+        // 1b. 顶栏「配置」与「语音输入」按钮（极小缩放时为预设标签让出空间）
+        let extra_btns_enabled = sc >= 0.80;
+        let config_btn = if extra_btns_enabled
+            && cursor_right_x - hb_gap - (42.0 * hs).round() > 92.0 * hs
+        {
+            let cw = (42.0 * hs).round();
+            cursor_right_x -= hb_gap + cw;
+            Some((cursor_right_x, hb_y, cw, hb_h))
+        } else {
+            None
+        };
+        let voice_btn = if extra_btns_enabled
+            && cursor_right_x - hb_gap - (56.0 * hs).round() > 92.0 * hs
+        {
+            let vw = (56.0 * hs).round();
+            cursor_right_x -= hb_gap + vw;
+            Some((cursor_right_x, hb_y, vw, hb_h))
+        } else {
+            None
+        };
+
         // 2. 顶栏预设切换标签页（当配置了 >= 2 套预设时显示）
         let fallback_profile = AgentProfileConfig::default();
         let profile_count = cfg.profiles.len();
@@ -211,7 +244,7 @@ impl AgentPadLayout {
             let max_single_tab = (72.0 * hs).round();
             let raw_tab_w =
                 (tabs_avail - tab_gap * ((profile_count - 1) as f64)) / (profile_count as f64);
-            let tab_w = raw_tab_w.clamp(28.0, max_single_tab);
+            let tab_w = raw_tab_w.clamp((18.0 * hs).max(16.0), max_single_tab);
             for (p_i, p) in cfg.profiles.iter().enumerate() {
                 let tx = tabs_left + (p_i as f64) * (tab_w + tab_gap);
                 if tx + tab_w <= cursor_right_x - 4.0 {
@@ -332,6 +365,8 @@ impl AgentPadLayout {
             active_profile_idx: safe_idx,
             switch_keyboard_btn,
             switch_mouse_btn,
+            voice_btn,
+            config_btn,
             zoom_out_btn,
             zoom_reset_btn,
             zoom_in_btn,
@@ -465,6 +500,16 @@ impl AgentPadLayout {
         if let Some(r) = self.switch_keyboard_btn {
             if point_in_rect(lx, ly, r) {
                 return AgentHit::SwitchKeyboardBtn;
+            }
+        }
+        if let Some(r) = self.config_btn {
+            if point_in_rect(lx, ly, r) {
+                return AgentHit::ConfigBtn;
+            }
+        }
+        if let Some(r) = self.voice_btn {
+            if point_in_rect(lx, ly, r) {
+                return AgentHit::VoiceBtn;
             }
         }
         for (idx, (_, r)) in self.profile_tabs.iter().enumerate() {

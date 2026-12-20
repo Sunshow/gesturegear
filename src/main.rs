@@ -2,6 +2,7 @@ mod action;
 mod agent_pad;
 mod app;
 mod config;
+mod config_ui;
 mod input;
 mod keyboard;
 mod modes;
@@ -81,6 +82,7 @@ fn main() {
 
     install_signal_handlers();
 
+    let config_path = AppConfig::config_path(custom_config.as_deref());
     let cfg = AppConfig::load_or_create(custom_config.as_deref());
     let conn = Connection::connect_to_env().unwrap_or_else(|e| {
         eprintln!("[gesturegear] 无法连接到 Wayland 会话 (请确认在 Hyprland/Wayland 下运行): {}", e);
@@ -90,7 +92,7 @@ fn main() {
     let mut event_queue = conn.new_event_queue::<AppState>();
     let qh = event_queue.handle();
 
-    let mut state = AppState::new(cfg, reset_pos);
+    let mut state = AppState::new(cfg, reset_pos, config_path);
     let _registry = conn.display().get_registry(&qh, ());
 
     // 两轮 roundtrip：第一轮绑定全局对象（seat/output/layer_shell/virtual_pointer），第二轮同步输出分辨率/scale与seat能力

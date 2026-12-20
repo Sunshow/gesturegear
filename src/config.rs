@@ -48,6 +48,9 @@ pub struct AgentConfig {
     pub scale_step: f32,
     /// 左侧控制区宽度占比 (0.18 ~ 0.65；若当前预设 left_zone.items 为空则自动隐藏左区并由主区域占满宽度)
     pub left_zone_ratio: f32,
+    /// 语音输入触发按键（例如 "RIGHTALT"、"RIGHTSUPER"、"LEFTALT"、"LEFTSUPER" 或任意 "key:" 风格组合键）
+    /// Agent 键盘顶栏的语音按钮以及任意 action = "voice" 的卡片都会发送该按键（默认右 Alt，兼容 fcitx5 vinput）
+    pub voice_key: String,
     /// 长按支持连发的卡片（如上下方向键）的首次连发延迟毫秒数
     pub repeat_delay_ms: u64,
     /// 连发触发间隔毫秒数
@@ -472,10 +475,19 @@ fn default_agy_profile() -> AgentProfileConfig {
             cols: 2,
             weight: 1.0,
             items: vec![
-                AgentCardConfig::hero("✓ 确认 / 发送", "Enter", "key:ENTER", "success", 2, 1.65),
-                AgentCardConfig::hero("⚡ 模式切换", "Shift+Tab", "key:SHIFT+TAB", "accent", 2, 1.0),
+                AgentCardConfig::hero("✓ 确认 / 发送", "Enter", "key:ENTER", "success", 2, 1.55),
+                AgentCardConfig::hero("🎤 按住说话", "松开结束", "voice", "primary", 2, 1.25),
+                AgentCardConfig::hero("⚡ 模式切换", "Shift+Tab", "key:SHIFT+TAB", "accent", 2, 0.95),
                 AgentCardConfig::styled("✕ 取消", "Esc", "key:ESC", "normal"),
                 AgentCardConfig::styled("⏹ 中断", "Ctrl+C", "key:CTRL+C", "danger"),
+                AgentCardConfig::hero(
+                    "清空输入",
+                    "删除整行 / 整区",
+                    "clear_input",
+                    "warning",
+                    2,
+                    0.85,
+                ),
             ],
         },
         zones: vec![
@@ -535,10 +547,19 @@ fn default_cli_agent_profile() -> AgentProfileConfig {
             cols: 2,
             weight: 1.0,
             items: vec![
-                AgentCardConfig::hero("✓ 批准 / 发送", "Enter", "key:ENTER", "success", 2, 1.65),
-                AgentCardConfig::hero("⚡ 自动放行", "Shift+Tab", "key:SHIFT+TAB", "warning", 2, 1.0),
+                AgentCardConfig::hero("✓ 批准 / 发送", "Enter", "key:ENTER", "success", 2, 1.55),
+                AgentCardConfig::hero("🎤 按住说话", "松开结束", "voice", "primary", 2, 1.25),
+                AgentCardConfig::hero("⚡ 自动放行", "Shift+Tab", "key:SHIFT+TAB", "warning", 2, 0.95),
                 AgentCardConfig::styled("✕ 拒绝", "Esc", "key:ESC", "normal"),
                 AgentCardConfig::styled("⏹ 中断", "Ctrl+C", "key:CTRL+C", "danger"),
+                AgentCardConfig::hero(
+                    "清空输入",
+                    "删除整行 / 整区",
+                    "clear_input",
+                    "warning",
+                    2,
+                    0.85,
+                ),
             ],
         },
         zones: vec![
@@ -601,8 +622,9 @@ fn default_ide_agent_profile() -> AgentProfileConfig {
                     "key:CTRL+ENTER",
                     "success",
                     2,
-                    1.65,
+                    1.55,
                 ),
+                AgentCardConfig::hero("🎤 按住说话", "松开结束", "voice", "primary", 2, 1.25),
                 AgentCardConfig::hero(
                     "⇄ 切 Agent 窗",
                     "Ctrl+Shift+A",
@@ -613,6 +635,14 @@ fn default_ide_agent_profile() -> AgentProfileConfig {
                 ),
                 AgentCardConfig::styled("✕ 拒绝", "Esc", "key:ESC", "normal"),
                 AgentCardConfig::styled("⏹ 停止", "Ctrl+Bksp", "key:CTRL+BACKSPACE", "danger"),
+                AgentCardConfig::hero(
+                    "清空输入",
+                    "删除整行 / 整区",
+                    "clear_input",
+                    "warning",
+                    2,
+                    0.85,
+                ),
             ],
         },
         zones: vec![
@@ -666,6 +696,7 @@ impl Default for AgentConfig {
             scale: 1.0,
             scale_step: 0.10,
             left_zone_ratio: 0.30,
+            voice_key: "RIGHTALT".into(),
             repeat_delay_ms: 380,
             repeat_interval_ms: 65,
             scroll_strip: AgentScrollStripConfig::default(),
@@ -749,6 +780,7 @@ impl AppConfig {
             match fs::read_to_string(&path) {
                 Ok(raw) => match toml::from_str::<AppConfig>(&raw) {
                     Ok(mut cfg) => {
+                        let mut migrated = false;
                         let from_v01 = raw.contains("(\"keyboard\" 为预留扩展)");
                         let from_pre_agent =
                             raw.contains("# modes 可选: \"ball\", \"mouse\", \"keyboard\"\n");
@@ -759,6 +791,37 @@ impl AppConfig {
                             if !cfg.modes.contains(&ModeId::Agent) {
                                 cfg.modes.push(ModeId::Agent);
                             }
+                            migrated = true;
+                        }
+                        // 旧版本配置（尚无 voice_key 字段）：自动在确认卡片下方插入醒目的语音按住说话卡片
+                        if !raw.contains("voice_key") {
+                            let has_voice = |items: &[AgentCardConfig]| {
+                                items.iter().any(|c| c.action.trim() == "voice")
+                            };
+                            for profile in &mut cfg.agent.profiles {
+                                if has_voice(&profile.left_zone.items)
+                                    || profile.zones.iter().any(|z| has_voice(&z.items))
+                                {
+                                    continue;
+                                }
+                                let voice_card = AgentCardConfig::hero(
+                                    "🎤 按住说话",
+                                    "松开结束",
+                                    "voice",
+                                    "primary",
+                                    2,
+                                    1.25,
+                                );
+                                let insert_at = if profile.left_zone.items.is_empty() {
+                                    0
+                                } else {
+                                    1.min(profile.left_zone.items.len())
+                                };
+                                profile.left_zone.items.insert(insert_at, voice_card);
+                                migrated = true;
+                            }
+                        }
+                        if migrated {
                             if let Ok(serialized) = toml::to_string_pretty(&cfg) {
                                 let _ = fs::write(&path, format!("{}{}", CONFIG_HEADER, serialized));
                             }
@@ -792,6 +855,18 @@ impl AppConfig {
             return cfg;
         }
         Self::default()
+    }
+
+    pub fn save_to_path(&self, path: &std::path::Path) -> std::io::Result<()> {
+        const CONFIG_HEADER: &str = "# GestureGear 配置文件\n\
+            # modes 可选: \"ball\", \"mouse\", \"keyboard\", \"agent\"\n\
+            # 动作支持: submit:<文本>(注入并回车), draft:<文本>(仅注入不回车), voice(语音输入), seq:<动作1>;<动作2>, copy, paste, cut, select_all, right_click, middle_click, undo, redo, save, find, new_tab, close_tab, close_window, key:CTRL+C, exec:命令\n\n";
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let serialized = toml::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        fs::write(path, format!("{}{}", CONFIG_HEADER, serialized))
     }
 
     pub fn resolve_palette(&self) -> ResolvedPalette {
