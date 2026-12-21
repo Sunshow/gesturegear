@@ -1151,7 +1151,7 @@ mod tests {
         let mut cfg = AgentConfig::default();
         let pad = AgentPadLayout::compute(&cfg, 1.15, 0, true, true);
         let mut state = ConfigUiState::new(0, 1.0);
-        // 切到“斜杠技能”4 列分区，第一行有 4 张卡片
+        // 切到“斜杠技能”分区，第一行有 5 张卡片（含 /new 开启新会话）
         state.zone_sel = ZoneSel::Main(1);
         state.card_idx = 1;
         let before = state.selected_zone(&cfg).unwrap().items.len();
@@ -1159,7 +1159,7 @@ mod tests {
         let dr = layout.del_row;
         assert_eq!(layout.hit_test(dr.0 + 4.0, dr.1 + 4.0), ConfigHit::DelRow);
         apply_config_hit(ConfigHit::DelRow, &mut cfg, &mut state);
-        assert_eq!(state.selected_zone(&cfg).unwrap().items.len(), before - 4);
+        assert_eq!(state.selected_zone(&cfg).unwrap().items.len(), before - 5);
 
         // 删除整个输入区（主分区）以及清空左侧输入区
         let zones_before = cfg.profiles[0].zones.len();

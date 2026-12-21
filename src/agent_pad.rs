@@ -68,6 +68,7 @@ pub enum AgentHit {
     SwitchMouseBtn,
     VoiceBtn,
     ConfigBtn,
+    SettingsBtn,
     ZoomOutBtn,
     ZoomResetBtn,
     ZoomInBtn,
@@ -90,6 +91,7 @@ pub struct AgentPadLayout {
     pub switch_mouse_btn: Option<(f64, f64, f64, f64)>,
     pub voice_btn: Option<(f64, f64, f64, f64)>,
     pub config_btn: Option<(f64, f64, f64, f64)>,
+    pub settings_btn: Option<(f64, f64, f64, f64)>,
     pub zoom_out_btn: (f64, f64, f64, f64),
     pub zoom_reset_btn: (f64, f64, f64, f64),
     pub zoom_in_btn: (f64, f64, f64, f64),
@@ -222,6 +224,13 @@ impl AgentPadLayout {
             let vw = (56.0 * hs).round();
             cursor_right_x -= hb_gap + vw;
             Some((cursor_right_x, hb_y, vw, hb_h))
+        } else {
+            None
+        };
+        let settings_btn = if cursor_right_x - hb_gap - (30.0 * hs).round() > 36.0 * hs {
+            let sw = (30.0 * hs).round();
+            cursor_right_x -= hb_gap + sw;
+            Some((cursor_right_x, hb_y, sw, hb_h))
         } else {
             None
         };
@@ -367,6 +376,7 @@ impl AgentPadLayout {
             switch_mouse_btn,
             voice_btn,
             config_btn,
+            settings_btn,
             zoom_out_btn,
             zoom_reset_btn,
             zoom_in_btn,
@@ -510,6 +520,11 @@ impl AgentPadLayout {
         if let Some(r) = self.voice_btn {
             if point_in_rect(lx, ly, r) {
                 return AgentHit::VoiceBtn;
+            }
+        }
+        if let Some(r) = self.settings_btn {
+            if point_in_rect(lx, ly, r) {
+                return AgentHit::SettingsBtn;
             }
         }
         for (idx, (_, r)) in self.profile_tabs.iter().enumerate() {

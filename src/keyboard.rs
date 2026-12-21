@@ -469,6 +469,7 @@ pub enum KeyboardHit {
     ZoomInBtn,
     SwitchMouseBtn,
     SwitchAgentBtn,
+    SettingsBtn,
     ResizeHandle,
     Shortcut(usize),
     Key(usize),
@@ -487,6 +488,7 @@ pub struct KeyboardLayout {
     pub zoom_out_btn: (f64, f64, f64, f64),
     pub switch_mouse_btn: Option<(f64, f64, f64, f64)>,
     pub switch_agent_btn: Option<(f64, f64, f64, f64)>,
+    pub settings_btn: Option<(f64, f64, f64, f64)>,
     pub resize_handle: (f64, f64, f64, f64),
     pub shortcut_rects: Vec<(f64, f64, f64, f64)>,
     pub key_rects: [(f64, f64, f64, f64); 87],
@@ -604,6 +606,7 @@ impl KeyboardLayout {
             zoom_out_btn,
             switch_mouse_btn,
             switch_agent_btn: None,
+            settings_btn: None,
             resize_handle,
             shortcut_rects,
             key_rects,
@@ -621,6 +624,24 @@ impl KeyboardLayout {
             let ag_x = anchor_x - hb_gap - ag_w;
             if ag_x > 110.0 * hs {
                 self.switch_agent_btn = Some((ag_x, 3.0, ag_w, self.header_h - 6.0));
+            }
+        }
+        self
+    }
+
+    pub fn with_settings(mut self, show_settings: bool) -> Self {
+        if show_settings {
+            let hs = (self.scale as f64).clamp(0.82, 1.28);
+            let hb_gap = (4.0 * hs).round().max(3.0);
+            let anchor_x = self
+                .switch_agent_btn
+                .or(self.switch_mouse_btn)
+                .unwrap_or(self.zoom_out_btn)
+                .0;
+            let sw = (32.0 * hs).round();
+            let sx = anchor_x - hb_gap * 1.5 - sw;
+            if sx > 110.0 * hs {
+                self.settings_btn = Some((sx, 3.0, sw, self.header_h - 6.0));
             }
         }
         self
@@ -685,6 +706,11 @@ impl KeyboardLayout {
         if let Some(ag_rect) = self.switch_agent_btn {
             if point_in_rect(lx, ly, ag_rect) {
                 return KeyboardHit::SwitchAgentBtn;
+            }
+        }
+        if let Some(st_rect) = self.settings_btn {
+            if point_in_rect(lx, ly, st_rect) {
+                return KeyboardHit::SettingsBtn;
             }
         }
         if ly <= self.header_h {

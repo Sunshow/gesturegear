@@ -34,6 +34,36 @@ impl ModeId {
             ModeId::Agent => "Agent",
         }
     }
+
+    /// 用于配置/轮盘动作 `mode:<key>` 的稳定标识
+    pub fn config_key(self) -> &'static str {
+        match self {
+            ModeId::Ball => "ball",
+            ModeId::Mouse => "mouse",
+            ModeId::Keyboard => "keyboard",
+            ModeId::Agent => "agent",
+        }
+    }
+
+    pub fn from_config_key(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ball" => Some(ModeId::Ball),
+            "mouse" | "trackpad" => Some(ModeId::Mouse),
+            "keyboard" | "kb" | "87" => Some(ModeId::Keyboard),
+            "agent" | "web" | "webcoding" | "coding" => Some(ModeId::Agent),
+            _ => None,
+        }
+    }
+
+    /// 轮盘二级模式菜单中的默认展示名称
+    pub fn radial_label(self) -> &'static str {
+        match self {
+            ModeId::Ball => "悬浮球",
+            ModeId::Mouse => "触控板",
+            ModeId::Keyboard => "87键",
+            ModeId::Agent => "Agent",
+        }
+    }
 }
 
 /// 形态循环状态机
@@ -94,6 +124,15 @@ impl ModeCycle {
 
     pub fn contains(&self, target: ModeId) -> bool {
         self.modes.contains(&target)
+    }
+
+    /// 返回已启用的第一个非悬浮球面板形态（按配置顺序）
+    pub fn first_panel(&self) -> Option<ModeId> {
+        self.modes.iter().copied().find(|&m| m != ModeId::Ball)
+    }
+
+    pub fn enabled_modes(&self) -> &[ModeId] {
+        &self.modes
     }
 }
 

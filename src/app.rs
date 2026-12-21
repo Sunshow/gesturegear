@@ -27,7 +27,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 
 use crate::action::{execute_action, press_voice_key, release_voice_key};
 use crate::agent_pad::{AgentHit, AgentPadLayout, ScrollStripMode};
-use crate::config::{AppConfig, PersistentState, ResolvedPalette};
+use crate::config::{AppConfig, PersistentState, RadialItemConfig, ResolvedPalette};
 use crate::config_ui::{
     apply_config_hit, ConfigHit, ConfigUiLayout, ConfigUiState, TextOp, SAVED_FLASH,
 };
@@ -39,8 +39,8 @@ use crate::keyboard::{KeyKind, KeyboardHit, KeyboardLayout, ModifierBank, KEYS_8
 use crate::modes::{ModeCycle, ModeId};
 use crate::render::{
     copy_pixmap_to_argb8888, draw_agent_config, draw_agent_pad, draw_ball, draw_keyboard,
-    draw_radial_menu, draw_trackpad, FontRenderer, RadialHit, RadialLayout, TrackpadHit,
-    TrackpadZones,
+    draw_radial_menu, draw_settings, draw_trackpad, FontRenderer, RadialHit, RadialLayout,
+    SettingsHit, SettingsUiLayout, TrackpadHit, TrackpadZones,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +50,7 @@ pub enum SurfaceRole {
     Trackpad,
     Keyboard,
     Agent,
+    Settings,
 }
 
 #[allow(dead_code)]
@@ -427,6 +428,7 @@ enum BallGesture {
 struct RadialMenuState {
     window: LayerWindow,
     layout: RadialLayout,
+    items: Vec<RadialItemConfig>,
     active_sector: Option<usize>,
     sticky: bool,
 }
@@ -449,6 +451,7 @@ struct TrackpadState {
     zones: TrackpadZones,
     touches: HashMap<i32, TrackpadTouchPoint>,
     header_grab: Option<(i32, i32, f64, f64)>,
+    resize_grab: Option<ResizeGrab>,
     two_finger_gesture: bool,
     two_finger_start: Option<Instant>,
     two_finger_last_center: Option<(f64, f64)>,
@@ -534,6 +537,21 @@ struct AgentPadState {
     config_ui: Option<ConfigUiState>,
 }
 
+#[derive(Debug, Clone)]
+struct SettingsTouchPoint {
+    hit: SettingsHit,
+    start_lx: f64,
+    start_ly: f64,
+    max_move: f64,
+}
+
+struct SettingsState {
+    window: LayerWindow,
+    layout: SettingsUiLayout,
+    touches: HashMap<i32, SettingsTouchPoint>,
+    header_grab: Option<(i32, i32, f64, f64)>,
+}
+
 pub struct AppState {
     pub running: bool,
     pub config: AppConfig,
@@ -572,6 +590,7 @@ pub struct AppState {
     trackpad_state: Option<TrackpadState>,
     keyboard_state: Option<KeyboardState>,
     agent_state: Option<AgentPadState>,
+    settings_state: Option<SettingsState>,
 
     // 鼠标回退交互状态（便于同时支持触屏与鼠标测试）
     pointer_surface: Option<SurfaceRole>,
@@ -628,6 +647,7 @@ impl AppState {
             trackpad_state: None,
             keyboard_state: None,
             agent_state: None,
+            settings_state: None,
             pointer_surface: None,
             pointer_lx: 0.0,
             pointer_ly: 0.0,
@@ -688,6 +708,15 @@ impl AppState {
             bsize,
             bsize,
         ));
+
+        // 记住上次打开的面板形态：启动时直接恢复，省去多次点击
+        if self.config.restore_last_mode {
+            if let Some(last) = self.persist.last_mode {
+                if last != ModeId::Ball && self.modes.contains(last) {
+                    self.switch_to_mode(last, qh);
+                }
+            }
+        }
     }
 
     fn clamp_ball_pos(&self, x: i32, y: i32) -> (i32, i32) {
@@ -729,11 +758,9 @@ impl AppState {
         (sx, sy)
     }
 
-    fn clamp_trackpad_pos(&self, x: i32, y: i32) -> (i32, i32) {
-        let tw = self.config.trackpad.width as i32;
-        let th = self.config.trackpad.height as i32;
-        let max_x = (self.screen_w as i32 - tw - 6).max(6);
-        let max_y = (self.screen_h as i32 - th - 6).max(6);
+    fn clamp_rect_pos(&self, x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+        let max_x = (self.screen_w as i32 - w - 6).max(6);
+        let max_y = (self.screen_h as i32 - h - 6).max(6);
         (x.clamp(6, max_x), y.clamp(6, max_y))
     }
 
@@ -945,6 +972,9 @@ impl AppState {
         if let Some(ag) = &mut self.agent_state {
             ag.window.commit_pending_move();
         }
+        if let Some(st) = &mut self.settings_state {
+            st.window.commit_pending_move();
+        }
         self.render_dirty_surfaces(qh);
         let _ = conn.flush();
     }
@@ -954,6 +984,7 @@ impl AppState {
             return;
         };
         let scale = self.output_scale.max(1);
+        let switch_kb_is_agent = self.resolve_default_keyboard_mode() == Some(ModeId::Agent);
 
         if let Some(bw) = &mut self.ball_win {
             if bw.needs_redraw && bw.configured {
@@ -996,13 +1027,13 @@ impl AppState {
         if let Some(rs) = &mut self.radial_state {
             if rs.window.needs_redraw && rs.window.configured {
                 let layout = rs.layout.clone();
-                let items = &self.config.radial.items;
+                let items = rs.items.clone();
                 let active = rs.active_sector;
                 let sticky = rs.sticky;
                 let palette = self.palette;
                 let font = &self.font;
                 rs.window.render_with(&shm, qh, scale, |pixmap, s| {
-                    draw_radial_menu(pixmap, s, &layout, items, active, sticky, &palette, font);
+                    draw_radial_menu(pixmap, s, &layout, &items, active, sticky, &palette, font);
                 });
             }
         }
@@ -1014,6 +1045,7 @@ impl AppState {
                 let drag_locked = self.input_engine.drag_locked;
                 let right_flash = tp.right_flash_until.is_some();
                 let indicator = tp.touch_indicator;
+                let resizing = tp.resize_grab.is_some();
                 let palette = self.palette;
                 let font = &self.font;
                 tp.window.render_with(&shm, qh, scale, |pixmap, s| {
@@ -1025,6 +1057,8 @@ impl AppState {
                         drag_locked,
                         right_flash,
                         indicator,
+                        resizing,
+                        switch_kb_is_agent,
                         &palette,
                         font,
                     );
@@ -1117,9 +1151,46 @@ impl AppState {
                 }
             }
         }
+
+        if let Some(st) = &mut self.settings_state {
+            if st.window.needs_redraw && st.window.configured {
+                let layout = st.layout.clone();
+                let default_keyboard = self.config.default_keyboard.clone();
+                let restore_last = self.config.restore_last_mode;
+                let tap_mode = self.config.ball_tap_mode.clone();
+                let palette = self.palette;
+                let font = &self.font;
+                st.window.render_with(&shm, qh, scale, |pixmap, s| {
+                    draw_settings(
+                        pixmap,
+                        s,
+                        &layout,
+                        &default_keyboard,
+                        restore_last,
+                        &tap_mode,
+                        &palette,
+                        font,
+                    );
+                });
+            }
+        }
     }
 
     fn open_radial_menu(&mut self, qh: &QueueHandle<Self>, sticky: bool) {
+        let items = self.config.radial.items.clone();
+        self.open_radial_menu_with_items(qh, sticky, items);
+    }
+
+    fn open_radial_menu_with_items(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        sticky: bool,
+        items: Vec<RadialItemConfig>,
+    ) {
+        if items.is_empty() {
+            self.close_radial_menu();
+            return;
+        }
         let (Some(compositor), Some(layer_shell), Some(bw)) =
             (&self.compositor, &self.layer_shell, &self.ball_win)
         else {
@@ -1136,7 +1207,7 @@ impl AppState {
             self.screen_h,
             self.config.radial.inner_radius,
             self.config.radial.outer_radius,
-            self.config.radial.items.len(),
+            items.len(),
         );
 
         let win = LayerWindow::create(
@@ -1159,12 +1230,91 @@ impl AppState {
         self.radial_state = Some(RadialMenuState {
             window: win,
             layout,
+            items,
             active_sector: None,
             sticky,
         });
         if let Some(bw_mut) = &mut self.ball_win {
             bw_mut.needs_redraw = true;
         }
+    }
+
+    /// 构建二级「工作模式」选择菜单：优先使用 radial.mode_items 自定义配置，
+    /// 留空则自动列出 modes 中已启用的所有非悬浮球形态。
+    fn build_mode_picker_items(&self) -> Vec<RadialItemConfig> {
+        let mut items = Vec::new();
+        for item in &self.config.radial.mode_items {
+            let Some(mode) = Self::parse_mode_action(&item.action) else {
+                continue;
+            };
+            if mode != ModeId::Ball && self.modes.contains(mode) {
+                items.push(item.clone());
+            }
+        }
+        if items.is_empty() {
+            for &mode in self.modes.enabled_modes() {
+                if mode == ModeId::Ball {
+                    continue;
+                }
+                items.push(RadialItemConfig {
+                    label: mode.radial_label().into(),
+                    action: format!("mode:{}", mode.config_key()),
+                });
+            }
+        }
+        items
+    }
+
+    fn open_mode_picker(&mut self, qh: &QueueHandle<Self>) {
+        let items = self.build_mode_picker_items();
+        self.open_radial_menu_with_items(qh, true, items);
+    }
+
+    fn parse_mode_action(action: &str) -> Option<ModeId> {
+        action
+            .trim()
+            .strip_prefix("mode:")
+            .and_then(ModeId::from_config_key)
+    }
+
+    fn is_mode_picker_action(action: &str) -> bool {
+        matches!(
+            action.trim().to_ascii_lowercase().as_str(),
+            "modes" | "switch_mode" | "mode_menu" | "mode_picker"
+        )
+    }
+
+    fn dispatch_radial_action(
+        &mut self,
+        action: &str,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let act = action.trim();
+        if Self::is_mode_picker_action(act) {
+            self.open_mode_picker(qh);
+            return;
+        }
+        if let Some(target) = Self::parse_mode_action(act) {
+            if target == ModeId::Ball || self.modes.contains(target) {
+                self.switch_to_mode(target, qh);
+            } else {
+                eprintln!(
+                    "[gesturegear] 模式 {} 未在 modes 中启用，已忽略",
+                    target.config_key()
+                );
+            }
+            return;
+        }
+        if matches!(
+            act.to_ascii_lowercase().as_str(),
+            "settings" | "setting" | "preferences" | "config"
+        ) {
+            self.open_settings_window(qh);
+            return;
+        }
+        let voice_key = self.config.agent.voice_key.clone();
+        execute_action(act, &mut self.input_engine, conn, &voice_key);
     }
 
     fn close_radial_menu(&mut self) {
@@ -1178,6 +1328,11 @@ impl AppState {
     fn apply_mode_transition(&mut self, prev: ModeId, next: ModeId, qh: &QueueHandle<Self>) {
         if prev == next {
             return;
+        }
+        // 记忆最近打开的非悬浮球形态（写入 state.toml，重启后自动恢复）
+        if next != ModeId::Ball && self.persist.last_mode != Some(next) {
+            self.persist.last_mode = Some(next);
+            self.persist.save();
         }
         match prev {
             ModeId::Mouse => {
@@ -1228,6 +1383,51 @@ impl AppState {
         self.apply_mode_transition(prev, next, qh);
     }
 
+    /// 单击悬浮球：
+    /// - "last" 模式：悬浮球态下直达上次使用的面板（无记录则取第一个面板形态）；面板态下收起回悬浮球
+    /// - "cycle" 模式：保持旧版按 modes 顺序循环切换
+    fn handle_ball_tap(&mut self, qh: &QueueHandle<Self>) {
+        if self.config.ball_tap_mode.eq_ignore_ascii_case("cycle") {
+            self.cycle_next_mode(qh);
+            return;
+        }
+        if self.modes.current() != ModeId::Ball {
+            self.switch_to_mode(ModeId::Ball, qh);
+            return;
+        }
+        let target = self
+            .persist
+            .last_mode
+            .filter(|&m| m != ModeId::Ball && self.modes.contains(m))
+            .or_else(|| self.modes.first_panel());
+        if let Some(mode) = target {
+            self.switch_to_mode(mode, qh);
+        } else {
+            self.cycle_next_mode(qh);
+        }
+    }
+
+    /// 解析设置中的默认键盘形态：优先使用 default_keyboard 配置，未启用时回退到另一块已启用键盘
+    fn resolve_default_keyboard_mode(&self) -> Option<ModeId> {
+        let primary = if self.config.default_keyboard.eq_ignore_ascii_case("keyboard") {
+            ModeId::Keyboard
+        } else {
+            ModeId::Agent
+        };
+        if self.modes.contains(primary) {
+            return Some(primary);
+        }
+        let fallback = if primary == ModeId::Keyboard {
+            ModeId::Agent
+        } else {
+            ModeId::Keyboard
+        };
+        if self.modes.contains(fallback) {
+            return Some(fallback);
+        }
+        None
+    }
+
     fn open_keyboard_window(&mut self, qh: &QueueHandle<Self>) {
         let (Some(compositor), Some(layer_shell)) = (&self.compositor, &self.layer_shell) else {
             return;
@@ -1245,7 +1445,8 @@ impl AppState {
             show_mouse_switch,
         );
         let layout = KeyboardLayout::compute(init_scale, sc_count, show_mouse_switch)
-            .with_agent_switch(show_agent_switch);
+            .with_agent_switch(show_agent_switch)
+            .with_settings(true);
 
         let default_kx = ((self.screen_w as i32 - layout.width as i32) / 2).max(6);
         let default_ky = (self.screen_h as i32 - layout.height as i32 - 26).max(6);
@@ -1306,7 +1507,8 @@ impl AppState {
         }
 
         let new_layout = KeyboardLayout::compute(clamped_scale, sc_count, show_mouse_switch)
-            .with_agent_switch(show_agent_switch);
+            .with_agent_switch(show_agent_switch)
+            .with_settings(true);
         let cur_x = kb_ref.window.pos.target_x;
         let cur_y = kb_ref.window.pos.target_y;
         let (nx, ny) = self.clamp_keyboard_pos(cur_x, cur_y, new_layout.width, new_layout.height);
@@ -1605,7 +1807,9 @@ impl AppState {
             0,
             false,
         );
-        let layout = KeyboardLayout::compute(scale, 0, false).with_agent_switch(false);
+        let layout = KeyboardLayout::compute(scale, 0, false)
+            .with_agent_switch(false)
+            .with_settings(false);
         let x = ((self.screen_w as i32 - layout.width as i32) / 2).max(6);
         let y = (self.screen_h as i32 - layout.height as i32 - 8).max(6);
         let win = LayerWindow::create(
@@ -1730,8 +1934,23 @@ impl AppState {
         let (Some(compositor), Some(layer_shell)) = (&self.compositor, &self.layer_shell) else {
             return;
         };
-        let tw = self.config.trackpad.width;
-        let th = self.config.trackpad.height;
+        let default_kb = self.resolve_default_keyboard_mode();
+        let show_kb_switch = default_kb.is_some();
+        let init_scale = TrackpadZones::clamp_scale_for_screen(
+            &self.config.trackpad,
+            self.persist
+                .trackpad_scale
+                .unwrap_or(self.config.trackpad.scale),
+            self.screen_w,
+            self.screen_h,
+        );
+        let zones = TrackpadZones::compute_with_switches(
+            &self.config.trackpad,
+            init_scale,
+            show_kb_switch,
+        );
+        let tw = zones.width.round() as u32;
+        let th = zones.height.round() as u32;
 
         // 默认出现在悬浮球内侧顺手位置（若有历史拖动位置则优先恢复）
         let (default_tx, default_ty) = if let Some(bw) = &self.ball_win {
@@ -1744,16 +1963,20 @@ impl AppState {
                 bx + bsize + 14
             };
             let ty = by - (th as i32) / 3;
-            self.clamp_trackpad_pos(tx, ty)
+            self.clamp_rect_pos(tx, ty, tw as i32, th as i32)
         } else {
-            self.clamp_trackpad_pos(
+            self.clamp_rect_pos(
                 self.screen_w as i32 - tw as i32 - 90,
                 self.screen_h as i32 - th as i32 - 80,
+                tw as i32,
+                th as i32,
             )
         };
 
         let (tx, ty) = match (self.persist.trackpad_x, self.persist.trackpad_y) {
-            (Some(px), Some(py)) => self.clamp_trackpad_pos(px, py),
+            (Some(px), Some(py)) => {
+                self.clamp_rect_pos(px, py, tw as i32, th as i32)
+            }
             _ => (default_tx, default_ty),
         };
 
@@ -1769,13 +1992,13 @@ impl AppState {
             tw,
             th,
         );
-        let zones = TrackpadZones::compute(&self.config.trackpad);
 
         self.trackpad_state = Some(TrackpadState {
             window: win,
             zones,
             touches: HashMap::new(),
             header_grab: None,
+            resize_grab: None,
             two_finger_gesture: false,
             two_finger_start: None,
             two_finger_last_center: None,
@@ -1786,6 +2009,256 @@ impl AppState {
             right_flash_until: None,
             touch_indicator: None,
         });
+    }
+
+    fn apply_trackpad_scale(&mut self, desired_scale: f32, persist_immediately: bool) {
+        let default_kb = self.resolve_default_keyboard_mode();
+        let show_kb_switch = default_kb.is_some();
+        let clamped_scale = TrackpadZones::clamp_scale_for_screen(
+            &self.config.trackpad,
+            desired_scale,
+            self.screen_w,
+            self.screen_h,
+        );
+
+        let Some(tp_ref) = &self.trackpad_state else {
+            return;
+        };
+        if (tp_ref.zones.scale as f32 - clamped_scale).abs() < 0.004 {
+            if persist_immediately {
+                self.persist.trackpad_scale = Some(clamped_scale);
+                self.persist.trackpad_x = Some(tp_ref.window.pos.target_x);
+                self.persist.trackpad_y = Some(tp_ref.window.pos.target_y);
+                self.persist.save();
+            }
+            return;
+        }
+
+        let new_zones = TrackpadZones::compute_with_switches(
+            &self.config.trackpad,
+            clamped_scale,
+            show_kb_switch,
+        );
+        let cur_x = tp_ref.window.pos.target_x;
+        let cur_y = tp_ref.window.pos.target_y;
+        let nw = new_zones.width.round() as u32;
+        let nh = new_zones.height.round() as u32;
+        let (nx, ny) =
+            self.clamp_rect_pos(cur_x, cur_y, nw as i32, nh as i32);
+
+        if let Some(tp) = &mut self.trackpad_state {
+            tp.zones = new_zones;
+            tp.window.request_resize_and_move(nw, nh, nx, ny);
+            tp.window.needs_redraw = true;
+        }
+
+        if persist_immediately {
+            self.persist.trackpad_scale = Some(clamped_scale);
+            self.persist.trackpad_x = Some(nx);
+            self.persist.trackpad_y = Some(ny);
+            self.persist.save();
+        }
+    }
+
+    fn open_settings_window(&mut self, qh: &QueueHandle<Self>) {
+        if let Some(st) = &mut self.settings_state {
+            st.window.needs_redraw = true;
+            return;
+        }
+        let (Some(compositor), Some(layer_shell)) = (&self.compositor, &self.layer_shell) else {
+            return;
+        };
+        let layout = SettingsUiLayout::compute(self.screen_w, self.screen_h);
+        let sw = layout.width.round() as u32;
+        let sh = layout.height.round() as u32;
+        let default_x = ((self.screen_w as i32 - sw as i32) / 2).max(6);
+        let default_y = ((self.screen_h as i32 - sh as i32) / 2).max(6);
+        let (sx, sy) = match (self.persist.settings_x, self.persist.settings_y) {
+            (Some(px), Some(py)) => self.clamp_rect_pos(px, py, sw as i32, sh as i32),
+            _ => self.clamp_rect_pos(default_x, default_y, sw as i32, sh as i32),
+        };
+        let win = LayerWindow::create(
+            SurfaceRole::Settings,
+            "gesturegear-settings",
+            compositor,
+            layer_shell,
+            self.output.as_ref(),
+            qh,
+            sx,
+            sy,
+            sw,
+            sh,
+        );
+        self.settings_state = Some(SettingsState {
+            window: win,
+            layout,
+            touches: HashMap::new(),
+            header_grab: None,
+        });
+    }
+
+    fn close_settings_window(&mut self) {
+        self.settings_state = None;
+    }
+
+    fn on_settings_touch_down(&mut self, id: i32, lx: f64, ly: f64) {
+        self.touch_activity();
+        if let Some(st) = &mut self.settings_state {
+            let hit = st.layout.hit_test(lx, ly);
+            if hit == SettingsHit::HeaderDrag {
+                st.header_grab = Some((st.window.pos.active_x, st.window.pos.active_y, lx, ly));
+            }
+            st.touches.insert(
+                id,
+                SettingsTouchPoint {
+                    hit,
+                    start_lx: lx,
+                    start_ly: ly,
+                    max_move: 0.0,
+                },
+            );
+            st.window.needs_redraw = true;
+        }
+    }
+
+    fn on_settings_touch_motion(
+        &mut self,
+        id: i32,
+        lx: f64,
+        ly: f64,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let Some(st) = &mut self.settings_state else {
+            return;
+        };
+        let Some(pt) = st.touches.get_mut(&id) else {
+            return;
+        };
+        let dist = ((lx - pt.start_lx).powi(2) + (ly - pt.start_ly).powi(2)).sqrt();
+        if dist > pt.max_move {
+            pt.max_move = dist;
+        }
+        if pt.hit != SettingsHit::HeaderDrag {
+            return;
+        }
+        let Some((orig_x, orig_y, ox, oy)) = st.header_grab else {
+            return;
+        };
+        let (base_x, base_y) = if id >= 0 {
+            (orig_x, orig_y)
+        } else {
+            (st.window.pos.active_x, st.window.pos.active_y)
+        };
+        let nx = (base_x as f64 + lx - ox).round() as i32;
+        let ny = (base_y as f64 + ly - oy).round() as i32;
+        let sw = st.layout.width.round() as i32;
+        let sh = st.layout.height.round() as i32;
+        let max_x = (self.screen_w as i32 - sw - 6).max(6);
+        let max_y = (self.screen_h as i32 - sh - 6).max(6);
+        let cx = nx.clamp(6, max_x);
+        let cy = ny.clamp(6, max_y);
+        st.window.request_move(cx, cy, conn, qh);
+    }
+
+    fn on_settings_touch_up(&mut self, id: i32, qh: &QueueHandle<Self>) {
+        self.touch_activity();
+        let mut hit_to_apply: Option<SettingsHit> = None;
+        let mut save_pos: Option<(i32, i32)> = None;
+        let mut close = false;
+        let mut open_agent_config = false;
+
+        if let Some(st) = &mut self.settings_state {
+            let Some(pt) = st.touches.remove(&id) else {
+                return;
+            };
+            if pt.hit == SettingsHit::HeaderDrag {
+                st.header_grab = None;
+                save_pos = Some((st.window.pos.target_x, st.window.pos.target_y));
+            } else if pt.max_move < 20.0 {
+                match pt.hit {
+                    SettingsHit::CloseBtn => close = true,
+                    SettingsHit::OpenAgentConfig => open_agent_config = true,
+                    other => hit_to_apply = Some(other),
+                }
+            }
+        }
+
+        if let Some((sx, sy)) = save_pos {
+            self.persist.settings_x = Some(sx);
+            self.persist.settings_y = Some(sy);
+            self.persist.save();
+        }
+        if let Some(hit) = hit_to_apply {
+            let mut changed = false;
+            match hit {
+                SettingsHit::DefaultKeyboardKeyboard => {
+                    if self.config.default_keyboard != "keyboard" {
+                        self.config.default_keyboard = "keyboard".into();
+                        changed = true;
+                    }
+                }
+                SettingsHit::DefaultKeyboardAgent => {
+                    if self.config.default_keyboard != "agent" {
+                        self.config.default_keyboard = "agent".into();
+                        changed = true;
+                    }
+                }
+                SettingsHit::RestoreOn => {
+                    if !self.config.restore_last_mode {
+                        self.config.restore_last_mode = true;
+                        changed = true;
+                    }
+                }
+                SettingsHit::RestoreOff => {
+                    if self.config.restore_last_mode {
+                        self.config.restore_last_mode = false;
+                        changed = true;
+                    }
+                }
+                SettingsHit::TapLast => {
+                    if self.config.ball_tap_mode != "last" {
+                        self.config.ball_tap_mode = "last".into();
+                        changed = true;
+                    }
+                }
+                SettingsHit::TapCycle => {
+                    if self.config.ball_tap_mode != "cycle" {
+                        self.config.ball_tap_mode = "cycle".into();
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+            if changed {
+                self.save_config_file();
+                if let Some(st) = &mut self.settings_state {
+                    st.window.needs_redraw = true;
+                }
+                if let Some(tp) = &mut self.trackpad_state {
+                    tp.window.needs_redraw = true;
+                }
+            }
+            if let Some(st) = &mut self.settings_state {
+                st.window.needs_redraw = true;
+            }
+        }
+        if close {
+            self.close_settings_window();
+        }
+        if open_agent_config {
+            self.close_settings_window();
+            self.switch_to_mode(ModeId::Agent, qh);
+            self.open_agent_config_ui(qh);
+        }
+    }
+
+    fn on_settings_touch_cancel(&mut self) {
+        if let Some(st) = &mut self.settings_state {
+            st.touches.clear();
+            st.header_grab = None;
+            st.window.needs_redraw = true;
+        }
     }
 
     // ====================== 悬浮球触控 / 鼠标输入处理 ======================
@@ -1931,9 +2404,10 @@ impl AppState {
                 touch_id: active_tid,
                 ..
             } if active_tid == touch_id => {
-                // 短按：切换下一形态（收起态 <-> 鼠标触控板态 [-> 二期键盘态]）
+                // 短按：悬浮球态直达上次使用的面板 / 面板态收起回悬浮球
+                // （config.ball_tap_mode = "cycle" 时恢复旧版循环切换）
                 self.ball_gesture = BallGesture::Idle;
-                self.cycle_next_mode(qh);
+                self.handle_ball_tap(qh);
             }
             BallGesture::Dragging {
                 touch_id: active_tid,
@@ -1972,15 +2446,13 @@ impl AppState {
                 let chosen = self.radial_state.as_ref().and_then(|r| r.active_sector);
                 if let Some(idx) = chosen {
                     let action_str = self
-                        .config
-                        .radial
-                        .items
-                        .get(idx)
+                        .radial_state
+                        .as_ref()
+                        .and_then(|rs| rs.items.get(idx))
                         .map(|i| i.action.clone());
                     self.close_radial_menu();
                     if let Some(act) = action_str {
-                        let voice_key = self.config.agent.voice_key.clone();
-            execute_action(&act, &mut self.input_engine, conn, &voice_key);
+                        self.dispatch_radial_action(&act, conn, qh);
                     }
                 } else if let Some(rs) = &mut self.radial_state {
                     // 在中心死区原地松手 -> 转为粘滞展开态，允许直接点选扇区
@@ -1995,7 +2467,13 @@ impl AppState {
 
     // ====================== 轮盘粘滞点选输入处理 ======================
 
-    fn on_radial_tap(&mut self, lx: f64, ly: f64, conn: &Connection) {
+    fn on_radial_tap(
+        &mut self,
+        lx: f64,
+        ly: f64,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
         self.touch_activity();
         let hit = self
             .radial_state
@@ -2004,15 +2482,19 @@ impl AppState {
         match hit {
             Some(RadialHit::Sector(idx)) => {
                 let action_str = self
-                    .config
-                    .radial
-                    .items
-                    .get(idx)
+                    .radial_state
+                    .as_ref()
+                    .and_then(|rs| rs.items.get(idx))
                     .map(|i| i.action.clone());
-                self.close_radial_menu();
                 if let Some(act) = action_str {
-                    let voice_key = self.config.agent.voice_key.clone();
-            execute_action(&act, &mut self.input_engine, conn, &voice_key);
+                    if Self::is_mode_picker_action(&act) {
+                        self.open_mode_picker(qh);
+                    } else {
+                        self.close_radial_menu();
+                        self.dispatch_radial_action(&act, conn, qh);
+                    }
+                } else {
+                    self.close_radial_menu();
                 }
             }
             _ => {
@@ -2086,7 +2568,25 @@ impl AppState {
                     }
                 }
             }
-            TrackpadHit::CloseBtn | TrackpadHit::ScrollStrip => {}
+            TrackpadHit::ResizeHandle => {
+                tp.resize_grab = Some(ResizeGrab {
+                    orig_win_x: tp.window.pos.active_x,
+                    orig_win_y: tp.window.pos.active_y,
+                    start_lx: lx,
+                    start_ly: ly,
+                    start_w: tp.zones.width.round() as u32,
+                    start_h: tp.zones.height.round() as u32,
+                });
+                tp.window.needs_redraw = true;
+            }
+            TrackpadHit::CloseBtn
+            | TrackpadHit::ScrollStrip
+            | TrackpadHit::ZoomOutBtn
+            | TrackpadHit::ZoomResetBtn
+            | TrackpadHit::ZoomInBtn
+            | TrackpadHit::SwitchKeyboardBtn
+            | TrackpadHit::SettingsBtn
+            | TrackpadHit::Background => {}
         }
 
         tp.touches.insert(
@@ -2135,6 +2635,7 @@ impl AppState {
         conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        let mut target_scale: Option<f32> = None;
         let Some(tp) = &mut self.trackpad_state else {
             return;
         };
@@ -2165,10 +2666,40 @@ impl AppState {
                     };
                     let nx = (base_x as f64 + lx - ox).round() as i32;
                     let ny = (base_y as f64 + ly - oy).round() as i32;
-                    let (cx, cy) = self.clamp_trackpad_pos(nx, ny);
+                    let tw = tp.zones.width.round() as i32;
+                    let th = tp.zones.height.round() as i32;
+                    let (cx, cy) = self.clamp_rect_pos(nx, ny, tw, th);
                     if let Some(tp_mut) = &mut self.trackpad_state {
                         tp_mut.window.request_move(cx, cy, conn, qh);
                     }
+                }
+            }
+            TrackpadHit::ResizeHandle => {
+                if let Some(grab) = tp.resize_grab {
+                    let (base_x, base_y) = if id >= 0 {
+                        (grab.orig_win_x, grab.orig_win_y)
+                    } else {
+                        (tp.window.pos.active_x, tp.window.pos.active_y)
+                    };
+                    let start_gx = grab.orig_win_x as f64 + grab.start_lx;
+                    let start_gy = grab.orig_win_y as f64 + grab.start_ly;
+                    let cur_gx = base_x as f64 + lx;
+                    let cur_gy = base_y as f64 + ly;
+                    let dx = cur_gx - start_gx;
+                    let dy = cur_gy - start_gy;
+                    let aspect = (grab.start_w as f64) / (grab.start_h as f64).max(1.0);
+                    let delta_w = if dx.abs() >= (dy * aspect).abs() {
+                        dx
+                    } else {
+                        dy * aspect
+                    };
+                    let target_w = (grab.start_w as f64 + delta_w).max(160.0);
+                    target_scale = Some(TrackpadZones::scale_from_target_width(
+                        &self.config.trackpad,
+                        target_w,
+                        self.screen_w,
+                        self.screen_h,
+                    ));
                 }
             }
             TrackpadHit::ScrollStrip => {
@@ -2219,12 +2750,22 @@ impl AppState {
             }
             _ => {}
         }
+
+        if let Some(sc) = target_scale {
+            self.apply_trackpad_scale(sc, false);
+        }
     }
 
     fn on_trackpad_touch_up(&mut self, id: i32, qh: &QueueHandle<Self>) {
         self.touch_activity();
         let mut should_collapse = false;
-        let mut save_trackpad_pos: Option<(i32, i32)> = None;
+        let mut target_mode: Option<ModeId> = None;
+        let mut scale_request: Option<f32> = None;
+        let mut save_trackpad_pos: Option<(i32, i32, f32)> = None;
+        let mut open_settings = false;
+        let step = self.config.trackpad.scale_step.clamp(0.04, 0.35);
+        let default_scale = self.config.trackpad.scale;
+        let default_kb_mode = self.resolve_default_keyboard_mode();
 
         if let Some(tp) = &mut self.trackpad_state {
             let Some(pt) = tp.touches.remove(&id) else {
@@ -2239,9 +2780,47 @@ impl AppState {
                         should_collapse = true;
                     }
                 }
+                TrackpadHit::SwitchKeyboardBtn => {
+                    if pt.max_move < 20.0 {
+                        target_mode = default_kb_mode;
+                    }
+                }
+                TrackpadHit::SettingsBtn => {
+                    if pt.max_move < 20.0 {
+                        open_settings = true;
+                    }
+                }
+                TrackpadHit::ZoomOutBtn => {
+                    if pt.max_move < 20.0 {
+                        scale_request = Some(tp.zones.scale as f32 - step);
+                    }
+                }
+                TrackpadHit::ZoomInBtn => {
+                    if pt.max_move < 20.0 {
+                        scale_request = Some(tp.zones.scale as f32 + step);
+                    }
+                }
+                TrackpadHit::ZoomResetBtn => {
+                    if pt.max_move < 20.0 {
+                        scale_request = Some(default_scale);
+                    }
+                }
                 TrackpadHit::HeaderDrag => {
                     tp.header_grab = None;
-                    save_trackpad_pos = Some((tp.window.pos.target_x, tp.window.pos.target_y));
+                    save_trackpad_pos = Some((
+                        tp.window.pos.target_x,
+                        tp.window.pos.target_y,
+                        tp.zones.scale as f32,
+                    ));
+                }
+                TrackpadHit::ResizeHandle => {
+                    tp.resize_grab = None;
+                    tp.window.needs_redraw = true;
+                    save_trackpad_pos = Some((
+                        tp.window.pos.target_x,
+                        tp.window.pos.target_y,
+                        tp.zones.scale as f32,
+                    ));
                 }
                 TrackpadHit::BtnLeft => {
                     tp.btn_left_finger_held = false;
@@ -2298,14 +2877,26 @@ impl AppState {
                         tp.two_finger_last_center = None;
                     }
                 }
-                TrackpadHit::BtnDragLock | TrackpadHit::BtnRight => {}
+                TrackpadHit::BtnDragLock
+                | TrackpadHit::BtnRight
+                | TrackpadHit::Background => {}
             }
         }
 
-        if let Some((tx, ty)) = save_trackpad_pos {
+        if let Some(sc) = scale_request {
+            self.apply_trackpad_scale(sc, true);
+        }
+        if let Some((tx, ty, sc)) = save_trackpad_pos {
             self.persist.trackpad_x = Some(tx);
             self.persist.trackpad_y = Some(ty);
+            self.persist.trackpad_scale = Some(sc);
             self.persist.save();
+        }
+        if open_settings {
+            self.open_settings_window(qh);
+        }
+        if let Some(mode) = target_mode {
+            self.switch_to_mode(mode, qh);
         }
         if should_collapse {
             self.switch_to_mode(ModeId::Ball, qh);
@@ -2472,6 +3063,7 @@ impl AppState {
                 | KeyboardHit::ZoomInBtn
                 | KeyboardHit::SwitchMouseBtn
                 | KeyboardHit::SwitchAgentBtn
+                | KeyboardHit::SettingsBtn
                 | KeyboardHit::Background => {}
             }
 
@@ -2654,6 +3246,7 @@ impl AppState {
         let mut release_key: Option<(u32, u32, u32)> = None;
         let mut close_aux_text = false;
         let mut redraw_ball = false;
+        let mut open_settings = false;
 
         let step = self.config.keyboard.scale_step.clamp(0.04, 0.35);
         let default_scale = self.config.keyboard.scale;
@@ -2688,6 +3281,11 @@ impl AppState {
                 KeyboardHit::SwitchAgentBtn => {
                     if pt.max_move < 20.0 && !kb.aux_config_input {
                         target_mode = Some(ModeId::Agent);
+                    }
+                }
+                KeyboardHit::SettingsBtn => {
+                    if pt.max_move < 20.0 && !kb.aux_config_input {
+                        open_settings = true;
                     }
                 }
                 KeyboardHit::ZoomOutBtn => {
@@ -2794,6 +3392,9 @@ impl AppState {
         }
         if close_aux_text {
             self.finish_agent_config_text_edit();
+        }
+        if open_settings {
+            self.open_settings_window(qh);
         }
         if let Some(mode) = target_mode {
             self.switch_to_mode(mode, qh);
@@ -2911,6 +3512,7 @@ impl AppState {
                 AgentHit::ProfileTab(_)
                 | AgentHit::SwitchKeyboardBtn
                 | AgentHit::SwitchMouseBtn
+                | AgentHit::SettingsBtn
                 | AgentHit::ZoomOutBtn
                 | AgentHit::ZoomResetBtn
                 | AgentHit::ZoomInBtn
@@ -3125,6 +3727,7 @@ impl AppState {
         let mut save_pos_and_scale: Option<(i32, i32, f32)> = None;
         let mut stop_wheel = false;
         let mut voice_up = false;
+        let mut open_settings = false;
 
         let step = self.config.agent.scale_step.clamp(0.04, 0.35);
         let default_scale = self.config.agent.scale;
@@ -3159,6 +3762,11 @@ impl AppState {
                 AgentHit::SwitchMouseBtn => {
                     if pt.max_move < 20.0 {
                         target_mode = Some(ModeId::Mouse);
+                    }
+                }
+                AgentHit::SettingsBtn => {
+                    if pt.max_move < 20.0 {
+                        open_settings = true;
                     }
                 }
                 AgentHit::ProfileTab(p_idx) => {
@@ -3240,6 +3848,9 @@ impl AppState {
         }
         if let Some(desired) = scale_request {
             self.apply_agent_scale(desired, true);
+        }
+        if open_settings {
+            self.open_settings_window(qh);
         }
         if let Some(mode) = target_mode {
             // 若配置界面中仍有正在编辑的字段，先提交保存再切换形态
@@ -3416,6 +4027,9 @@ impl Dispatch<wl_output::WlOutput, ()> for AppState {
                     if let Some(ag) = &mut state.agent_state {
                         ag.window.needs_redraw = true;
                     }
+                    if let Some(st) = &mut state.settings_state {
+                        st.window.needs_redraw = true;
+                    }
                 }
             }
             _ => {}
@@ -3563,6 +4177,21 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceRole> for AppState {
                             }
                         }
                     }
+                    SurfaceRole::Settings => {
+                        if let Some(st) = &mut state.settings_state {
+                            if st.window.layer_surface.id() == layer_surface.id() {
+                                st.window.configure_inflight = false;
+                                if width > 0 {
+                                    st.window.logical_w = width;
+                                }
+                                if height > 0 {
+                                    st.window.logical_h = height;
+                                }
+                                st.window.configured = true;
+                                st.window.needs_redraw = true;
+                            }
+                        }
+                    }
                 }
                 state.render_dirty_surfaces(qh);
                 if *role == SurfaceRole::Keyboard {
@@ -3611,6 +4240,9 @@ impl Dispatch<wl_callback::WlCallback, CallbackData> for AppState {
                             state.keyboard_state.as_mut().map(|k| &mut k.window)
                         }
                         SurfaceRole::Agent => state.agent_state.as_mut().map(|a| &mut a.window),
+                        SurfaceRole::Settings => {
+                            state.settings_state.as_mut().map(|st| &mut st.window)
+                        }
                     };
                     let _ = (conn, qh);
                     if let Some(win) = target_win {
@@ -3660,6 +4292,11 @@ impl Dispatch<wl_buffer::WlBuffer, (SurfaceRole, usize)> for AppState {
                         ag.window.mark_buffer_released(*slot_id);
                     }
                 }
+                SurfaceRole::Settings => {
+                    if let Some(st) = &mut state.settings_state {
+                        st.window.mark_buffer_released(*slot_id);
+                    }
+                }
             }
         }
     }
@@ -3681,7 +4318,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                 let role = surface.data::<SurfaceRole>().copied();
                 match role {
                     Some(SurfaceRole::Ball) => state.on_ball_press(Some(id), x, y),
-                    Some(SurfaceRole::Radial) => state.on_radial_tap(x, y, conn),
+                    Some(SurfaceRole::Radial) => state.on_radial_tap(x, y, conn, qh),
                     Some(SurfaceRole::Trackpad) => {
                         state.on_trackpad_touch_down(id, x, y, conn, qh)
                     }
@@ -3690,6 +4327,9 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     }
                     Some(SurfaceRole::Agent) => {
                         state.on_agent_touch_down(id, x, y, conn, qh)
+                    }
+                    Some(SurfaceRole::Settings) => {
+                        state.on_settings_touch_down(id, x, y)
                     }
                     None => {}
                 }
@@ -3734,6 +4374,13 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     .unwrap_or(false)
                 {
                     state.on_agent_touch_motion(id, x, y, conn, qh);
+                } else if state
+                    .settings_state
+                    .as_ref()
+                    .map(|s| s.touches.contains_key(&id))
+                    .unwrap_or(false)
+                {
+                    state.on_settings_touch_motion(id, x, y, conn, qh);
                 }
             }
             wl_touch::Event::Up { id, .. } => {
@@ -3775,6 +4422,13 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     .unwrap_or(false)
                 {
                     state.on_agent_touch_up(id, conn, qh);
+                } else if state
+                    .settings_state
+                    .as_ref()
+                    .map(|s| s.touches.contains_key(&id))
+                    .unwrap_or(false)
+                {
+                    state.on_settings_touch_up(id, qh);
                 }
             }
             wl_touch::Event::Cancel => {
@@ -3786,11 +4440,13 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     tp.two_finger_gesture = false;
                     tp.double_tap_dragging = false;
                     tp.header_grab = None;
+                    tp.resize_grab = None;
                     tp.btn_left_finger_held = false;
                     tp.window.needs_redraw = true;
                 }
                 state.on_keyboard_touch_cancel();
                 state.on_agent_touch_cancel(conn);
+                state.on_settings_touch_cancel();
             }
             _ => {}
         }
@@ -3843,6 +4499,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                         Some(SurfaceRole::Agent) => {
                             state.on_agent_touch_motion(-100, surface_x, surface_y, conn, qh);
                         }
+                        Some(SurfaceRole::Settings) => {
+                            state.on_settings_touch_motion(-100, surface_x, surface_y, conn, qh);
+                        }
                         _ => {}
                     }
                 }
@@ -3860,7 +4519,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                             state.pointer_left_down = true;
                             match state.pointer_surface {
                                 Some(SurfaceRole::Ball) => state.on_ball_press(None, lx, ly),
-                                Some(SurfaceRole::Radial) => state.on_radial_tap(lx, ly, conn),
+                                Some(SurfaceRole::Radial) => state.on_radial_tap(lx, ly, conn, qh),
                                 Some(SurfaceRole::Trackpad) => {
                                     // 仅允许鼠标拖动触控板标题栏或点按钮，避免鼠标自己驱动自己产生反馈环
                                     if let Some(tp) = &state.trackpad_state {
@@ -3875,6 +4534,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                                 }
                                 Some(SurfaceRole::Agent) => {
                                     state.on_agent_touch_down(-100, lx, ly, conn, qh);
+                                }
+                                Some(SurfaceRole::Settings) => {
+                                    state.on_settings_touch_down(-100, lx, ly);
                                 }
                                 None => {}
                             }
@@ -3891,6 +4553,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                                 }
                                 Some(SurfaceRole::Agent) => {
                                     state.on_agent_touch_up(-100, conn, qh);
+                                }
+                                Some(SurfaceRole::Settings) => {
+                                    state.on_settings_touch_up(-100, qh);
                                 }
                                 _ => {}
                             }

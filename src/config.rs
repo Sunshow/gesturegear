@@ -21,8 +21,16 @@ pub struct AppConfig {
     pub edge_snap: bool,
     /// 触发边缘自动吸附的距离阈值（逻辑像素，仅拖到距边缘该距离内才吸附）
     pub edge_snap_distance_px: i32,
-    /// 点击循环切换的形态列表（可选: "ball", "mouse", "keyboard", "agent"）
+    /// 点击切换的形态列表（可选: "ball", "mouse", "keyboard", "agent"）
     pub modes: Vec<ModeId>,
+    /// 启动时自动恢复上次打开的面板形态（由 state.toml 中的 last_mode 记忆）
+    pub restore_last_mode: bool,
+    /// 单击悬浮球的行为：
+    /// - "last"（默认）: 悬浮球态下单击直接打开上次使用的面板；面板态下单击收起回悬浮球
+    /// - "cycle"       : 按 modes 顺序循环切换（旧行为）
+    pub ball_tap_mode: String,
+    /// 默认键盘形态（触控板上的单一键盘切换按钮指向它）："keyboard" = 87 键键盘，"agent" = Agent 键盘
+    pub default_keyboard: String,
     /// 虚拟触控板配置
     pub trackpad: TrackpadConfig,
     /// 悬浮 87 键虚拟键盘配置
@@ -191,6 +199,10 @@ pub struct TrackpadConfig {
     pub natural_scroll: bool,
     /// 右侧单指滚轮条宽度（逻辑像素）
     pub scroll_strip_width: f64,
+    /// 虚拟触控板初始缩放倍率 (0.55 ~ 1.90)
+    pub scale: f32,
+    /// 点击顶部 [-]/[+] 时的单步缩放变化量
+    pub scale_step: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,8 +212,11 @@ pub struct RadialConfig {
     pub outer_radius: f32,
     /// 轮盘内死区半径（逻辑像素，手指在此范围内松手则保持菜单展开等待点选）
     pub inner_radius: f32,
-    /// 轮盘菜单项
+    /// 轮盘主菜单项（action = "modes" 会展开二级工作模式选择，action = "mode:keyboard" 可直接直达）
     pub items: Vec<RadialItemConfig>,
+    /// 二级「模式」菜单的可选配置；留空时自动列出 modes 中所有已启用的非 ball 形态
+    #[serde(default)]
+    pub mode_items: Vec<RadialItemConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -281,6 +296,7 @@ pub struct PersistentState {
     pub ball_y: Option<i32>,
     pub trackpad_x: Option<i32>,
     pub trackpad_y: Option<i32>,
+    pub trackpad_scale: Option<f32>,
     pub keyboard_x: Option<i32>,
     pub keyboard_y: Option<i32>,
     pub keyboard_scale: Option<f32>,
@@ -288,6 +304,11 @@ pub struct PersistentState {
     pub agent_y: Option<i32>,
     pub agent_scale: Option<f32>,
     pub agent_profile_idx: Option<usize>,
+    /// 统一设置面板位置
+    pub settings_x: Option<i32>,
+    pub settings_y: Option<i32>,
+    /// 上次打开的非悬浮球形态（启动时恢复与单击悬浮球直达）
+    pub last_mode: Option<ModeId>,
 }
 
 impl Default for AppConfig {
@@ -306,6 +327,9 @@ impl Default for AppConfig {
                 ModeId::Keyboard,
                 ModeId::Agent,
             ],
+            restore_last_mode: true,
+            ball_tap_mode: "last".into(),
+            default_keyboard: "agent".into(),
             trackpad: TrackpadConfig::default(),
             keyboard: KeyboardConfig::default(),
             agent: AgentConfig::default(),
@@ -325,6 +349,8 @@ impl Default for TrackpadConfig {
             scroll_speed: 1.0,
             natural_scroll: true,
             scroll_strip_width: 38.0,
+            scale: 1.0,
+            scale_step: 0.10,
         }
     }
 }
@@ -514,9 +540,10 @@ fn default_agy_profile() -> AgentProfileConfig {
             },
             AgentZoneConfig {
                 title: "斜杠技能".into(),
-                cols: 4,
+                cols: 5,
                 weight: 0.90,
                 items: vec![
+                    AgentCardConfig::styled("/new", "开启新会话", "submit:/new", "accent"),
                     AgentCardConfig::styled("/plan", "", "submit:/plan", "accent"),
                     AgentCardConfig::card("/compact", "submit:/compact"),
                     AgentCardConfig::card("/boost", "submit:/boost"),
@@ -583,9 +610,10 @@ fn default_cli_agent_profile() -> AgentProfileConfig {
             },
             AgentZoneConfig {
                 title: "斜杠命令".into(),
-                cols: 4,
+                cols: 5,
                 weight: 0.90,
                 items: vec![
+                    AgentCardConfig::styled("/new", "开启新会话", "submit:/new", "accent"),
                     AgentCardConfig::styled("/compact", "", "submit:/compact", "accent"),
                     AgentCardConfig::card("/clear", "submit:/clear"),
                     AgentCardConfig::card("/model", "submit:/model"),
@@ -661,6 +689,19 @@ fn default_ide_agent_profile() -> AgentProfileConfig {
                     AgentCardConfig::card("修复报错 ↵", "submit:修复当前文件中的报错与警告"),
                     AgentCardConfig::card("补充单测 ↵", "submit:为当前改动补充单元测试"),
                 ],
+            },
+            AgentZoneConfig {
+                title: "会话".into(),
+                cols: 4,
+                weight: 0.82,
+                items: vec![AgentCardConfig::hero(
+                    "/new",
+                    "开启新会话",
+                    "submit:/new",
+                    "accent",
+                    4,
+                    0.90,
+                )],
             },
             AgentZoneConfig {
                 title: "面板控制".into(),
@@ -739,7 +780,12 @@ impl Default for RadialConfig {
                     label: "撤销".into(),
                     action: "undo".into(),
                 },
+                RadialItemConfig {
+                    label: "模式".into(),
+                    action: "modes".into(),
+                },
             ],
+            mode_items: Vec::new(),
         }
     }
 }
@@ -773,7 +819,7 @@ impl AppConfig {
     pub fn load_or_create(custom: Option<&str>) -> Self {
         const CONFIG_HEADER: &str = "# GestureGear 配置文件\n\
             # modes 可选: \"ball\", \"mouse\", \"keyboard\", \"agent\"\n\
-            # 动作支持: submit:<文本>(注入并回车), draft:<文本>(仅注入不回车), seq:<动作1>;<动作2>, copy, paste, cut, select_all, right_click, middle_click, undo, redo, save, find, new_tab, close_tab, close_window, key:CTRL+C, exec:命令\n\n";
+            # 动作支持: submit:<文本>(注入并回车), draft:<文本>(仅注入不回车), voice(语音输入), seq:<动作1>;<动作2>, mode:<mouse|keyboard|agent>, modes(二级模式菜单), settings(统一设置), copy, paste, cut, select_all, right_click, middle_click, undo, redo, save, find, new_tab, close_tab, close_window, key:CTRL+C, exec:命令\n\n";
 
         let path = Self::config_path(custom);
         if path.exists() {
@@ -821,6 +867,83 @@ impl AppConfig {
                                 migrated = true;
                             }
                         }
+                        // 旧版本轮盘配置：自动补充「模式」二级选择扇区（可直达触控板 / 87键 / Agent）
+                        let has_mode_entry = cfg.radial.items.iter().any(|i| {
+                            let a = i.action.trim();
+                            a.eq_ignore_ascii_case("modes")
+                                || a.eq_ignore_ascii_case("switch_mode")
+                                || a.to_ascii_lowercase().starts_with("mode:")
+                        });
+                        if !has_mode_entry {
+                            cfg.radial.items.push(RadialItemConfig {
+                                label: "模式".into(),
+                                action: "modes".into(),
+                            });
+                            migrated = true;
+                        }
+                        let has_settings_entry = cfg.radial.items.iter().any(|i| {
+                            matches!(
+                                i.action.trim().to_ascii_lowercase().as_str(),
+                                "settings" | "setting" | "preferences" | "config"
+                            )
+                        });
+                        if !has_settings_entry {
+                            cfg.radial.items.push(RadialItemConfig {
+                                label: "设置".into(),
+                                action: "settings".into(),
+                            });
+                            migrated = true;
+                        }
+                        // 确保每套 Agent 键盘预设都内置 /new 开启新会话指令
+                        for profile in &mut cfg.agent.profiles {
+                            let has_new = profile
+                                .left_zone
+                                .items
+                                .iter()
+                                .chain(profile.zones.iter().flat_map(|z| z.items.iter()))
+                                .any(|c| {
+                                    let a = c.action.trim();
+                                    a.eq_ignore_ascii_case("submit:/new")
+                                        || a.eq_ignore_ascii_case("draft:/new")
+                                });
+                            if has_new {
+                                continue;
+                            }
+                            let target_zone_idx = profile.zones.iter().position(|z| {
+                                let t = z.title.as_str();
+                                t.contains("斜杠") || t.contains("命令") || t.contains("技能")
+                            });
+                            if let Some(zi) = target_zone_idx {
+                                let z = &mut profile.zones[zi];
+                                if z.cols < 8 {
+                                    z.cols += 1;
+                                }
+                                z.items.insert(
+                                    0,
+                                    AgentCardConfig::styled(
+                                        "/new",
+                                        "开启新会话",
+                                        "submit:/new",
+                                        "accent",
+                                    ),
+                                );
+                            } else {
+                                profile.zones.push(AgentZoneConfig {
+                                    title: "会话".into(),
+                                    cols: 4,
+                                    weight: 0.82,
+                                    items: vec![AgentCardConfig::hero(
+                                        "/new",
+                                        "开启新会话",
+                                        "submit:/new",
+                                        "accent",
+                                        4,
+                                        0.90,
+                                    )],
+                                });
+                            }
+                            migrated = true;
+                        }
                         if migrated {
                             if let Ok(serialized) = toml::to_string_pretty(&cfg) {
                                 let _ = fs::write(&path, format!("{}{}", CONFIG_HEADER, serialized));
@@ -860,7 +983,7 @@ impl AppConfig {
     pub fn save_to_path(&self, path: &std::path::Path) -> std::io::Result<()> {
         const CONFIG_HEADER: &str = "# GestureGear 配置文件\n\
             # modes 可选: \"ball\", \"mouse\", \"keyboard\", \"agent\"\n\
-            # 动作支持: submit:<文本>(注入并回车), draft:<文本>(仅注入不回车), voice(语音输入), seq:<动作1>;<动作2>, copy, paste, cut, select_all, right_click, middle_click, undo, redo, save, find, new_tab, close_tab, close_window, key:CTRL+C, exec:命令\n\n";
+            # 动作支持: submit:<文本>(注入并回车), draft:<文本>(仅注入不回车), voice(语音输入), seq:<动作1>;<动作2>, mode:<mouse|keyboard|agent>, modes(二级模式菜单), settings(统一设置), copy, paste, cut, select_all, right_click, middle_click, undo, redo, save, find, new_tab, close_tab, close_window, key:CTRL+C, exec:命令\n\n";
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }

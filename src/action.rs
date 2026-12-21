@@ -156,8 +156,8 @@ pub fn execute_action(
 }
 
 /// 零焦点抢占向当前焦点窗口注入任意文本：
-/// - 纯短 ASCII 字符串（如 `/plan`、`@`、`commit and push`）：直接走 Wayland 虚拟键盘键入，不碰剪贴板，100% 触发 TUI 自动补全；
-/// - 含中文或长文本：自动暂存当前 Wayland 剪贴板 -> `wl-copy` 写入 -> 终端/GUI 智能粘贴 -> 可选回车提交 -> 后台还原原剪贴板。
+/// - 纯短无空格 ASCII 字符串（如 `/plan`、`@`）：直接走 Wayland 虚拟键盘键入，不碰剪贴板，100% 触发 TUI 自动补全；
+/// - 含空格、中文或长文本（如 `commit and push`）：自动暂存当前 Wayland 剪贴板 -> `wl-copy` 写入 -> 终端/GUI 智能粘贴 -> 可选回车提交 -> 后台还原原剪贴板（避免空格/多词被输入法或极速按键吞掉）。
 fn inject_text(text: &str, submit_enter: bool, engine: &mut VirtualInputEngine, conn: &Connection) {
     if text.is_empty() {
         if submit_enter {
@@ -169,7 +169,7 @@ fn inject_text(text: &str, submit_enter: bool, engine: &mut VirtualInputEngine, 
     let is_fast_ascii = text.len() <= 80
         && text
             .chars()
-            .all(|c| c.is_ascii_graphic() || c == ' ');
+            .all(|c| c.is_ascii_graphic());
     if is_fast_ascii && engine.type_ascii_sequence(conn, text) {
         if submit_enter {
             std::thread::sleep(Duration::from_millis(12));

@@ -933,13 +933,24 @@ fn build_annular_sector_path(
     pb.finish()
 }
 
+/// 虚拟触控板缩放范围
+pub const TRACKPAD_MIN_SCALE: f32 = 0.55;
+pub const TRACKPAD_MAX_SCALE: f32 = 1.90;
+
 /// 虚拟触控板内部区域几何划分（渲染与多点触控命中检测共用）
 #[derive(Debug, Clone, Copy)]
 pub struct TrackpadZones {
+    pub scale: f64,
     pub width: f64,
     pub height: f64,
     pub header_h: f64,
     pub close_btn: (f64, f64, f64, f64),  // x, y, w, h
+    pub zoom_out_btn: (f64, f64, f64, f64),
+    pub zoom_reset_btn: (f64, f64, f64, f64),
+    pub zoom_in_btn: (f64, f64, f64, f64),
+    pub switch_keyboard_btn: Option<(f64, f64, f64, f64)>,
+    pub settings_btn: (f64, f64, f64, f64),
+    pub resize_handle: (f64, f64, f64, f64),
     pub pad_rect: (f64, f64, f64, f64),   // 主触控区
     pub scroll_rect: (f64, f64, f64, f64),// 右侧单指滚轮条
     pub btn_left: (f64, f64, f64, f64),   // 左键
@@ -951,37 +962,102 @@ pub struct TrackpadZones {
 pub enum TrackpadHit {
     HeaderDrag,
     CloseBtn,
+    ZoomOutBtn,
+    ZoomResetBtn,
+    ZoomInBtn,
+    SwitchKeyboardBtn,
+    SettingsBtn,
+    ResizeHandle,
     MainPad,
     ScrollStrip,
     BtnLeft,
     BtnDragLock,
     BtnRight,
+    Background,
 }
 
 impl TrackpadZones {
-    pub fn compute(cfg: &TrackpadConfig) -> Self {
-        let w = cfg.width as f64;
-        let h = cfg.height as f64;
-        let header_h = 36.0;
-        let pad_margin = 10.0;
-        let btn_h = 42.0;
-        let btn_y = h - pad_margin - btn_h;
-        let pad_y = header_h + 4.0;
-        let pad_h = (btn_y - 8.0 - pad_y).max(60.0);
+    pub fn compute(cfg: &TrackpadConfig, scale: f32) -> Self {
+        Self::compute_with_switches(cfg, scale, true)
+    }
 
-        let scroll_w = cfg.scroll_strip_width.clamp(26.0, 64.0);
+    pub fn compute_with_switches(
+        cfg: &TrackpadConfig,
+        scale: f32,
+        show_keyboard_switch: bool,
+    ) -> Self {
+        let s = scale.clamp(TRACKPAD_MIN_SCALE, TRACKPAD_MAX_SCALE) as f64;
+        let w = (cfg.width as f64 * s).round().max(180.0);
+        let body_h = (cfg.height as f64 * s).round().max(130.0);
+        let footer_h = (16.0 * s).max(12.0);
+        let h = body_h + footer_h;
+
+        let header_h = (36.0 * s).round().max(22.0);
+        let pad_margin = (10.0 * s).round().max(5.0);
+        let btn_h = (42.0 * s).round().max(26.0);
+        let btn_y = body_h - pad_margin - btn_h;
+        let pad_y = header_h + (4.0 * s).max(2.0);
+        let pad_h = (btn_y - (8.0 * s).max(4.0) - pad_y).max(48.0);
+
+        let scroll_w = cfg.scroll_strip_width.clamp(26.0, 64.0) * s;
         let scroll_x = w - pad_margin - scroll_w;
-        let main_pad_w = (scroll_x - 6.0 - pad_margin).max(100.0);
+        let main_pad_w = (scroll_x - (6.0 * s).max(3.0) - pad_margin).max(70.0);
 
         let total_btn_w = w - pad_margin * 2.0;
-        let gap = 8.0;
-        let single_w = (total_btn_w - gap * 2.0) / 3.0;
+        let gap = (8.0 * s).max(4.0);
+        let single_w = ((total_btn_w - gap * 2.0) / 3.0).max(24.0);
+
+        // 顶栏控制区（从右向左排布：× [+100%−] [Agent] [87键] 标题 抓手）
+        let hb_gap = (4.5 * s).max(2.0);
+        let hb_y = (3.0 * s).max(2.0);
+        let hb_h = (header_h - hb_y * 2.0).max(14.0);
+        let right = w - pad_margin;
+
+        let close_w = (34.0 * s).max(20.0);
+        let close_x = right - close_w;
+        let close_btn = (close_x, hb_y, close_w, hb_h);
+
+        let zin_w = (27.0 * s).max(16.0);
+        let zin_x = close_x - hb_gap - zin_w;
+        let zoom_in_btn = (zin_x, hb_y, zin_w, hb_h);
+
+        let zrst_w = (44.0 * s).max(28.0);
+        let zrst_x = zin_x - hb_gap - zrst_w;
+        let zoom_reset_btn = (zrst_x, hb_y, zrst_w, hb_h);
+
+        let zout_w = (27.0 * s).max(16.0);
+        let zout_x = zrst_x - hb_gap - zout_w;
+        let zoom_out_btn = (zout_x, hb_y, zout_w, hb_h);
+
+        let mut anchor_x = zout_x;
+        let switch_keyboard_btn = if show_keyboard_switch {
+            let kw = (48.0 * s).max(26.0);
+            let kx = anchor_x - hb_gap * 1.5 - kw;
+            anchor_x = kx;
+            Some((kx, hb_y, kw, hb_h))
+        } else {
+            None
+        };
+        // 统一设置入口图标（放在顶栏最左侧按钮位）
+        let st_w = (32.0 * s).max(20.0);
+        let st_x = anchor_x - hb_gap * 1.5 - st_w;
+        let settings_btn = (st_x, hb_y, st_w, hb_h);
+
+        let grip_w = (32.0 * s).round().max(24.0);
+        let resize_handle = (w - grip_w, body_h, grip_w, footer_h);
 
         Self {
+            scale: s,
             width: w,
             height: h,
             header_h,
-            close_btn: (w - 46.0, 4.0, 40.0, header_h - 4.0),
+            close_btn,
+            zoom_out_btn,
+            zoom_reset_btn,
+            zoom_in_btn,
+            switch_keyboard_btn,
+            settings_btn,
+            resize_handle,
             pad_rect: (pad_margin, pad_y, main_pad_w, pad_h),
             scroll_rect: (scroll_x, pad_y, scroll_w, pad_h),
             btn_left: (pad_margin, btn_y, single_w, btn_h),
@@ -990,12 +1066,72 @@ impl TrackpadZones {
         }
     }
 
+    pub fn clamp_scale_for_screen(
+        cfg: &TrackpadConfig,
+        desired_scale: f32,
+        screen_w: u32,
+        screen_h: u32,
+    ) -> f32 {
+        let mut s = desired_scale.clamp(TRACKPAD_MIN_SCALE, TRACKPAD_MAX_SCALE);
+        let avail_w = (screen_w.saturating_sub(12)).max(180) as f64;
+        let avail_h = (screen_h.saturating_sub(12)).max(140) as f64;
+        for _ in 0..4 {
+            let z = Self::compute_with_switches(cfg, s, true);
+            if z.width <= avail_w && z.height <= avail_h {
+                break;
+            }
+            let rw = avail_w / z.width;
+            let rh = avail_h / z.height;
+            s = ((s as f64) * rw.min(rh) * 0.995) as f32;
+            if s <= TRACKPAD_MIN_SCALE {
+                s = TRACKPAD_MIN_SCALE;
+                break;
+            }
+        }
+        s.clamp(TRACKPAD_MIN_SCALE, TRACKPAD_MAX_SCALE)
+    }
+
+    pub fn scale_from_target_width(
+        cfg: &TrackpadConfig,
+        target_w: f64,
+        screen_w: u32,
+        screen_h: u32,
+    ) -> f32 {
+        let raw = (target_w / (cfg.width.max(1) as f64)) as f32;
+        Self::clamp_scale_for_screen(cfg, raw, screen_w, screen_h)
+    }
+
     pub fn hit_test(&self, lx: f64, ly: f64) -> TrackpadHit {
         if point_in_rect(lx, ly, self.close_btn) {
             return TrackpadHit::CloseBtn;
         }
+        if point_in_rect(lx, ly, self.zoom_in_btn) {
+            return TrackpadHit::ZoomInBtn;
+        }
+        if point_in_rect(lx, ly, self.zoom_reset_btn) {
+            return TrackpadHit::ZoomResetBtn;
+        }
+        if point_in_rect(lx, ly, self.zoom_out_btn) {
+            return TrackpadHit::ZoomOutBtn;
+        }
+        if let Some(r) = self.switch_keyboard_btn {
+            if point_in_rect(lx, ly, r) {
+                return TrackpadHit::SwitchKeyboardBtn;
+            }
+        }
+        if point_in_rect(lx, ly, self.settings_btn) {
+            return TrackpadHit::SettingsBtn;
+        }
         if ly <= self.header_h {
             return TrackpadHit::HeaderDrag;
+        }
+        if point_in_rect_expanded_tp(lx, ly, self.resize_handle, 4.0, 3.0)
+            || (lx >= self.width - 14.0 && ly >= self.height - 22.0)
+        {
+            return TrackpadHit::ResizeHandle;
+        }
+        if ly >= self.resize_handle.1 {
+            return TrackpadHit::Background;
         }
         if point_in_rect(lx, ly, self.btn_left) {
             return TrackpadHit::BtnLeft;
@@ -1017,55 +1153,80 @@ fn point_in_rect(x: f64, y: f64, r: (f64, f64, f64, f64)) -> bool {
     x >= r.0 && x <= r.0 + r.2 && y >= r.1 && y <= r.1 + r.3
 }
 
+fn point_in_rect_expanded_tp(
+    x: f64,
+    y: f64,
+    r: (f64, f64, f64, f64),
+    ex: f64,
+    ey: f64,
+) -> bool {
+    x >= r.0 - ex && x <= r.0 + r.2 + ex && y >= r.1 - ey && y <= r.1 + r.3 + ey
+}
+
 /// 渲染悬浮虚拟触控板
+#[allow(clippy::too_many_arguments)]
 pub fn draw_trackpad(
     pixmap: &mut Pixmap,
-    scale: f32,
+    out_scale: f32,
     zones: &TrackpadZones,
     left_held: bool,
     drag_locked: bool,
     right_flash: bool,
     touch_indicator: Option<(f32, f32)>,
+    resizing: bool,
+    switch_keyboard_is_agent: bool,
     palette: &ResolvedPalette,
     font: &FontRenderer,
 ) {
     pixmap.fill(Color::TRANSPARENT);
-    let w = (zones.width as f32) * scale;
-    let h = (zones.height as f32) * scale;
+    let w = (zones.width as f32) * out_scale;
+    let h = (zones.height as f32) * out_scale;
+    let ts = zones.scale as f32;
+    let hs = ts.clamp(0.62, 1.28);
 
     // 外卡片背景与边框
-    fill_rounded_rect(pixmap, 1.0 * scale, 1.0 * scale, w - 2.0 * scale, h - 2.0 * scale, 16.0 * scale, palette.bg);
-    let border_col = if drag_locked {
+    let card_r = (16.0 * ts.clamp(0.78, 1.20)) * out_scale;
+    fill_rounded_rect(
+        pixmap,
+        1.0 * out_scale,
+        1.0 * out_scale,
+        w - 2.0 * out_scale,
+        h - 2.0 * out_scale,
+        card_r,
+        palette.bg,
+    );
+    let border_col = if drag_locked || resizing {
         palette.accent
     } else {
         palette.accent.with_alpha(150)
     };
     stroke_rounded_rect(
         pixmap,
-        1.5 * scale,
-        1.5 * scale,
-        w - 3.0 * scale,
-        h - 3.0 * scale,
-        16.0 * scale,
-        1.8 * scale,
+        1.5 * out_scale,
+        1.5 * out_scale,
+        w - 3.0 * out_scale,
+        h - 3.0 * out_scale,
+        card_r,
+        1.8 * out_scale,
         border_col,
     );
 
-    // 顶部拖动手柄条与状态标题
-    let header_h = (zones.header_h as f32) * scale;
-    // 顶部居中迷你抓手横条
+    // 顶部拖动手柄条、标题与功能切换 / 缩放控制区
+    let header_h = (zones.header_h as f32) * out_scale;
+    let grip_x = 12.0 * hs * out_scale;
+    let grip_w = 22.0 * hs * out_scale;
     fill_rounded_rect(
         pixmap,
-        14.0 * scale,
-        header_h * 0.5 - 2.0 * scale,
-        24.0 * scale,
-        4.0 * scale,
-        2.0 * scale,
+        grip_x,
+        header_h * 0.5 - 2.0 * out_scale,
+        grip_w,
+        4.0 * out_scale,
+        2.0 * out_scale,
         palette.fg.with_alpha(110),
     );
 
     let title = if drag_locked {
-        "虚拟触控板 · 拖选已锁定"
+        "触控板 · 拖选锁定"
     } else {
         "虚拟触控板"
     };
@@ -1074,52 +1235,107 @@ pub fn draw_trackpad(
     } else {
         palette.fg.with_alpha(230)
     };
-    font.draw_centered_text(
+    let leftmost_controls_x = zones
+        .switch_keyboard_btn
+        .map(|r| r.0)
+        .unwrap_or(zones.settings_btn.0) as f32
+        * out_scale;
+    let title_left = grip_x + grip_w + 8.0 * out_scale;
+    let title_max_w = (leftmost_controls_x - 8.0 * out_scale - title_left).max(24.0);
+    let title_cx = title_left + title_max_w * 0.5;
+    font.draw_text_fitted(
         &mut pixmap.as_mut(),
         title,
-        w * 0.5,
+        title_cx,
         header_h * 0.52,
-        13.0 * scale,
+        12.2 * hs * out_scale,
+        title_max_w,
         title_col,
     );
 
-    // 右上角收起按钮 [×]
-    let (cx_b, cy_b, cw_b, ch_b) = scale_rect(zones.close_btn, scale);
-    fill_rounded_rect(
+    if let Some(r) = zones.switch_keyboard_btn {
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs,
+            r,
+            if switch_keyboard_is_agent { "Agent" } else { "87键" },
+            10.6 * hs * out_scale,
+            false,
+            palette,
+            font,
+        );
+    }
+    draw_header_chip(
         pixmap,
-        cx_b + 4.0 * scale,
-        cy_b + 3.0 * scale,
-        cw_b - 8.0 * scale,
-        ch_b - 6.0 * scale,
-        8.0 * scale,
-        palette.fg.with_alpha(28),
+        out_scale,
+        hs,
+        zones.settings_btn,
+        "⚙",
+        13.5 * hs * out_scale,
+        false,
+        palette,
+        font,
     );
-    font.draw_centered_text(
-        &mut pixmap.as_mut(),
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs,
+        zones.zoom_out_btn,
+        "−",
+        15.0 * hs * out_scale,
+        false,
+        palette,
+        font,
+    );
+    let pct_label = format!("{}%", (ts * 100.0).round() as i32);
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs,
+        zones.zoom_reset_btn,
+        &pct_label,
+        11.0 * hs * out_scale,
+        resizing,
+        palette,
+        font,
+    );
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs,
+        zones.zoom_in_btn,
+        "+",
+        15.0 * hs * out_scale,
+        false,
+        palette,
+        font,
+    );
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs,
+        zones.close_btn,
         "×",
-        cx_b + cw_b * 0.5,
-        cy_b + ch_b * 0.5,
-        17.0 * scale,
-        palette.fg.with_alpha(220),
+        16.5 * hs * out_scale,
+        false,
+        palette,
+        font,
     );
 
     // 主触控区
-    let (px, py, pw, ph) = scale_rect(zones.pad_rect, scale);
-    let pad_bg = RgbaColor::new(
-        palette.fg.r,
-        palette.fg.g,
-        palette.fg.b,
-        18,
-    );
-    fill_rounded_rect(pixmap, px, py, pw, ph, 11.0 * scale, pad_bg);
+    let (px, py, pw, ph) = scale_rect(zones.pad_rect, out_scale);
+    let pad_bg = RgbaColor::new(palette.fg.r, palette.fg.g, palette.fg.b, 18);
+    let pad_r = (11.0 * ts.clamp(0.70, 1.30)) * out_scale;
+    fill_rounded_rect(pixmap, px, py, pw, ph, pad_r, pad_bg);
     stroke_rounded_rect(
         pixmap,
         px,
         py,
         pw,
         ph,
-        11.0 * scale,
-        1.1 * scale,
+        pad_r,
+        1.1 * out_scale,
         palette.fg.with_alpha(48),
     );
 
@@ -1129,27 +1345,28 @@ pub fn draw_trackpad(
         for c_i in 1..=4 {
             let dx = px + pw * (c_i as f32 / 5.0);
             let dy = py + ph * (r_i as f32 / 4.0);
-            fill_circle(pixmap, dx, dy, 1.4 * scale, dot_col);
+            fill_circle(pixmap, dx, dy, 1.4 * ts * out_scale, dot_col);
         }
     }
 
     // 实时手指触点光晕反馈
     if let Some((tx, ty)) = touch_indicator {
-        let sx = tx * scale;
-        let sy = ty * scale;
-        fill_circle(pixmap, sx, sy, 14.0 * scale, palette.accent.with_alpha(55));
-        fill_circle(pixmap, sx, sy, 5.0 * scale, palette.accent.with_alpha(190));
+        let sx = tx * out_scale;
+        let sy = ty * out_scale;
+        fill_circle(pixmap, sx, sy, 14.0 * ts * out_scale, palette.accent.with_alpha(55));
+        fill_circle(pixmap, sx, sy, 5.0 * ts * out_scale, palette.accent.with_alpha(190));
     }
 
     // 右侧单指滚轮条
-    let (sx, sy, sw, sh) = scale_rect(zones.scroll_rect, scale);
+    let (sx, sy, sw, sh) = scale_rect(zones.scroll_rect, out_scale);
+    let sc_r = (10.0 * ts.clamp(0.70, 1.30)) * out_scale;
     fill_rounded_rect(
         pixmap,
         sx,
         sy,
         sw,
         sh,
-        10.0 * scale,
+        sc_r,
         RgbaColor::new(palette.accent.r, palette.accent.g, palette.accent.b, 26),
     );
     stroke_rounded_rect(
@@ -1158,21 +1375,21 @@ pub fn draw_trackpad(
         sy,
         sw,
         sh,
-        10.0 * scale,
-        1.1 * scale,
+        sc_r,
+        1.1 * out_scale,
         palette.accent.with_alpha(80),
     );
     // 滚轮条刻度纹与标识
     let sc_cx = sx + sw * 0.5;
     for k in -2i32..=2 {
-        let ky = sy + sh * 0.5 + (k as f32) * 16.0 * scale;
+        let ky = sy + sh * 0.5 + (k as f32) * 16.0 * ts * out_scale;
         draw_line(
             pixmap,
-            sc_cx - 6.0 * scale,
+            sc_cx - 6.0 * ts * out_scale,
             ky,
-            sc_cx + 6.0 * scale,
+            sc_cx + 6.0 * ts * out_scale,
             ky,
-            1.4 * scale,
+            1.4 * out_scale,
             palette.fg.with_alpha(75),
         );
     }
@@ -1180,15 +1397,16 @@ pub fn draw_trackpad(
         &mut pixmap.as_mut(),
         "滚轮",
         sc_cx,
-        sy + 16.0 * scale,
-        10.5 * scale,
+        sy + (16.0 * ts).clamp(10.0, 22.0) * out_scale,
+        10.5 * hs * out_scale,
         palette.fg.with_alpha(150),
     );
 
     // 底部三大按键: [左键] [拖选锁定] [右键]
     draw_button(
         pixmap,
-        scale,
+        out_scale,
+        ts,
         zones.btn_left,
         "左键",
         left_held && !drag_locked,
@@ -1197,7 +1415,8 @@ pub fn draw_trackpad(
     );
     draw_button(
         pixmap,
-        scale,
+        out_scale,
+        ts,
         zones.btn_drag,
         if drag_locked { "拖选中" } else { "拖选锁定" },
         drag_locked,
@@ -1206,18 +1425,40 @@ pub fn draw_trackpad(
     );
     draw_button(
         pixmap,
-        scale,
+        out_scale,
+        ts,
         zones.btn_right,
         "右键",
         right_flash,
         palette,
         font,
     );
+
+    // 右下角斜纹缩放抓手 ◢
+    let grip_col = if resizing {
+        palette.accent
+    } else {
+        palette.fg.with_alpha(135)
+    };
+    for i in 0..3 {
+        let span = (5.0 + (i as f32) * 4.2) * ts.clamp(0.75, 1.30) * out_scale;
+        let margin = 4.2 * out_scale;
+        draw_line(
+            pixmap,
+            w - margin,
+            h - margin - span,
+            w - margin - span,
+            h - margin,
+            1.5 * out_scale,
+            grip_col,
+        );
+    }
 }
 
 fn draw_button(
     pixmap: &mut Pixmap,
     scale: f32,
+    ts: f32,
     rect: (f64, f64, f64, f64),
     label: &str,
     active: bool,
@@ -1235,14 +1476,15 @@ fn draw_button(
     } else {
         palette.fg.with_alpha(240)
     };
-    fill_rounded_rect(pixmap, bx, by, bw, bh, 10.0 * scale, bg);
+    let btn_r = (10.0 * ts.clamp(0.72, 1.30)) * scale;
+    fill_rounded_rect(pixmap, bx, by, bw, bh, btn_r, bg);
     stroke_rounded_rect(
         pixmap,
         bx,
         by,
         bw,
         bh,
-        10.0 * scale,
+        btn_r,
         1.2 * scale,
         if active {
             palette.fg.with_alpha(220)
@@ -1255,7 +1497,7 @@ fn draw_button(
         label,
         bx + bw * 0.5,
         by + bh * 0.5,
-        13.5 * scale,
+        13.5 * ts.clamp(0.72, 1.25) * scale,
         fg,
     );
 }
@@ -1334,7 +1576,8 @@ pub fn draw_keyboard(
     };
 
     let right_controls_x = layout
-        .switch_agent_btn
+        .settings_btn
+        .or(layout.switch_agent_btn)
         .or(layout.switch_mouse_btn)
         .unwrap_or(layout.zoom_out_btn)
         .0 as f32
@@ -1373,6 +1616,19 @@ pub fn draw_keyboard(
             sw_rect,
             "触控板",
             11.0 * hs,
+            false,
+            palette,
+            font,
+        );
+    }
+    if let Some(st_rect) = layout.settings_btn {
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs,
+            st_rect,
+            "⚙",
+            13.5 * hs,
             false,
             palette,
             font,
@@ -1787,7 +2043,10 @@ pub fn draw_agent_pad(
 
     if layout.profile_tabs.is_empty() {
         let right_x = layout
-            .switch_keyboard_btn
+            .settings_btn
+            .or(layout.voice_btn)
+            .or(layout.config_btn)
+            .or(layout.switch_keyboard_btn)
             .or(layout.switch_mouse_btn)
             .unwrap_or(layout.zoom_out_btn)
             .0 as f32
@@ -1867,6 +2126,19 @@ pub fn draw_agent_pad(
             "🎤 语音",
             11.0 * hs,
             voice_flash,
+            palette,
+            font,
+        );
+    }
+    if let Some(st_rect) = layout.settings_btn {
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs,
+            st_rect,
+            "⚙",
+            13.0 * hs,
+            false,
             palette,
             font,
         );
@@ -2962,6 +3234,396 @@ fn draw_style_chip(
     );
 }
 
+pub const SETTINGS_BASE_W: f64 = 500.0;
+pub const SETTINGS_BASE_H: f64 = 300.0;
+
+#[derive(Debug, Clone)]
+pub struct SettingsUiLayout {
+    pub scale: f64,
+    pub width: f64,
+    pub height: f64,
+    pub header_h: f64,
+    pub close_btn: (f64, f64, f64, f64),
+    pub default_kb_87: (f64, f64, f64, f64),
+    pub default_kb_agent: (f64, f64, f64, f64),
+    pub restore_on: (f64, f64, f64, f64),
+    pub restore_off: (f64, f64, f64, f64),
+    pub tap_last: (f64, f64, f64, f64),
+    pub tap_cycle: (f64, f64, f64, f64),
+    pub agent_config_btn: (f64, f64, f64, f64),
+    pub label_x: f64,
+    pub label_w: f64,
+    pub row1_y: f64,
+    pub row2_y: f64,
+    pub row3_y: f64,
+    pub row4_y: f64,
+    pub note_y: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsHit {
+    HeaderDrag,
+    CloseBtn,
+    DefaultKeyboardKeyboard,
+    DefaultKeyboardAgent,
+    RestoreOn,
+    RestoreOff,
+    TapLast,
+    TapCycle,
+    OpenAgentConfig,
+    Background,
+}
+
+impl SettingsUiLayout {
+    pub fn compute(screen_w: u32, screen_h: u32) -> Self {
+        let scale = ((screen_w as f64 - 20.0) / SETTINGS_BASE_W)
+            .min((screen_h as f64 - 20.0) / SETTINGS_BASE_H)
+            .min(1.0)
+            .max(0.55);
+        let s = scale;
+        let width = (SETTINGS_BASE_W * s).round().max(280.0);
+        let height = (SETTINGS_BASE_H * s).round().max(200.0);
+        let header_h = (40.0 * s).round().max(26.0);
+        let pad = (16.0 * s).round().max(8.0);
+        let right = width - pad;
+
+        let close_w = (34.0 * s).round().max(20.0);
+        let close_btn = (
+            width - (10.0 * s).max(5.0) - close_w,
+            (3.0 * s).max(2.0),
+            close_w,
+            (header_h - (6.0 * s).max(4.0)).max(14.0),
+        );
+
+        let gap = (8.0 * s).max(4.0);
+        let row1_y = header_h + (10.0 * s).max(5.0);
+        let btn_h = (34.0 * s).max(22.0);
+        let w96 = (96.0 * s).max(54.0);
+        let default_kb_agent = (right - w96, row1_y, w96, btn_h);
+        let default_kb_87 = (default_kb_agent.0 - gap - w96, row1_y, w96, btn_h);
+
+        let row2_y = row1_y + (58.0 * s).max(36.0);
+        let w72 = (72.0 * s).max(42.0);
+        let restore_off = (right - w72, row2_y, w72, btn_h);
+        let restore_on = (restore_off.0 - gap - w72, row2_y, w72, btn_h);
+
+        let row3_y = row2_y + (58.0 * s).max(36.0);
+        let w100 = (100.0 * s).max(58.0);
+        let tap_cycle = (right - w100, row3_y, w100, btn_h);
+        let tap_last = (tap_cycle.0 - gap - w100, row3_y, w100, btn_h);
+
+        let row4_y = row3_y + (64.0 * s).max(40.0);
+        let w130 = (130.0 * s).max(74.0);
+        let agent_config_btn = (right - w130, row4_y, w130, btn_h);
+
+        let label_left = pad;
+        let leftmost_btn_x = default_kb_87
+            .0
+            .min(restore_on.0)
+            .min(tap_last.0)
+            .min(agent_config_btn.0);
+        let label_w = (leftmost_btn_x - pad - (12.0 * s)).max(60.0);
+        let note_y = row4_y + btn_h + (18.0 * s).max(10.0);
+
+        Self {
+            scale: s,
+            width,
+            height,
+            header_h,
+            close_btn,
+            default_kb_87,
+            default_kb_agent,
+            restore_on,
+            restore_off,
+            tap_last,
+            tap_cycle,
+            agent_config_btn,
+            label_x: label_left,
+            label_w,
+            row1_y,
+            row2_y,
+            row3_y,
+            row4_y,
+            note_y,
+        }
+    }
+
+    pub fn hit_test(&self, lx: f64, ly: f64) -> SettingsHit {
+        if point_in_rect(lx, ly, self.close_btn) {
+            return SettingsHit::CloseBtn;
+        }
+        if point_in_rect(lx, ly, self.default_kb_87) {
+            return SettingsHit::DefaultKeyboardKeyboard;
+        }
+        if point_in_rect(lx, ly, self.default_kb_agent) {
+            return SettingsHit::DefaultKeyboardAgent;
+        }
+        if point_in_rect(lx, ly, self.restore_on) {
+            return SettingsHit::RestoreOn;
+        }
+        if point_in_rect(lx, ly, self.restore_off) {
+            return SettingsHit::RestoreOff;
+        }
+        if point_in_rect(lx, ly, self.tap_last) {
+            return SettingsHit::TapLast;
+        }
+        if point_in_rect(lx, ly, self.tap_cycle) {
+            return SettingsHit::TapCycle;
+        }
+        if point_in_rect(lx, ly, self.agent_config_btn) {
+            return SettingsHit::OpenAgentConfig;
+        }
+        if ly <= self.header_h {
+            return SettingsHit::HeaderDrag;
+        }
+        SettingsHit::Background
+    }
+}
+
+/// 渲染统一设置面板
+#[allow(clippy::too_many_arguments)]
+pub fn draw_settings(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    layout: &SettingsUiLayout,
+    default_keyboard: &str,
+    restore_last_mode: bool,
+    ball_tap_mode: &str,
+    palette: &ResolvedPalette,
+    font: &FontRenderer,
+) {
+    pixmap.fill(Color::TRANSPARENT);
+    let w = (layout.width as f32) * out_scale;
+    let h = (layout.height as f32) * out_scale;
+    let s = layout.scale as f32;
+    let hs = s.clamp(0.70, 1.28);
+
+    let card_r = 16.0 * s.clamp(0.78, 1.20) * out_scale;
+    fill_rounded_rect(
+        pixmap,
+        1.0 * out_scale,
+        1.0 * out_scale,
+        w - 2.0 * out_scale,
+        h - 2.0 * out_scale,
+        card_r,
+        palette.bg,
+    );
+    stroke_rounded_rect(
+        pixmap,
+        1.5 * out_scale,
+        1.5 * out_scale,
+        w - 3.0 * out_scale,
+        h - 3.0 * out_scale,
+        card_r,
+        1.8 * out_scale,
+        palette.accent.with_alpha(150),
+    );
+
+    let header_h = (layout.header_h as f32) * out_scale;
+    let grip_x = 14.0 * hs * out_scale;
+    let grip_w = 24.0 * hs * out_scale;
+    fill_rounded_rect(
+        pixmap,
+        grip_x,
+        header_h * 0.5 - 2.0 * out_scale,
+        grip_w,
+        4.0 * out_scale,
+        2.0 * out_scale,
+        palette.fg.with_alpha(110),
+    );
+    font.draw_text_fitted(
+        &mut pixmap.as_mut(),
+        "统一设置",
+        w * 0.5,
+        header_h * 0.52,
+        13.0 * hs * out_scale,
+        (w - 120.0 * hs * out_scale).max(40.0),
+        palette.fg.with_alpha(235),
+    );
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs,
+        layout.close_btn,
+        "×",
+        16.0 * hs * out_scale,
+        false,
+        palette,
+        font,
+    );
+
+    let is_kb = default_keyboard.eq_ignore_ascii_case("keyboard");
+    let is_agent = !is_kb;
+
+    draw_settings_row(
+        pixmap,
+        out_scale,
+        layout,
+        layout.row1_y,
+        "默认键盘",
+        "触控板上的键盘切换按钮默认打开哪块键盘",
+        font,
+        palette,
+    );
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs,
+        layout.default_kb_87,
+        "87键",
+        11.2 * hs * out_scale,
+        is_kb,
+        palette,
+        font,
+    );
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs,
+        layout.default_kb_agent,
+        "Agent",
+        11.2 * hs * out_scale,
+        is_agent,
+        palette,
+        font,
+    );
+
+    draw_settings_row(
+        pixmap,
+        out_scale,
+        layout,
+        layout.row2_y,
+        "启动恢复上次模式",
+        "重启后自动回到上次打开的面板",
+        font,
+        palette,
+    );
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs,
+        layout.restore_on,
+        "开启",
+        11.2 * hs * out_scale,
+        restore_last_mode,
+        palette,
+        font,
+    );
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs,
+        layout.restore_off,
+        "关闭",
+        11.2 * hs * out_scale,
+        !restore_last_mode,
+        palette,
+        font,
+    );
+
+    draw_settings_row(
+        pixmap,
+        out_scale,
+        layout,
+        layout.row3_y,
+        "单击悬浮球",
+        "直达上次面板或按顺序循环切换",
+        font,
+        palette,
+    );
+    let tap_last_active = !ball_tap_mode.eq_ignore_ascii_case("cycle");
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs,
+        layout.tap_last,
+        "直达上次",
+        11.0 * hs * out_scale,
+        tap_last_active,
+        palette,
+        font,
+    );
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs,
+        layout.tap_cycle,
+        "循环切换",
+        11.0 * hs * out_scale,
+        !tap_last_active,
+        palette,
+        font,
+    );
+
+    draw_settings_row(
+        pixmap,
+        out_scale,
+        layout,
+        layout.row4_y,
+        "Agent 键盘布局",
+        "自定义分区、卡片、预设与语音按键",
+        font,
+        palette,
+    );
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs,
+        layout.agent_config_btn,
+        "打开布局配置",
+        11.0 * hs * out_scale,
+        true,
+        palette,
+        font,
+    );
+
+    font.draw_text_fitted(
+        &mut pixmap.as_mut(),
+        "修改即时保存到 config.toml · 长按悬浮球的「设置」扇区也可随时打开",
+        w * 0.5,
+        (layout.note_y as f32) * out_scale,
+        10.0 * hs * out_scale,
+        w - 40.0 * s * out_scale,
+        palette.fg.with_alpha(150),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_settings_row(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    layout: &SettingsUiLayout,
+    row_y: f64,
+    title: &str,
+    sub: &str,
+    font: &FontRenderer,
+    palette: &ResolvedPalette,
+) {
+    let s = layout.scale as f32;
+    let hs = s.clamp(0.70, 1.28);
+    let cx = (layout.label_x + layout.label_w * 0.5) as f32 * out_scale;
+    let max_w = layout.label_w as f32 * out_scale;
+    let y = (row_y + 17.0 * layout.scale) as f32 * out_scale;
+    font.draw_text_fitted(
+        &mut pixmap.as_mut(),
+        title,
+        cx,
+        y - 6.0 * hs * out_scale,
+        12.2 * hs * out_scale,
+        max_w,
+        palette.fg.with_alpha(235),
+    );
+    font.draw_text_fitted(
+        &mut pixmap.as_mut(),
+        sub,
+        cx,
+        y + 9.0 * hs * out_scale,
+        9.6 * hs * out_scale,
+        max_w,
+        palette.fg.with_alpha(135),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3004,7 +3666,7 @@ mod tests {
     #[test]
     fn trackpad_zones_hit_test_distinct_regions() {
         let cfg = TrackpadConfig::default();
-        let z = TrackpadZones::compute(&cfg);
+        let z = TrackpadZones::compute(&cfg, cfg.scale);
         assert_eq!(z.hit_test(60.0, 15.0), TrackpadHit::HeaderDrag);
         assert_eq!(
             z.hit_test(z.close_btn.0 + 10.0, z.close_btn.1 + 10.0),
@@ -3030,6 +3692,55 @@ mod tests {
             z.hit_test(z.btn_right.0 + 20.0, z.btn_right.1 + 20.0),
             TrackpadHit::BtnRight
         );
+    }
+
+    #[test]
+    fn trackpad_header_switches_zoom_and_resize_are_hittable() {
+        let cfg = TrackpadConfig::default();
+        let z = TrackpadZones::compute(&cfg, 1.0);
+        let (kbx, kby, kbw, kbh) = z.switch_keyboard_btn.expect("keyboard switch");
+        assert_eq!(z.hit_test(kbx + kbw * 0.5, kby + kbh * 0.5), TrackpadHit::SwitchKeyboardBtn);
+        let (sgx, sgy, sgw, sgh) = z.settings_btn;
+        assert_eq!(z.hit_test(sgx + sgw * 0.5, sgy + sgh * 0.5), TrackpadHit::SettingsBtn);
+        let (zix, ziy, ziw, zih) = z.zoom_in_btn;
+        assert_eq!(z.hit_test(zix + ziw * 0.5, ziy + zih * 0.5), TrackpadHit::ZoomInBtn);
+        let (zox, zoy, zow, zoh) = z.zoom_out_btn;
+        assert_eq!(z.hit_test(zox + zow * 0.5, zoy + zoh * 0.5), TrackpadHit::ZoomOutBtn);
+        let (rhx, rhy, rhw, rhh) = z.resize_handle;
+        assert_eq!(z.hit_test(rhx + rhw * 0.5, rhy + rhh * 0.5), TrackpadHit::ResizeHandle);
+    }
+
+    #[test]
+    fn unified_settings_layout_hits_all_controls() {
+        let l = SettingsUiLayout::compute(1696, 1200);
+        assert_eq!(l.hit_test(l.close_btn.0 + 5.0, l.close_btn.1 + 5.0), SettingsHit::CloseBtn);
+        assert_eq!(
+            l.hit_test(l.default_kb_87.0 + 5.0, l.default_kb_87.1 + 5.0),
+            SettingsHit::DefaultKeyboardKeyboard
+        );
+        assert_eq!(
+            l.hit_test(l.default_kb_agent.0 + 5.0, l.default_kb_agent.1 + 5.0),
+            SettingsHit::DefaultKeyboardAgent
+        );
+        assert_eq!(
+            l.hit_test(l.agent_config_btn.0 + 5.0, l.agent_config_btn.1 + 5.0),
+            SettingsHit::OpenAgentConfig
+        );
+    }
+
+    #[test]
+    fn keyboard_and_agent_headers_expose_settings_and_trackpad_has_one_keyboard_switch() {
+        let cfg = crate::config::AppConfig::default();
+        let kb = crate::keyboard::KeyboardLayout::compute(1.0, 10, true)
+            .with_agent_switch(true)
+            .with_settings(true);
+        assert!(kb.settings_btn.is_some());
+        let ag = AgentPadLayout::compute(&cfg.agent, 1.0, 0, true, true);
+        assert!(ag.settings_btn.is_some());
+        let tp = TrackpadZones::compute(&cfg.trackpad, 1.0);
+        assert!(tp.switch_keyboard_btn.is_some());
+        let (sx, sy, sw, sh) = tp.settings_btn;
+        assert_eq!(tp.hit_test(sx + sw * 0.5, sy + sh * 0.5), TrackpadHit::SettingsBtn);
     }
 
     #[test]
