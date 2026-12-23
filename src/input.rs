@@ -1,15 +1,27 @@
-use std::env;
-use std::io::{Read, Write};
-use std::os::fd::BorrowedFd;
-use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+use std::env;
+#[cfg(target_os = "linux")]
+use std::io::{Read, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::BorrowedFd;
+#[cfg(target_os = "linux")]
+use std::os::unix::net::UnixStream;
+
+#[cfg(target_os = "linux")]
 use wayland_client::protocol::wl_pointer;
-use wayland_client::Connection;
+#[cfg(target_os = "linux")]
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
+#[cfg(target_os = "linux")]
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
-// Linux input-event-codes.h (完整 87 键 TKL 键码表)
+#[cfg(target_os = "linux")]
+pub type PlatformConn = wayland_client::Connection;
+#[cfg(target_os = "macos")]
+pub use crate::macos::PlatformConn;
+
+// Linux input-event-codes.h (跨平台统一内部键码表，覆盖完整 87 键 TKL + macOS Fn)
 pub const BTN_LEFT: u32 = 0x110;
 pub const BTN_RIGHT: u32 = 0x111;
 pub const BTN_MIDDLE: u32 = 0x112;
@@ -101,14 +113,16 @@ pub const KEY_PAUSE: u32 = 119;
 pub const KEY_LEFTMETA: u32 = 125;
 pub const KEY_RIGHTMETA: u32 = 126;
 pub const KEY_COMPOSE: u32 = 127;
+pub const KEY_FN: u32 = 0x1d0;
 
-// XKB real modifier bitmasks
+// XKB / 内部统一修饰键掩码
 pub const MOD_SHIFT: u32 = 1 << 0;
 pub const MOD_CAPS: u32 = 1 << 1;
 pub const MOD_CTRL: u32 = 1 << 2;
 pub const MOD_ALT: u32 = 1 << 3;
 pub const MOD_SUPER: u32 = 1 << 6;
 
+#[allow(dead_code)]
 pub const FULL_87_XKB_KEYMAP: &str = r#"xkb_keymap {
     xkb_keycodes "tkl87" {
         minimum = 8;
@@ -275,522 +289,6 @@ pub const FULL_87_XKB_KEYMAP: &str = r#"xkb_keymap {
 };
 "#;
 
-pub struct VirtualInputEngine {
-    epoch: Instant,
-    vpointer: Option<ZwlrVirtualPointerV1>,
-    vkeyboard: Option<ZwpVirtualKeyboardV1>,
-    keymap_uploaded: bool,
-    pub left_pressed: bool,
-    pub drag_locked: bool,
-    saved_hide_on_touch: Option<bool>,
-    vk_down_keys: Vec<u32>,
-    vk_depressed_mods: u32,
-    vk_locked_mods: u32,
-    /// 当前按住未抬起的长按语音组合键 (mods, keycode)
-    held_chord: Option<(u32, u32)>,
-}
-
-impl VirtualInputEngine {
-    pub fn new() -> Self {
-        Self {
-            epoch: Instant::now(),
-            vpointer: None,
-            vkeyboard: None,
-            keymap_uploaded: false,
-            left_pressed: false,
-            drag_locked: false,
-            saved_hide_on_touch: None,
-            vk_down_keys: Vec::new(),
-            vk_depressed_mods: 0,
-            vk_locked_mods: 0,
-            held_chord: None,
-        }
-    }
-
-    pub fn now_ms(&self) -> u32 {
-        (self.epoch.elapsed().as_millis() & 0xFFFF_FFFF) as u32
-    }
-
-    pub fn set_virtual_pointer(&mut self, vp: ZwlrVirtualPointerV1) {
-        self.vpointer = Some(vp);
-    }
-
-    pub fn set_virtual_keyboard(&mut self, vk: ZwpVirtualKeyboardV1) {
-        self.vkeyboard = Some(vk);
-        self.keymap_uploaded = false;
-        self.ensure_keymap();
-    }
-
-    fn ensure_keymap(&mut self) {
-        if self.keymap_uploaded {
-            return;
-        }
-        let Some(vk) = &self.vkeyboard else {
-            return;
-        };
-        let mut bytes = FULL_87_XKB_KEYMAP.as_bytes().to_vec();
-        bytes.push(0); // trailing NUL required by WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
-
-        unsafe {
-            let name = b"gesturegear-xkb\0";
-            let fd = libc::memfd_create(
-                name.as_ptr() as *const libc::c_char,
-                libc::MFD_CLOEXEC,
-            );
-            if fd < 0 {
-                return;
-            }
-            let written = libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len());
-            if written == bytes.len() as isize {
-                let _ = libc::lseek(fd, 0, libc::SEEK_SET);
-                let borrowed = BorrowedFd::borrow_raw(fd);
-                vk.keymap(1, borrowed, bytes.len() as u32);
-                self.keymap_uploaded = true;
-            }
-            libc::close(fd);
-        }
-    }
-
-    /// 相对移动虚拟鼠标（带平滑速度曲线）
-    pub fn move_pointer_accel(
-        &self,
-        dx: f64,
-        dy: f64,
-        sensitivity: f64,
-        acceleration: f64,
-    ) {
-        let Some(vp) = &self.vpointer else {
-            return;
-        };
-        let dist = (dx * dx + dy * dy).sqrt();
-        if dist < 1e-4 {
-            return;
-        }
-        let gain = sensitivity * (1.0 + acceleration * (dist / 5.0).min(3.4));
-        let t = self.now_ms();
-        vp.motion(t, dx * gain, dy * gain);
-        vp.frame();
-    }
-
-    /// 轻推 0 位移帧以唤醒光标显示
-    pub fn nudge_cursor(&self) {
-        if let Some(vp) = &self.vpointer {
-            let t = self.now_ms();
-            vp.motion(t, 0.0, 0.0);
-            vp.frame();
-        }
-    }
-
-    pub fn set_left_button(&mut self, pressed: bool) {
-        if self.left_pressed == pressed {
-            return;
-        }
-        let Some(vp) = &self.vpointer else {
-            return;
-        };
-        let t = self.now_ms();
-        let state = if pressed {
-            wl_pointer::ButtonState::Pressed
-        } else {
-            wl_pointer::ButtonState::Released
-        };
-        vp.button(t, BTN_LEFT, state);
-        vp.frame();
-        self.left_pressed = pressed;
-        if !pressed {
-            self.drag_locked = false;
-        }
-    }
-
-    pub fn toggle_drag_lock(&mut self) -> bool {
-        if self.drag_locked {
-            self.drag_locked = false;
-            self.set_left_button(false);
-            false
-        } else {
-            self.set_left_button(true);
-            self.drag_locked = true;
-            true
-        }
-    }
-
-    pub fn click_button(&mut self, button: u32) {
-        if button == BTN_LEFT && self.drag_locked {
-            // 如果当前处于拖选锁定，单击左键解除锁定并完成框选
-            self.drag_locked = false;
-            self.set_left_button(false);
-            return;
-        }
-        let Some(vp) = &self.vpointer else {
-            return;
-        };
-        let t = self.now_ms();
-        vp.button(t, button, wl_pointer::ButtonState::Pressed);
-        vp.frame();
-        vp.button(t.wrapping_add(8), button, wl_pointer::ButtonState::Released);
-        vp.frame();
-        if button == BTN_LEFT {
-            self.left_pressed = false;
-        }
-    }
-
-    /// 连续像素级平滑滚动（支持纵向与横向）
-    pub fn scroll(&self, dx: f64, dy: f64) {
-        let Some(vp) = &self.vpointer else {
-            return;
-        };
-        let t = self.now_ms();
-        vp.axis_source(wl_pointer::AxisSource::Finger);
-        if dy.abs() > 0.05 {
-            vp.axis(t, wl_pointer::Axis::VerticalScroll, dy);
-        }
-        if dx.abs() > 0.05 {
-            vp.axis(t, wl_pointer::Axis::HorizontalScroll, dx);
-        }
-        vp.frame();
-    }
-
-    pub fn scroll_stop(&self) {
-        let Some(vp) = &self.vpointer else {
-            return;
-        };
-        let t = self.now_ms();
-        vp.axis_source(wl_pointer::AxisSource::Finger);
-        vp.axis_stop(t, wl_pointer::Axis::VerticalScroll);
-        vp.axis_stop(t, wl_pointer::Axis::HorizontalScroll);
-        vp.frame();
-    }
-
-    pub fn release_all_buttons(&mut self) {
-        if self.left_pressed {
-            self.drag_locked = false;
-            self.set_left_button(false);
-        }
-    }
-
-    /// 同步虚拟键盘修饰键状态（同时更新修饰键物理按下状态与 XKB modifiers）
-    pub fn sync_vk_modifiers(&mut self, depressed: u32, locked: u32) {
-        self.ensure_keymap();
-        let t = self.now_ms();
-        let Some(vk) = &self.vkeyboard else {
-            return;
-        };
-
-        let mod_pairs = [
-            (MOD_CTRL, KEY_LEFTCTRL),
-            (MOD_SHIFT, KEY_LEFTSHIFT),
-            (MOD_ALT, KEY_LEFTALT),
-            (MOD_SUPER, KEY_LEFTMETA),
-        ];
-        for (mask, mod_key) in mod_pairs {
-            let want_down = (depressed & mask) != 0;
-            let is_down = self.vk_down_keys.contains(&mod_key);
-            if want_down && !is_down {
-                vk.key(t, mod_key, 1);
-                self.vk_down_keys.push(mod_key);
-            } else if !want_down && is_down {
-                vk.key(t, mod_key, 0);
-                self.vk_down_keys.retain(|&k| k != mod_key);
-            }
-        }
-
-        if depressed != self.vk_depressed_mods || locked != self.vk_locked_mods {
-            vk.modifiers(depressed, 0, locked, 0);
-            self.vk_depressed_mods = depressed;
-            self.vk_locked_mods = locked;
-        }
-    }
-
-    /// 虚拟键盘普通键按下（非阻塞即时注入）
-    pub fn vk_key_down(&mut self, depressed_mods: u32, locked_mods: u32, keycode: u32) {
-        self.sync_vk_modifiers(depressed_mods, locked_mods);
-        let t = self.now_ms();
-        let Some(vk) = &self.vkeyboard else {
-            return;
-        };
-        if !self.vk_down_keys.contains(&keycode) {
-            vk.key(t, keycode, 1);
-            self.vk_down_keys.push(keycode);
-        }
-    }
-
-    /// 虚拟键盘长按连发触发（发送一次释放+再次按下）
-    pub fn vk_key_repeat(&mut self, keycode: u32) {
-        let t = self.now_ms();
-        let Some(vk) = &self.vkeyboard else {
-            return;
-        };
-        if self.vk_down_keys.contains(&keycode) {
-            vk.key(t, keycode, 0);
-            vk.key(t.wrapping_add(1), keycode, 1);
-        }
-    }
-
-    /// 虚拟键盘普通键抬起，并同步抬起后的修饰键状态
-    pub fn vk_key_up(&mut self, after_depressed_mods: u32, locked_mods: u32, keycode: u32) {
-        let t = self.now_ms();
-        if let Some(vk) = &self.vkeyboard {
-            if self.vk_down_keys.contains(&keycode) {
-                vk.key(t, keycode, 0);
-                self.vk_down_keys.retain(|&k| k != keycode);
-            }
-        }
-        self.sync_vk_modifiers(after_depressed_mods, locked_mods);
-    }
-
-    /// 安全释放所有虚拟键盘按下键位与修饰键
-    pub fn release_all_vk_keys(&mut self) {
-        let t = self.now_ms();
-        if let Some(vk) = &self.vkeyboard {
-            for &k in self.vk_down_keys.iter().rev() {
-                vk.key(t, k, 0);
-            }
-            if self.vk_depressed_mods != 0 || self.vk_locked_mods != 0 {
-                vk.modifiers(0, 0, 0, 0);
-            }
-        }
-        self.vk_down_keys.clear();
-        self.vk_depressed_mods = 0;
-        self.vk_locked_mods = 0;
-        self.held_chord = None;
-    }
-
-    pub fn on_leave_keyboard_mode(&mut self) {
-        self.release_all_vk_keys();
-    }
-
-    /// 按住语音/组合键（触摸按下时调用，抬起时由 hold_chord_up 释放）
-    pub fn hold_chord_down(&mut self, conn: &Connection, mods: u32, keycode: u32) {
-        self.ensure_keymap();
-        if self.held_chord.is_some() {
-            self.hold_chord_up(None);
-        }
-        let saved_locked = self.vk_locked_mods;
-        self.release_all_vk_keys();
-        let Some(vk) = &self.vkeyboard else {
-            return;
-        };
-        let t = self.now_ms();
-
-        if (mods & MOD_CTRL) != 0 {
-            vk.key(t, KEY_LEFTCTRL, 1);
-            self.vk_down_keys.push(KEY_LEFTCTRL);
-        }
-        if (mods & MOD_SHIFT) != 0 {
-            vk.key(t, KEY_LEFTSHIFT, 1);
-            self.vk_down_keys.push(KEY_LEFTSHIFT);
-        }
-        if (mods & MOD_ALT) != 0 {
-            vk.key(t, KEY_LEFTALT, 1);
-            self.vk_down_keys.push(KEY_LEFTALT);
-        }
-        if (mods & MOD_SUPER) != 0 {
-            vk.key(t, KEY_LEFTMETA, 1);
-            self.vk_down_keys.push(KEY_LEFTMETA);
-        }
-        if mods != 0 {
-            vk.modifiers(mods, 0, 0, 0);
-            self.vk_depressed_mods = mods;
-        } else if saved_locked != 0 {
-            vk.modifiers(0, 0, saved_locked, 0);
-        }
-
-        vk.key(t.wrapping_add(2), keycode, 1);
-        self.vk_down_keys.push(keycode);
-        self.held_chord = Some((mods, keycode));
-        let _ = conn.flush();
-    }
-
-    /// 抬起当前按住的语音/组合键（传 None 时仅写入事件，由主循环 flush）
-    pub fn hold_chord_up(&mut self, conn: Option<&Connection>) {
-        let Some((mods, keycode)) = self.held_chord.take() else {
-            return;
-        };
-        let saved_locked = self.vk_locked_mods;
-        let Some(vk) = &self.vkeyboard else {
-            return;
-        };
-        let t = self.now_ms();
-        vk.key(t, keycode, 0);
-        self.vk_down_keys.retain(|&k| k != keycode);
-
-        if (mods & MOD_CTRL) != 0 {
-            vk.key(t, KEY_LEFTCTRL, 0);
-            self.vk_down_keys.retain(|&k| k != KEY_LEFTCTRL);
-        }
-        if (mods & MOD_SHIFT) != 0 {
-            vk.key(t, KEY_LEFTSHIFT, 0);
-            self.vk_down_keys.retain(|&k| k != KEY_LEFTSHIFT);
-        }
-        if (mods & MOD_ALT) != 0 {
-            vk.key(t, KEY_LEFTALT, 0);
-            self.vk_down_keys.retain(|&k| k != KEY_LEFTALT);
-        }
-        if (mods & MOD_SUPER) != 0 {
-            vk.key(t, KEY_LEFTMETA, 0);
-            self.vk_down_keys.retain(|&k| k != KEY_LEFTMETA);
-        }
-        if mods != 0 || saved_locked != 0 {
-            vk.modifiers(0, 0, saved_locked, 0);
-        }
-        self.vk_depressed_mods = 0;
-        if let Some(c) = conn {
-            let _ = c.flush();
-        }
-    }
-
-    /// 发送组合快捷键（如 MOD_CTRL + KEY_C）
-    pub fn send_key_chord(&mut self, conn: &Connection, mods: u32, keycode: u32) {
-        self.ensure_keymap();
-        let saved_locked = self.vk_locked_mods;
-        self.release_all_vk_keys();
-        let Some(vk) = &self.vkeyboard else {
-            return;
-        };
-        let t = self.now_ms();
-
-        if (mods & MOD_CTRL) != 0 {
-            vk.key(t, KEY_LEFTCTRL, 1);
-        }
-        if (mods & MOD_SHIFT) != 0 {
-            vk.key(t, KEY_LEFTSHIFT, 1);
-        }
-        if (mods & MOD_ALT) != 0 {
-            vk.key(t, KEY_LEFTALT, 1);
-        }
-        if (mods & MOD_SUPER) != 0 {
-            vk.key(t, KEY_LEFTMETA, 1);
-        }
-        if mods != 0 {
-            vk.modifiers(mods, 0, 0, 0);
-        }
-
-        vk.key(t.wrapping_add(2), keycode, 1);
-        let _ = conn.flush();
-        std::thread::sleep(Duration::from_millis(10));
-
-        let t2 = self.now_ms();
-        vk.key(t2, keycode, 0);
-
-        if (mods & MOD_SUPER) != 0 {
-            vk.key(t2, KEY_LEFTMETA, 0);
-        }
-        if (mods & MOD_ALT) != 0 {
-            vk.key(t2, KEY_LEFTALT, 0);
-        }
-        if (mods & MOD_SHIFT) != 0 {
-            vk.key(t2, KEY_LEFTSHIFT, 0);
-        }
-        if (mods & MOD_CTRL) != 0 {
-            vk.key(t2, KEY_LEFTCTRL, 0);
-        }
-        if mods != 0 || saved_locked != 0 {
-            vk.modifiers(0, 0, saved_locked, 0);
-            self.vk_locked_mods = saved_locked;
-        }
-        let _ = conn.flush();
-    }
-
-    /// 直接通过 Wayland 虚拟键盘快速注入纯 ASCII 字符串（无需占用剪贴板，原生触发 TUI 的 `/` 与 `@` 自动补全）
-    pub fn type_ascii_sequence(&mut self, conn: &Connection, text: &str) -> bool {
-        let mut seq = Vec::with_capacity(text.len());
-        for ch in text.chars() {
-            if let Some(pair) = ascii_char_to_vk(ch) {
-                seq.push(pair);
-            } else {
-                return false;
-            }
-        }
-
-        self.ensure_keymap();
-        let saved_locked = self.vk_locked_mods;
-        self.release_all_vk_keys();
-        let Some(vk) = &self.vkeyboard else {
-            return false;
-        };
-
-        let mut cur_shift = false;
-        let mut t = self.now_ms();
-        for (need_shift, keycode) in seq {
-            if need_shift != cur_shift {
-                if need_shift {
-                    vk.key(t, KEY_LEFTSHIFT, 1);
-                    vk.modifiers(MOD_SHIFT, 0, 0, 0);
-                } else {
-                    vk.key(t, KEY_LEFTSHIFT, 0);
-                    vk.modifiers(0, 0, 0, 0);
-                }
-                cur_shift = need_shift;
-                t = t.wrapping_add(1);
-            }
-            vk.key(t, keycode, 1);
-            t = t.wrapping_add(1);
-            vk.key(t, keycode, 0);
-            t = t.wrapping_add(2);
-        }
-
-        if cur_shift {
-            vk.key(t, KEY_LEFTSHIFT, 0);
-        }
-        if cur_shift || saved_locked != 0 {
-            vk.modifiers(0, 0, saved_locked, 0);
-            self.vk_locked_mods = saved_locked;
-        }
-        let _ = conn.flush();
-        true
-    }
-
-    /// 进入鼠标形态时：关闭 Hyprland 的触屏自动隐藏鼠标光标，保证手指操作虚拟触控板时光标常亮不闪烁
-    pub fn on_enter_mouse_mode(&mut self) {
-        if self.saved_hide_on_touch.is_none() {
-            self.saved_hide_on_touch = hypr_get_bool_option("cursor:hide_on_touch");
-        }
-        hypr_set_hide_on_touch(false);
-        self.nudge_cursor();
-    }
-
-    /// 退出鼠标形态时：安全释放按键并恢复 Hyprland 原有的 cursor:hide_on_touch 配置
-    pub fn on_leave_mouse_mode(&mut self) {
-        self.release_all_buttons();
-        if let Some(orig) = self.saved_hide_on_touch.take() {
-            hypr_set_hide_on_touch(orig);
-        }
-    }
-}
-
-fn hypr_set_hide_on_touch(val: bool) {
-    let bool_str = if val { "true" } else { "false" };
-    // Hyprland 0.57+ 使用 Lua eval hl.config(...)；旧版本回退到 keyword
-    let lua_cmd = format!(
-        "eval hl.config({{ cursor = {{ hide_on_touch = {} }} }})",
-        bool_str
-    );
-    let ok = hypr_request(&lua_cmd)
-        .map(|r| r.trim() == "ok")
-        .unwrap_or(false);
-    if !ok {
-        let _ = hypr_request(&format!("keyword cursor:hide_on_touch {}", bool_str));
-    }
-}
-
-/// 为 gesturegear 图层禁用 Hyprland 默认的 layers 缓动动画（否则 set_margin 拖动会有 ~380ms 橡皮筋拖影延迟）
-pub fn hypr_ensure_noanim_layer_rule() {
-    let lua_rule = r#"eval hl.layer_rule({ name = "gesturegear-noanim", match = { namespace = "^gesturegear-.*$" }, no_anim = true })"#;
-    let ok = hypr_request(lua_rule)
-        .map(|r| r.trim() == "ok")
-        .unwrap_or(false);
-    if !ok {
-        let _ = hypr_request("keyword layerrule noanim, ^(gesturegear-.*)$");
-    }
-}
-
-impl Drop for VirtualInputEngine {
-    fn drop(&mut self) {
-        self.release_all_vk_keys();
-        self.on_leave_mouse_mode();
-    }
-}
-
 pub fn ascii_char_to_vk(ch: char) -> Option<(bool, u32)> {
     let pair = match ch {
         ' ' => (false, KEY_SPACE),
@@ -873,6 +371,517 @@ pub fn ascii_char_to_vk(ch: char) -> Option<(bool, u32)> {
     Some(pair)
 }
 
+// ============================================================================
+// Linux (Wayland / Hyprland) 实现
+// ============================================================================
+#[cfg(target_os = "linux")]
+pub struct VirtualInputEngine {
+    epoch: Instant,
+    vpointer: Option<ZwlrVirtualPointerV1>,
+    vkeyboard: Option<ZwpVirtualKeyboardV1>,
+    keymap_uploaded: bool,
+    pub left_pressed: bool,
+    pub drag_locked: bool,
+    saved_hide_on_touch: Option<bool>,
+    vk_down_keys: Vec<u32>,
+    vk_depressed_mods: u32,
+    vk_locked_mods: u32,
+    /// 当前按住未抬起的长按语音组合键 (mods, keycode)
+    held_chord: Option<(u32, u32)>,
+}
+
+#[cfg(target_os = "linux")]
+impl VirtualInputEngine {
+    pub fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            vpointer: None,
+            vkeyboard: None,
+            keymap_uploaded: false,
+            left_pressed: false,
+            drag_locked: false,
+            saved_hide_on_touch: None,
+            vk_down_keys: Vec::new(),
+            vk_depressed_mods: 0,
+            vk_locked_mods: 0,
+            held_chord: None,
+        }
+    }
+
+    pub fn now_ms(&self) -> u32 {
+        (self.epoch.elapsed().as_millis() & 0xFFFF_FFFF) as u32
+    }
+
+    pub fn set_virtual_pointer(&mut self, vp: ZwlrVirtualPointerV1) {
+        self.vpointer = Some(vp);
+    }
+
+    pub fn set_virtual_keyboard(&mut self, vk: ZwpVirtualKeyboardV1) {
+        self.vkeyboard = Some(vk);
+        self.keymap_uploaded = false;
+        self.ensure_keymap();
+    }
+
+    fn ensure_keymap(&mut self) {
+        if self.keymap_uploaded {
+            return;
+        }
+        let Some(vk) = &self.vkeyboard else {
+            return;
+        };
+        let mut bytes = FULL_87_XKB_KEYMAP.as_bytes().to_vec();
+        bytes.push(0); // trailing NUL required by WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
+
+        unsafe {
+            let name = b"gesturegear-xkb\0";
+            let fd = libc::memfd_create(
+                name.as_ptr() as *const libc::c_char,
+                libc::MFD_CLOEXEC,
+            );
+            if fd < 0 {
+                return;
+            }
+            let written = libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len());
+            if written == bytes.len() as isize {
+                let _ = libc::lseek(fd, 0, libc::SEEK_SET);
+                let borrowed = BorrowedFd::borrow_raw(fd);
+                vk.keymap(1, borrowed, bytes.len() as u32);
+                self.keymap_uploaded = true;
+            }
+            libc::close(fd);
+        }
+    }
+
+    /// 相对移动虚拟鼠标（带平滑速度曲线）
+    pub fn move_pointer_accel(
+        &mut self,
+        dx: f64,
+        dy: f64,
+        sensitivity: f64,
+        acceleration: f64,
+    ) {
+        let Some(vp) = &self.vpointer else {
+            return;
+        };
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist < 1e-4 {
+            return;
+        }
+        let gain = sensitivity * (1.0 + acceleration * (dist / 5.0).min(3.4));
+        let t = self.now_ms();
+        vp.motion(t, dx * gain, dy * gain);
+        vp.frame();
+    }
+
+    /// 轻推 0 位移帧以唤醒光标显示
+    pub fn nudge_cursor(&self) {
+        if let Some(vp) = &self.vpointer {
+            let t = self.now_ms();
+            vp.motion(t, 0.0, 0.0);
+            vp.frame();
+        }
+    }
+
+    pub fn set_left_button(&mut self, pressed: bool) {
+        if self.left_pressed == pressed {
+            return;
+        }
+        let Some(vp) = &self.vpointer else {
+            return;
+        };
+        let t = self.now_ms();
+        let state = if pressed {
+            wl_pointer::ButtonState::Pressed
+        } else {
+            wl_pointer::ButtonState::Released
+        };
+        vp.button(t, BTN_LEFT, state);
+        vp.frame();
+        self.left_pressed = pressed;
+        if !pressed {
+            self.drag_locked = false;
+        }
+    }
+
+    pub fn toggle_drag_lock(&mut self) -> bool {
+        if self.drag_locked {
+            self.drag_locked = false;
+            self.set_left_button(false);
+            false
+        } else {
+            self.set_left_button(true);
+            self.drag_locked = true;
+            true
+        }
+    }
+
+    pub fn click_button(&mut self, button: u32) {
+        if button == BTN_LEFT && self.drag_locked {
+            self.drag_locked = false;
+            self.set_left_button(false);
+            return;
+        }
+        let Some(vp) = &self.vpointer else {
+            return;
+        };
+        let t = self.now_ms();
+        vp.button(t, button, wl_pointer::ButtonState::Pressed);
+        vp.frame();
+        vp.button(t.wrapping_add(8), button, wl_pointer::ButtonState::Released);
+        vp.frame();
+        if button == BTN_LEFT {
+            self.left_pressed = false;
+        }
+    }
+
+    /// 连续像素级平滑滚动（支持纵向与横向）
+    pub fn scroll(&mut self, dx: f64, dy: f64) {
+        let Some(vp) = &self.vpointer else {
+            return;
+        };
+        let t = self.now_ms();
+        vp.axis_source(wl_pointer::AxisSource::Finger);
+        if dy.abs() > 0.05 {
+            vp.axis(t, wl_pointer::Axis::VerticalScroll, dy);
+        }
+        if dx.abs() > 0.05 {
+            vp.axis(t, wl_pointer::Axis::HorizontalScroll, dx);
+        }
+        vp.frame();
+    }
+
+    pub fn scroll_stop(&mut self) {
+        let Some(vp) = &self.vpointer else {
+            return;
+        };
+        let t = self.now_ms();
+        vp.axis_source(wl_pointer::AxisSource::Finger);
+        vp.axis_stop(t, wl_pointer::Axis::VerticalScroll);
+        vp.axis_stop(t, wl_pointer::Axis::HorizontalScroll);
+        vp.frame();
+    }
+
+    pub fn release_all_buttons(&mut self) {
+        if self.left_pressed {
+            self.drag_locked = false;
+            self.set_left_button(false);
+        }
+    }
+
+    pub fn sync_vk_modifiers(&mut self, depressed: u32, locked: u32) {
+        self.ensure_keymap();
+        let t = self.now_ms();
+        let Some(vk) = &self.vkeyboard else {
+            return;
+        };
+
+        let mod_pairs = [
+            (MOD_CTRL, KEY_LEFTCTRL),
+            (MOD_SHIFT, KEY_LEFTSHIFT),
+            (MOD_ALT, KEY_LEFTALT),
+            (MOD_SUPER, KEY_LEFTMETA),
+        ];
+        for (mask, mod_key) in mod_pairs {
+            let want_down = (depressed & mask) != 0;
+            let is_down = self.vk_down_keys.contains(&mod_key);
+            if want_down && !is_down {
+                vk.key(t, mod_key, 1);
+                self.vk_down_keys.push(mod_key);
+            } else if !want_down && is_down {
+                vk.key(t, mod_key, 0);
+                self.vk_down_keys.retain(|&k| k != mod_key);
+            }
+        }
+
+        if depressed != self.vk_depressed_mods || locked != self.vk_locked_mods {
+            vk.modifiers(depressed, 0, locked, 0);
+            self.vk_depressed_mods = depressed;
+            self.vk_locked_mods = locked;
+        }
+    }
+
+    pub fn vk_key_down(&mut self, depressed_mods: u32, locked_mods: u32, keycode: u32) {
+        self.sync_vk_modifiers(depressed_mods, locked_mods);
+        let t = self.now_ms();
+        let Some(vk) = &self.vkeyboard else {
+            return;
+        };
+        if !self.vk_down_keys.contains(&keycode) {
+            vk.key(t, keycode, 1);
+            self.vk_down_keys.push(keycode);
+        }
+    }
+
+    pub fn vk_key_repeat(&mut self, keycode: u32) {
+        let t = self.now_ms();
+        let Some(vk) = &self.vkeyboard else {
+            return;
+        };
+        if self.vk_down_keys.contains(&keycode) {
+            vk.key(t, keycode, 0);
+            vk.key(t.wrapping_add(1), keycode, 1);
+        }
+    }
+
+    pub fn vk_key_up(&mut self, after_depressed_mods: u32, locked_mods: u32, keycode: u32) {
+        let t = self.now_ms();
+        if let Some(vk) = &self.vkeyboard {
+            if self.vk_down_keys.contains(&keycode) {
+                vk.key(t, keycode, 0);
+                self.vk_down_keys.retain(|&k| k != keycode);
+            }
+        }
+        self.sync_vk_modifiers(after_depressed_mods, locked_mods);
+    }
+
+    pub fn release_all_vk_keys(&mut self) {
+        let t = self.now_ms();
+        if let Some(vk) = &self.vkeyboard {
+            for &k in self.vk_down_keys.iter().rev() {
+                vk.key(t, k, 0);
+            }
+            if self.vk_depressed_mods != 0 || self.vk_locked_mods != 0 {
+                vk.modifiers(0, 0, 0, 0);
+            }
+        }
+        self.vk_down_keys.clear();
+        self.vk_depressed_mods = 0;
+        self.vk_locked_mods = 0;
+        self.held_chord = None;
+    }
+
+    pub fn on_leave_keyboard_mode(&mut self) {
+        self.release_all_vk_keys();
+    }
+
+    pub fn hold_chord_down(&mut self, conn: &PlatformConn, mods: u32, keycode: u32) {
+        self.ensure_keymap();
+        if self.held_chord.is_some() {
+            self.hold_chord_up(None);
+        }
+        let saved_locked = self.vk_locked_mods;
+        self.release_all_vk_keys();
+        let Some(vk) = &self.vkeyboard else {
+            return;
+        };
+        let t = self.now_ms();
+
+        if (mods & MOD_CTRL) != 0 {
+            vk.key(t, KEY_LEFTCTRL, 1);
+            self.vk_down_keys.push(KEY_LEFTCTRL);
+        }
+        if (mods & MOD_SHIFT) != 0 {
+            vk.key(t, KEY_LEFTSHIFT, 1);
+            self.vk_down_keys.push(KEY_LEFTSHIFT);
+        }
+        if (mods & MOD_ALT) != 0 {
+            vk.key(t, KEY_LEFTALT, 1);
+            self.vk_down_keys.push(KEY_LEFTALT);
+        }
+        if (mods & MOD_SUPER) != 0 {
+            vk.key(t, KEY_LEFTMETA, 1);
+            self.vk_down_keys.push(KEY_LEFTMETA);
+        }
+        if mods != 0 {
+            vk.modifiers(mods, 0, 0, 0);
+            self.vk_depressed_mods = mods;
+        } else if saved_locked != 0 {
+            vk.modifiers(0, 0, saved_locked, 0);
+        }
+
+        vk.key(t.wrapping_add(2), keycode, 1);
+        self.vk_down_keys.push(keycode);
+        self.held_chord = Some((mods, keycode));
+        let _ = conn.flush();
+    }
+
+    pub fn hold_chord_up(&mut self, conn: Option<&PlatformConn>) {
+        let Some((mods, keycode)) = self.held_chord.take() else {
+            return;
+        };
+        let saved_locked = self.vk_locked_mods;
+        let Some(vk) = &self.vkeyboard else {
+            return;
+        };
+        let t = self.now_ms();
+        vk.key(t, keycode, 0);
+        self.vk_down_keys.retain(|&k| k != keycode);
+
+        if (mods & MOD_CTRL) != 0 {
+            vk.key(t, KEY_LEFTCTRL, 0);
+            self.vk_down_keys.retain(|&k| k != KEY_LEFTCTRL);
+        }
+        if (mods & MOD_SHIFT) != 0 {
+            vk.key(t, KEY_LEFTSHIFT, 0);
+            self.vk_down_keys.retain(|&k| k != KEY_LEFTSHIFT);
+        }
+        if (mods & MOD_ALT) != 0 {
+            vk.key(t, KEY_LEFTALT, 0);
+            self.vk_down_keys.retain(|&k| k != KEY_LEFTALT);
+        }
+        if (mods & MOD_SUPER) != 0 {
+            vk.key(t, KEY_LEFTMETA, 0);
+            self.vk_down_keys.retain(|&k| k != KEY_LEFTMETA);
+        }
+        if mods != 0 || saved_locked != 0 {
+            vk.modifiers(0, 0, saved_locked, 0);
+        }
+        self.vk_depressed_mods = 0;
+        if let Some(c) = conn {
+            let _ = c.flush();
+        }
+    }
+
+    pub fn send_key_chord(&mut self, conn: &PlatformConn, mods: u32, keycode: u32) {
+        self.ensure_keymap();
+        let saved_locked = self.vk_locked_mods;
+        self.release_all_vk_keys();
+        let Some(vk) = &self.vkeyboard else {
+            return;
+        };
+        let t = self.now_ms();
+
+        if (mods & MOD_CTRL) != 0 {
+            vk.key(t, KEY_LEFTCTRL, 1);
+        }
+        if (mods & MOD_SHIFT) != 0 {
+            vk.key(t, KEY_LEFTSHIFT, 1);
+        }
+        if (mods & MOD_ALT) != 0 {
+            vk.key(t, KEY_LEFTALT, 1);
+        }
+        if (mods & MOD_SUPER) != 0 {
+            vk.key(t, KEY_LEFTMETA, 1);
+        }
+        if mods != 0 {
+            vk.modifiers(mods, 0, 0, 0);
+        }
+
+        vk.key(t.wrapping_add(2), keycode, 1);
+        let _ = conn.flush();
+        std::thread::sleep(Duration::from_millis(10));
+
+        let t2 = self.now_ms();
+        vk.key(t2, keycode, 0);
+
+        if (mods & MOD_SUPER) != 0 {
+            vk.key(t2, KEY_LEFTMETA, 0);
+        }
+        if (mods & MOD_ALT) != 0 {
+            vk.key(t2, KEY_LEFTALT, 0);
+        }
+        if (mods & MOD_SHIFT) != 0 {
+            vk.key(t2, KEY_LEFTSHIFT, 0);
+        }
+        if (mods & MOD_CTRL) != 0 {
+            vk.key(t2, KEY_LEFTCTRL, 0);
+        }
+        if mods != 0 || saved_locked != 0 {
+            vk.modifiers(0, 0, saved_locked, 0);
+            self.vk_locked_mods = saved_locked;
+        }
+        let _ = conn.flush();
+    }
+
+    pub fn type_ascii_sequence(&mut self, conn: &PlatformConn, text: &str) -> bool {
+        let mut seq = Vec::with_capacity(text.len());
+        for ch in text.chars() {
+            if let Some(pair) = ascii_char_to_vk(ch) {
+                seq.push(pair);
+            } else {
+                return false;
+            }
+        }
+
+        self.ensure_keymap();
+        let saved_locked = self.vk_locked_mods;
+        self.release_all_vk_keys();
+        let Some(vk) = &self.vkeyboard else {
+            return false;
+        };
+
+        let mut cur_shift = false;
+        let mut t = self.now_ms();
+        for (need_shift, keycode) in seq {
+            if need_shift != cur_shift {
+                if need_shift {
+                    vk.key(t, KEY_LEFTSHIFT, 1);
+                    vk.modifiers(MOD_SHIFT, 0, 0, 0);
+                } else {
+                    vk.key(t, KEY_LEFTSHIFT, 0);
+                    vk.modifiers(0, 0, 0, 0);
+                }
+                cur_shift = need_shift;
+                t = t.wrapping_add(1);
+            }
+            vk.key(t, keycode, 1);
+            t = t.wrapping_add(1);
+            vk.key(t, keycode, 0);
+            t = t.wrapping_add(2);
+        }
+
+        if cur_shift {
+            vk.key(t, KEY_LEFTSHIFT, 0);
+        }
+        if cur_shift || saved_locked != 0 {
+            vk.modifiers(0, 0, saved_locked, 0);
+            self.vk_locked_mods = saved_locked;
+        }
+        let _ = conn.flush();
+        true
+    }
+
+    pub fn on_enter_mouse_mode(&mut self) {
+        if self.saved_hide_on_touch.is_none() {
+            self.saved_hide_on_touch = hypr_get_bool_option("cursor:hide_on_touch");
+        }
+        hypr_set_hide_on_touch(false);
+        self.nudge_cursor();
+    }
+
+    pub fn on_leave_mouse_mode(&mut self) {
+        self.release_all_buttons();
+        if let Some(orig) = self.saved_hide_on_touch.take() {
+            hypr_set_hide_on_touch(orig);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for VirtualInputEngine {
+    fn drop(&mut self) {
+        self.release_all_vk_keys();
+        self.on_leave_mouse_mode();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn hypr_set_hide_on_touch(val: bool) {
+    let bool_str = if val { "true" } else { "false" };
+    let lua_cmd = format!(
+        "eval hl.config({{ cursor = {{ hide_on_touch = {} }} }})",
+        bool_str
+    );
+    let ok = hypr_request(&lua_cmd)
+        .map(|r| r.trim() == "ok")
+        .unwrap_or(false);
+    if !ok {
+        let _ = hypr_request(&format!("keyword cursor:hide_on_touch {}", bool_str));
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn hypr_ensure_noanim_layer_rule() {
+    let lua_rule = r#"eval hl.layer_rule({ name = "gesturegear-noanim", match = { namespace = "^gesturegear-.*$" }, no_anim = true })"#;
+    let ok = hypr_request(lua_rule)
+        .map(|r| r.trim() == "ok")
+        .unwrap_or(false);
+    if !ok {
+        let _ = hypr_request("keyword layerrule noanim, ^(gesturegear-.*)$");
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn hypr_socket_path() -> Option<String> {
     let sig = env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
     if let Ok(runtime_dir) = env::var("XDG_RUNTIME_DIR") {
@@ -888,6 +897,7 @@ fn hypr_socket_path() -> Option<String> {
     None
 }
 
+#[cfg(target_os = "linux")]
 pub fn hypr_request(cmd: &str) -> Option<String> {
     let sock_path = hypr_socket_path()?;
     let mut stream = UnixStream::connect(sock_path).ok()?;
@@ -899,6 +909,7 @@ pub fn hypr_request(cmd: &str) -> Option<String> {
     Some(resp)
 }
 
+#[cfg(target_os = "linux")]
 fn hypr_get_bool_option(opt: &str) -> Option<bool> {
     let resp = hypr_request(&format!("getoption {}", opt))?;
     for line in resp.lines() {
@@ -913,7 +924,7 @@ fn hypr_get_bool_option(opt: &str) -> Option<bool> {
     None
 }
 
-/// 检测当前焦点窗口是否为终端模拟器（终端内使用 Ctrl+Shift+C / Ctrl+Shift+V，避免误发 SIGINT ^C）
+#[cfg(target_os = "linux")]
 pub fn active_window_is_terminal() -> bool {
     let Some(resp) = hypr_request("activewindow") else {
         return false;
@@ -944,4 +955,642 @@ pub fn active_window_is_terminal() -> bool {
         }
     }
     false
+}
+
+// ============================================================================
+// macOS (CoreGraphics CGEvent / Accessibility) 实现
+// ============================================================================
+#[cfg(target_os = "macos")]
+const CG_FLAG_ALPHASHIFT: u64 = 0x0001_0000;
+#[cfg(target_os = "macos")]
+const CG_FLAG_SHIFT: u64 = 0x0002_0000;
+#[cfg(target_os = "macos")]
+const CG_FLAG_CONTROL: u64 = 0x0004_0000;
+#[cfg(target_os = "macos")]
+const CG_FLAG_ALTERNATE: u64 = 0x0008_0000;
+#[cfg(target_os = "macos")]
+const CG_FLAG_COMMAND: u64 = 0x0010_0000;
+#[cfg(target_os = "macos")]
+const CG_FLAG_SECONDARY_FN: u64 = 0x0080_0000;
+
+#[cfg(target_os = "macos")]
+const NX_DEVICELCTLKEYMASK: u64 = 0x0000_0001;
+#[cfg(target_os = "macos")]
+const NX_DEVICELSHIFTKEYMASK: u64 = 0x0000_0002;
+#[cfg(target_os = "macos")]
+const NX_DEVICERSHIFTKEYMASK: u64 = 0x0000_0004;
+#[cfg(target_os = "macos")]
+const NX_DEVICELCMDKEYMASK: u64 = 0x0000_0008;
+#[cfg(target_os = "macos")]
+const NX_DEVICERCMDKEYMASK: u64 = 0x0000_0010;
+#[cfg(target_os = "macos")]
+const NX_DEVICELALTKEYMASK: u64 = 0x0000_0020;
+#[cfg(target_os = "macos")]
+const NX_DEVICERALTKEYMASK: u64 = 0x0000_0040;
+#[cfg(target_os = "macos")]
+const NX_DEVICERCTLKEYMASK: u64 = 0x0000_2000;
+
+#[cfg(target_os = "macos")]
+pub fn evdev_to_macos_keycode(keycode: u32) -> Option<u16> {
+    let cg = match keycode {
+        KEY_A => 0x00,
+        KEY_S => 0x01,
+        KEY_D => 0x02,
+        KEY_F => 0x03,
+        KEY_H => 0x04,
+        KEY_G => 0x05,
+        KEY_Z => 0x06,
+        KEY_X => 0x07,
+        KEY_C => 0x08,
+        KEY_V => 0x09,
+        KEY_B => 0x0B,
+        KEY_Q => 0x0C,
+        KEY_W => 0x0D,
+        KEY_E => 0x0E,
+        KEY_R => 0x0F,
+        KEY_Y => 0x10,
+        KEY_T => 0x11,
+        KEY_1 => 0x12,
+        KEY_2 => 0x13,
+        KEY_3 => 0x14,
+        KEY_4 => 0x15,
+        KEY_6 => 0x16,
+        KEY_5 => 0x17,
+        KEY_EQUAL => 0x18,
+        KEY_9 => 0x19,
+        KEY_7 => 0x1A,
+        KEY_MINUS => 0x1B,
+        KEY_8 => 0x1C,
+        KEY_0 => 0x1D,
+        KEY_RIGHTBRACE => 0x1E,
+        KEY_O => 0x1F,
+        KEY_U => 0x20,
+        KEY_LEFTBRACE => 0x21,
+        KEY_I => 0x22,
+        KEY_P => 0x23,
+        KEY_ENTER => 0x24,
+        KEY_L => 0x25,
+        KEY_J => 0x26,
+        KEY_APOSTROPHE => 0x27,
+        KEY_K => 0x28,
+        KEY_SEMICOLON => 0x29,
+        KEY_BACKSLASH => 0x2A,
+        KEY_COMMA => 0x2B,
+        KEY_SLASH => 0x2C,
+        KEY_N => 0x2D,
+        KEY_M => 0x2E,
+        KEY_DOT => 0x2F,
+        KEY_TAB => 0x30,
+        KEY_SPACE => 0x31,
+        KEY_GRAVE => 0x32,
+        KEY_BACKSPACE => 0x33,
+        KEY_ESC => 0x35,
+        KEY_RIGHTMETA => 0x36,
+        KEY_LEFTMETA => 0x37,
+        KEY_LEFTSHIFT => 0x38,
+        KEY_CAPSLOCK => 0x39,
+        KEY_LEFTALT => 0x3A,
+        KEY_LEFTCTRL => 0x3B,
+        KEY_RIGHTSHIFT => 0x3C,
+        KEY_RIGHTALT => 0x3D,
+        KEY_RIGHTCTRL => 0x3E,
+        KEY_FN => 0x3F,
+        KEY_F5 => 0x60,
+        KEY_F6 => 0x61,
+        KEY_F7 => 0x62,
+        KEY_F3 => 0x63,
+        KEY_F8 => 0x64,
+        KEY_F9 => 0x65,
+        KEY_F11 => 0x67,
+        KEY_SYSRQ => 0x69,      // F13 / PrintScreen
+        KEY_SCROLLLOCK => 0x6B, // F14 / ScrollLock
+        KEY_F10 => 0x6D,
+        KEY_COMPOSE => 0x6E,    // ContextualMenu
+        KEY_F12 => 0x6F,
+        KEY_PAUSE => 0x71,      // F15 / Pause
+        KEY_INSERT => 0x72,     // Help / Insert
+        KEY_HOME => 0x73,
+        KEY_PAGEUP => 0x74,
+        KEY_DELETE => 0x75,     // Forward Delete
+        KEY_F4 => 0x76,
+        KEY_END => 0x77,
+        KEY_F2 => 0x78,
+        KEY_PAGEDOWN => 0x79,
+        KEY_F1 => 0x7A,
+        KEY_LEFT => 0x7B,
+        KEY_RIGHT => 0x7C,
+        KEY_DOWN => 0x7D,
+        KEY_UP => 0x7E,
+        _ => return None,
+    };
+    Some(cg)
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_modifier_key(keycode: u32) -> bool {
+    matches!(
+        keycode,
+        KEY_LEFTCTRL
+            | KEY_RIGHTCTRL
+            | KEY_LEFTSHIFT
+            | KEY_RIGHTSHIFT
+            | KEY_LEFTALT
+            | KEY_RIGHTALT
+            | KEY_LEFTMETA
+            | KEY_RIGHTMETA
+            | KEY_CAPSLOCK
+            | KEY_FN
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub struct VirtualInputEngine {
+    pub left_pressed: bool,
+    pub drag_locked: bool,
+    /// 外部目标鼠标坐标（CoreGraphics 全局左上角逻辑像素坐标系）
+    pub target_cursor: (f64, f64),
+    pub has_external_target: bool,
+    mouse_dissociated: bool,
+    last_click: Option<(Instant, u32, f64, f64, i64)>,
+    scroll_acc_x: f64,
+    scroll_acc_y: f64,
+    vk_down_keys: Vec<u32>,
+    vk_depressed_mods: u32,
+    vk_locked_mods: u32,
+    held_chord: Option<(u32, u32)>,
+}
+
+#[cfg(target_os = "macos")]
+impl VirtualInputEngine {
+    pub fn new() -> Self {
+        let mut cx = 500.0;
+        let mut cy = 360.0;
+        unsafe {
+            crate::macos::gg_macos_get_cursor_pos(&mut cx, &mut cy);
+        }
+        Self {
+            left_pressed: false,
+            drag_locked: false,
+            target_cursor: (cx, cy),
+            has_external_target: false,
+            mouse_dissociated: false,
+            last_click: None,
+            scroll_acc_x: 0.0,
+            scroll_acc_y: 0.0,
+            vk_down_keys: Vec::new(),
+            vk_depressed_mods: 0,
+            vk_locked_mods: 0,
+            held_chord: None,
+        }
+    }
+
+    pub fn set_external_target(&mut self, gx: f64, gy: f64) {
+        self.target_cursor = (gx, gy);
+        self.has_external_target = true;
+    }
+
+    /// 确保目标坐标落在外部焦点窗口（若尚未记录过外部点击，则自动取当前前台窗口中心）
+    pub fn ensure_external_target(&mut self) -> (f64, f64) {
+        if !self.has_external_target {
+            let mut wx = 0.0;
+            let mut wy = 0.0;
+            let ok = unsafe { crate::macos::gg_macos_get_frontmost_window_center(&mut wx, &mut wy) };
+            if ok {
+                self.target_cursor = (wx, wy);
+                self.has_external_target = true;
+            }
+        }
+        self.target_cursor
+    }
+
+    pub fn set_mouse_dissociated(&mut self, dissociated: bool) {
+        if self.mouse_dissociated != dissociated {
+            unsafe {
+                crate::macos::gg_macos_set_mouse_associated(!dissociated);
+            }
+            self.mouse_dissociated = dissociated;
+        }
+    }
+
+    pub fn warp_to_target(&mut self) {
+        let (tx, ty) = self.ensure_external_target();
+        unsafe {
+            crate::macos::gg_macos_warp_cursor(tx, ty);
+        }
+    }
+
+    pub fn warp_to(&self, x: f64, y: f64) {
+        unsafe {
+            crate::macos::gg_macos_warp_cursor(x, y);
+        }
+    }
+
+    fn compute_cg_flags(&self) -> u64 {
+        let mut flags = 0u64;
+        if (self.vk_locked_mods & MOD_CAPS) != 0 {
+            flags |= CG_FLAG_ALPHASHIFT;
+        }
+
+        let lctrl = self.vk_down_keys.contains(&KEY_LEFTCTRL);
+        let rctrl = self.vk_down_keys.contains(&KEY_RIGHTCTRL);
+        if lctrl || rctrl || (self.vk_depressed_mods & MOD_CTRL) != 0 {
+            flags |= CG_FLAG_CONTROL;
+            if rctrl {
+                flags |= NX_DEVICERCTLKEYMASK;
+            }
+            if lctrl || !rctrl {
+                flags |= NX_DEVICELCTLKEYMASK;
+            }
+        }
+
+        let lshift = self.vk_down_keys.contains(&KEY_LEFTSHIFT);
+        let rshift = self.vk_down_keys.contains(&KEY_RIGHTSHIFT);
+        if lshift || rshift || (self.vk_depressed_mods & MOD_SHIFT) != 0 {
+            flags |= CG_FLAG_SHIFT;
+            if rshift {
+                flags |= NX_DEVICERSHIFTKEYMASK;
+            }
+            if lshift || !rshift {
+                flags |= NX_DEVICELSHIFTKEYMASK;
+            }
+        }
+
+        let lalt = self.vk_down_keys.contains(&KEY_LEFTALT);
+        let ralt = self.vk_down_keys.contains(&KEY_RIGHTALT);
+        if lalt || ralt || (self.vk_depressed_mods & MOD_ALT) != 0 {
+            flags |= CG_FLAG_ALTERNATE;
+            if ralt {
+                flags |= NX_DEVICERALTKEYMASK;
+            }
+            if lalt || !ralt {
+                flags |= NX_DEVICELALTKEYMASK;
+            }
+        }
+
+        let lcmd = self.vk_down_keys.contains(&KEY_LEFTMETA);
+        let rcmd = self.vk_down_keys.contains(&KEY_RIGHTMETA);
+        if lcmd || rcmd || (self.vk_depressed_mods & MOD_SUPER) != 0 {
+            flags |= CG_FLAG_COMMAND;
+            if rcmd {
+                flags |= NX_DEVICERCMDKEYMASK;
+            }
+            if lcmd || !rcmd {
+                flags |= NX_DEVICELCMDKEYMASK;
+            }
+        }
+
+        if self.vk_down_keys.contains(&KEY_FN) {
+            flags |= CG_FLAG_SECONDARY_FN;
+        }
+        flags
+    }
+
+    fn emit_key(&self, keycode: u32, down: bool, is_repeat: bool) {
+        let Some(cg_kc) = evdev_to_macos_keycode(keycode) else {
+            return;
+        };
+        let is_mod = is_macos_modifier_key(keycode);
+        let flags = self.compute_cg_flags();
+        unsafe {
+            crate::macos::gg_macos_key_event(cg_kc, down, is_repeat, is_mod, flags);
+        }
+    }
+
+    /// 相对移动虚拟鼠标（带平滑速度曲线）
+    pub fn move_pointer_accel(
+        &mut self,
+        dx: f64,
+        dy: f64,
+        sensitivity: f64,
+        acceleration: f64,
+    ) {
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist < 1e-4 {
+            return;
+        }
+        let gain = sensitivity * (1.0 + acceleration * (dist / 5.0).min(3.4));
+        let mut nx = self.target_cursor.0 + dx * gain;
+        let mut ny = self.target_cursor.1 + dy * gain;
+        unsafe {
+            crate::macos::gg_macos_move_mouse(&mut nx, &mut ny, self.left_pressed);
+        }
+        self.target_cursor = (nx, ny);
+        self.has_external_target = true;
+    }
+
+    pub fn set_left_button(&mut self, pressed: bool) {
+        if self.left_pressed == pressed {
+            return;
+        }
+        let (tx, ty) = self.ensure_external_target();
+        unsafe {
+            crate::macos::gg_macos_mouse_button(tx, ty, 0, pressed, 1);
+        }
+        self.left_pressed = pressed;
+        if !pressed {
+            self.drag_locked = false;
+        }
+    }
+
+    pub fn toggle_drag_lock(&mut self) -> bool {
+        if self.drag_locked {
+            self.drag_locked = false;
+            self.set_left_button(false);
+            false
+        } else {
+            self.set_left_button(true);
+            self.drag_locked = true;
+            true
+        }
+    }
+
+    pub fn click_button(&mut self, button: u32) {
+        if button == BTN_LEFT && self.drag_locked {
+            self.drag_locked = false;
+            self.set_left_button(false);
+            return;
+        }
+        let (tx, ty) = self.ensure_external_target();
+        let cg_btn = match button {
+            BTN_RIGHT => 1,
+            BTN_MIDDLE => 2,
+            _ => 0,
+        };
+        let now = Instant::now();
+        let click_state = if let Some((prev_t, prev_btn, px, py, prev_cnt)) = self.last_click {
+            let dt = now.saturating_duration_since(prev_t);
+            let dist = ((tx - px).powi(2) + (ty - py).powi(2)).sqrt();
+            if prev_btn == button && dt <= Duration::from_millis(450) && dist <= 7.0 {
+                (prev_cnt % 3) + 1
+            } else {
+                1
+            }
+        } else {
+            1
+        };
+        self.last_click = Some((now, button, tx, ty, click_state));
+
+        unsafe {
+            crate::macos::gg_macos_mouse_button(tx, ty, cg_btn, true, click_state);
+            crate::macos::gg_macos_mouse_button(tx, ty, cg_btn, false, click_state);
+        }
+        if button == BTN_LEFT {
+            self.left_pressed = false;
+        }
+    }
+
+    /// 连续像素级平滑滚动（支持纵向与横向；带亚像素余量累积）
+    pub fn scroll(&mut self, dx: f64, dy: f64) {
+        // Wayland axis 正值代表向下滚动（内容上移），macOS CGEvent 像素滚轮负值代表向下滚动
+        self.scroll_acc_x += -dx * 2.4;
+        self.scroll_acc_y += -dy * 2.4;
+
+        let wx = self.scroll_acc_x.trunc() as i32;
+        let wy = self.scroll_acc_y.trunc() as i32;
+        if wx != 0 || wy != 0 {
+            self.scroll_acc_x -= wx as f64;
+            self.scroll_acc_y -= wy as f64;
+            unsafe {
+                crate::macos::gg_macos_scroll_pixel(wy, wx);
+            }
+        }
+    }
+
+    pub fn scroll_stop(&mut self) {
+        self.scroll_acc_x = 0.0;
+        self.scroll_acc_y = 0.0;
+    }
+
+    pub fn release_all_buttons(&mut self) {
+        if self.left_pressed {
+            self.drag_locked = false;
+            self.set_left_button(false);
+        }
+    }
+
+    pub fn sync_vk_modifiers(&mut self, depressed: u32, locked: u32) {
+        let caps_changed = (locked & MOD_CAPS) != (self.vk_locked_mods & MOD_CAPS);
+        self.vk_depressed_mods = depressed;
+        self.vk_locked_mods = locked;
+
+        let mod_pairs = [
+            (MOD_CTRL, KEY_LEFTCTRL),
+            (MOD_SHIFT, KEY_LEFTSHIFT),
+            (MOD_ALT, KEY_LEFTALT),
+            (MOD_SUPER, KEY_LEFTMETA),
+        ];
+        for (mask, mod_key) in mod_pairs {
+            let want_down = (depressed & mask) != 0;
+            let is_down = self.vk_down_keys.contains(&mod_key);
+            if want_down && !is_down {
+                self.vk_down_keys.push(mod_key);
+                self.emit_key(mod_key, true, false);
+            } else if !want_down && is_down {
+                self.vk_down_keys.retain(|&k| k != mod_key);
+                self.emit_key(mod_key, false, false);
+            }
+        }
+
+        if caps_changed {
+            self.emit_key(KEY_CAPSLOCK, (locked & MOD_CAPS) != 0, false);
+        }
+    }
+
+    pub fn vk_key_down(&mut self, depressed_mods: u32, locked_mods: u32, keycode: u32) {
+        self.sync_vk_modifiers(depressed_mods, locked_mods);
+        if !self.vk_down_keys.contains(&keycode) {
+            self.vk_down_keys.push(keycode);
+            self.emit_key(keycode, true, false);
+        }
+    }
+
+    pub fn vk_key_repeat(&mut self, keycode: u32) {
+        if self.vk_down_keys.contains(&keycode) {
+            self.emit_key(keycode, true, true);
+        }
+    }
+
+    pub fn vk_key_up(&mut self, after_depressed_mods: u32, locked_mods: u32, keycode: u32) {
+        if self.vk_down_keys.contains(&keycode) {
+            self.vk_down_keys.retain(|&k| k != keycode);
+            self.emit_key(keycode, false, false);
+        }
+        self.sync_vk_modifiers(after_depressed_mods, locked_mods);
+    }
+
+    pub fn release_all_vk_keys(&mut self) {
+        let keys: Vec<u32> = self.vk_down_keys.clone();
+        self.vk_depressed_mods = 0;
+        self.vk_locked_mods = 0;
+        for k in keys.into_iter().rev() {
+            self.vk_down_keys.retain(|&x| x != k);
+            self.emit_key(k, false, false);
+        }
+        self.held_chord = None;
+    }
+
+    pub fn on_leave_keyboard_mode(&mut self) {
+        self.release_all_vk_keys();
+    }
+
+    pub fn hold_chord_down(&mut self, _conn: &PlatformConn, mods: u32, keycode: u32) {
+        if self.held_chord.is_some() {
+            self.hold_chord_up(None);
+        }
+        let saved_locked = self.vk_locked_mods;
+        self.release_all_vk_keys();
+        self.vk_locked_mods = saved_locked;
+        self.vk_depressed_mods = mods;
+
+        for (mask, mk) in [
+            (MOD_CTRL, KEY_LEFTCTRL),
+            (MOD_SHIFT, KEY_LEFTSHIFT),
+            (MOD_ALT, KEY_LEFTALT),
+            (MOD_SUPER, KEY_LEFTMETA),
+        ] {
+            if (mods & mask) != 0 && keycode != mk {
+                self.vk_down_keys.push(mk);
+                self.emit_key(mk, true, false);
+            }
+        }
+
+        if !self.vk_down_keys.contains(&keycode) {
+            self.vk_down_keys.push(keycode);
+        }
+        self.emit_key(keycode, true, false);
+        self.held_chord = Some((mods, keycode));
+    }
+
+    pub fn hold_chord_up(&mut self, _conn: Option<&PlatformConn>) {
+        let Some((mods, keycode)) = self.held_chord.take() else {
+            return;
+        };
+        self.vk_depressed_mods = 0;
+        self.vk_down_keys.retain(|&k| k != keycode);
+        self.emit_key(keycode, false, false);
+
+        for (mask, mk) in [
+            (MOD_SUPER, KEY_LEFTMETA),
+            (MOD_ALT, KEY_LEFTALT),
+            (MOD_SHIFT, KEY_LEFTSHIFT),
+            (MOD_CTRL, KEY_LEFTCTRL),
+        ] {
+            if (mods & mask) != 0 && self.vk_down_keys.contains(&mk) {
+                self.vk_down_keys.retain(|&k| k != mk);
+                self.emit_key(mk, false, false);
+            }
+        }
+    }
+
+    pub fn send_key_chord(&mut self, _conn: &PlatformConn, mods: u32, keycode: u32) {
+        let saved_locked = self.vk_locked_mods;
+        self.release_all_vk_keys();
+        self.vk_locked_mods = saved_locked;
+        self.vk_depressed_mods = mods;
+
+        for (mask, mk) in [
+            (MOD_CTRL, KEY_LEFTCTRL),
+            (MOD_SHIFT, KEY_LEFTSHIFT),
+            (MOD_ALT, KEY_LEFTALT),
+            (MOD_SUPER, KEY_LEFTMETA),
+        ] {
+            if (mods & mask) != 0 && keycode != mk {
+                self.vk_down_keys.push(mk);
+                self.emit_key(mk, true, false);
+            }
+        }
+
+        self.vk_down_keys.push(keycode);
+        self.emit_key(keycode, true, false);
+        std::thread::sleep(Duration::from_millis(8));
+        self.vk_down_keys.retain(|&k| k != keycode);
+        self.emit_key(keycode, false, false);
+
+        self.vk_depressed_mods = 0;
+        for (mask, mk) in [
+            (MOD_SUPER, KEY_LEFTMETA),
+            (MOD_ALT, KEY_LEFTALT),
+            (MOD_SHIFT, KEY_LEFTSHIFT),
+            (MOD_CTRL, KEY_LEFTCTRL),
+        ] {
+            if (mods & mask) != 0 && self.vk_down_keys.contains(&mk) {
+                self.vk_down_keys.retain(|&k| k != mk);
+                self.emit_key(mk, false, false);
+            }
+        }
+    }
+
+    pub fn type_ascii_sequence(&mut self, _conn: &PlatformConn, text: &str) -> bool {
+        let mut seq = Vec::with_capacity(text.len());
+        for ch in text.chars() {
+            if let Some(pair) = ascii_char_to_vk(ch) {
+                seq.push(pair);
+            } else {
+                return false;
+            }
+        }
+
+        let saved_locked = self.vk_locked_mods;
+        self.release_all_vk_keys();
+
+        let mut cur_shift = false;
+        for (need_shift, keycode) in seq {
+            if need_shift != cur_shift {
+                if need_shift {
+                    self.vk_depressed_mods = MOD_SHIFT;
+                    self.vk_down_keys.push(KEY_LEFTSHIFT);
+                    self.emit_key(KEY_LEFTSHIFT, true, false);
+                } else {
+                    self.vk_depressed_mods = 0;
+                    self.vk_down_keys.retain(|&k| k != KEY_LEFTSHIFT);
+                    self.emit_key(KEY_LEFTSHIFT, false, false);
+                }
+                cur_shift = need_shift;
+            }
+            self.vk_down_keys.push(keycode);
+            self.emit_key(keycode, true, false);
+            self.vk_down_keys.retain(|&k| k != keycode);
+            self.emit_key(keycode, false, false);
+            std::thread::sleep(Duration::from_micros(900));
+        }
+
+        if cur_shift {
+            self.vk_depressed_mods = 0;
+            self.vk_down_keys.retain(|&k| k != KEY_LEFTSHIFT);
+            self.emit_key(KEY_LEFTSHIFT, false, false);
+        }
+        self.vk_locked_mods = saved_locked;
+        true
+    }
+
+    pub fn on_enter_mouse_mode(&mut self) {
+        self.ensure_external_target();
+    }
+
+    pub fn on_leave_mouse_mode(&mut self) {
+        self.release_all_buttons();
+        self.set_mouse_dissociated(false);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for VirtualInputEngine {
+    fn drop(&mut self) {
+        self.release_all_vk_keys();
+        self.on_leave_mouse_mode();
+        self.set_mouse_dissociated(false);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn hypr_ensure_noanim_layer_rule() {}
+
+#[cfg(target_os = "macos")]
+pub fn active_window_is_terminal() -> bool {
+    unsafe { crate::macos::gg_macos_frontmost_is_terminal() }
+}
+
+#[cfg(target_os = "macos")]
+pub fn close_active_window() -> bool {
+    unsafe { crate::macos::gg_macos_close_frontmost_window() }
 }

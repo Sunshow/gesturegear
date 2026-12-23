@@ -35,8 +35,20 @@ impl ModKind {
         match self {
             ModKind::Ctrl => "CTRL",
             ModKind::Shift => "SHIFT",
-            ModKind::Alt => "ALT",
-            ModKind::Super => "SUPER",
+            ModKind::Alt => {
+                if cfg!(target_os = "macos") {
+                    "OPT"
+                } else {
+                    "ALT"
+                }
+            }
+            ModKind::Super => {
+                if cfg!(target_os = "macos") {
+                    "CMD"
+                } else {
+                    "SUPER"
+                }
+            }
         }
     }
 }
@@ -214,6 +226,7 @@ impl ModifierBank {
         self.caps_locked = !self.caps_locked;
     }
 
+    #[allow(dead_code)]
     pub fn clear_held_on_cancel(&mut self) {
         for kind in [ModKind::Ctrl, ModKind::Shift, ModKind::Alt, ModKind::Super] {
             let s = self.slot_mut(kind);
@@ -354,6 +367,9 @@ const fn mod_key(
     }
 }
 
+const LABEL_ALT: &str = if cfg!(target_os = "macos") { "Opt" } else { "Alt" };
+const LABEL_SUPER: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Super" };
+
 /// 标准 ANSI 87 键 (TKL) 完整物理键位定义：16 + 17 + 17 + 13 + 13 + 11 = 87 键
 pub const KEYS_87: [KeySpec; 87] = [
     // ==================== Row 0: Esc + F1..F12 + PrtSc/ScrLk/Pause (16 键) ====================
@@ -448,11 +464,11 @@ pub const KEYS_87: [KeySpec; 87] = [
     act_key(4, NAV_CLUSTER_X_U + 1.0, 1.0, KEY_UP, "↑", true),
     // ==================== Row 5: Ctrl/Super/Alt/Space/Alt/Super/Menu/Ctrl + Left/Down/Right (11 键) ====================
     mod_key(5, 0.0, 1.25, KEY_LEFTCTRL, "Ctrl", ModKind::Ctrl),
-    mod_key(5, 1.25, 1.25, KEY_LEFTMETA, "Super", ModKind::Super),
-    mod_key(5, 2.50, 1.25, KEY_LEFTALT, "Alt", ModKind::Alt),
+    mod_key(5, 1.25, 1.25, KEY_LEFTMETA, LABEL_SUPER, ModKind::Super),
+    mod_key(5, 2.50, 1.25, KEY_LEFTALT, LABEL_ALT, ModKind::Alt),
     act_key(5, 3.75, 6.25, KEY_SPACE, "Space", true),
-    mod_key(5, 10.0, 1.25, KEY_RIGHTALT, "Alt", ModKind::Alt),
-    mod_key(5, 11.25, 1.25, KEY_RIGHTMETA, "Super", ModKind::Super),
+    mod_key(5, 10.0, 1.25, KEY_RIGHTALT, LABEL_ALT, ModKind::Alt),
+    mod_key(5, 11.25, 1.25, KEY_RIGHTMETA, LABEL_SUPER, ModKind::Super),
     act_key(5, 12.50, 1.25, KEY_COMPOSE, "Menu", false),
     mod_key(5, 13.75, 1.25, KEY_RIGHTCTRL, "Ctrl", ModKind::Ctrl),
     act_key(5, NAV_CLUSTER_X_U, 1.0, KEY_LEFT, "←", true),
@@ -925,5 +941,19 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn all_87_evdev_keycodes_are_mapped_to_macos_cg_keycodes() {
+        for spec in KEYS_87.iter() {
+            assert!(
+                evdev_to_macos_keycode(spec.keycode).is_some(),
+                "missing macOS CGKeyCode mapping for key {} (evdev {})",
+                spec.primary,
+                spec.keycode
+            );
+        }
+        assert!(evdev_to_macos_keycode(KEY_FN).is_some());
     }
 }

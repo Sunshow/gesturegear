@@ -4,6 +4,15 @@ use crate::action::parse_key_chord;
 use crate::agent_pad::{zone_row_groups, AgentPadLayout};
 use crate::config::{AgentCardConfig, AgentConfig, AgentProfileConfig, AgentZoneConfig};
 
+#[cfg(target_os = "macos")]
+pub const VOICE_KEY_PRESETS: [(&str, &str); 4] = [
+    ("RIGHTALT", "右Opt"),
+    ("RIGHTSUPER", "右Cmd"),
+    ("LEFTALT", "左Opt"),
+    ("LEFTSUPER", "左Cmd"),
+];
+
+#[cfg(not(target_os = "macos"))]
 pub const VOICE_KEY_PRESETS: [(&str, &str); 4] = [
     ("RIGHTALT", "右Alt"),
     ("RIGHTSUPER", "右Super"),

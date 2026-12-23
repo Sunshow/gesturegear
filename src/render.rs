@@ -2,6 +2,7 @@ use std::env;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::fs;
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
@@ -48,6 +49,24 @@ impl FontRenderer {
                 .push(h.join(".local/share/fonts/maple-mono/MapleMono-NF-CN-Bold.ttf"));
             primary_candidates
                 .push(h.join(".local/share/fonts/maple-mono/MapleMono-NF-CN-Regular.ttf"));
+            #[cfg(target_os = "macos")]
+            {
+                primary_candidates.push(h.join("Library/Fonts/MapleMono-NF-CN-Bold.ttf"));
+                primary_candidates.push(h.join("Library/Fonts/MapleMono-NF-CN-Regular.ttf"));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            primary_candidates.push(PathBuf::from("/System/Library/Fonts/Hiragino Sans GB.ttc"));
+            primary_candidates.push(PathBuf::from("/System/Library/Fonts/STHeiti Medium.ttc"));
+            primary_candidates.push(PathBuf::from("/System/Library/Fonts/STHeiti Light.ttc"));
+            primary_candidates.push(PathBuf::from(
+                "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
+            ));
+            primary_candidates.push(PathBuf::from(
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            ));
+            primary_candidates.push(PathBuf::from("/Library/Fonts/Arial Unicode.ttf"));
         }
         primary_candidates.push(PathBuf::from(
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
@@ -60,6 +79,7 @@ impl FontRenderer {
         ));
         primary_candidates.push(PathBuf::from("/usr/share/fonts/truetype/arphic/uming.ttc"));
 
+        #[cfg(target_os = "linux")]
         if let Ok(out) = Command::new("fc-match")
             .args(["-f", "%{file}", "sans-serif:lang=zh"])
             .output()
@@ -89,14 +109,28 @@ impl FontRenderer {
             }
         }
 
-        // 2. 加载符号与技术图标矢量回退字体链（覆盖 ✓ ⚡ ✕ ⏹ ↵ ⇄ ␣ ✦ ▲ ▼ 等 Unicode 符号）
+        // 2. 加载符号与技术图标矢量回退字体链（覆盖 ✓ ⚡ ✕ ⏹ ↵ ⇄ ␣ ✦ ▲ ▼ ⌘ ⚙ 等 Unicode 符号）
+        #[allow(unused_mut)]
         let mut fallback_candidates: Vec<PathBuf> = vec![
+            #[cfg(target_os = "macos")]
+            PathBuf::from("/System/Library/Fonts/Apple Symbols.ttf"),
+            #[cfg(target_os = "macos")]
+            PathBuf::from("/System/Library/Fonts/CJKSymbolsFallback.ttc"),
+            #[cfg(target_os = "macos")]
+            PathBuf::from("/System/Library/Fonts/SFNS.ttf"),
+            #[cfg(target_os = "macos")]
+            PathBuf::from("/System/Library/Fonts/Menlo.ttc"),
+            #[cfg(target_os = "macos")]
+            PathBuf::from("/System/Library/Fonts/LucidaGrande.ttc"),
+            #[cfg(target_os = "macos")]
+            PathBuf::from("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
             PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
             PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansSymbols-Bold.ttf"),
             PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf"),
             PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf"),
             PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
         ];
+        #[cfg(target_os = "linux")]
         for query in ["Noto Sans Symbols 2", "Noto Sans Symbols", "DejaVu Sans"] {
             if let Ok(out) = Command::new("fc-match")
                 .args(["-f", "%{file}", query])
@@ -324,7 +358,7 @@ impl FontRenderer {
 fn has_builtin_vector_icon(ch: char) -> bool {
     matches!(
         ch,
-        '✓' | '✔' | '⚡' | '✕' | '✖' | '⏹' | '↵' | '⇄' | '␣' | '✦' | '📋' | '🎤'
+        '✓' | '✔' | '⚡' | '✕' | '✖' | '⏹' | '↵' | '⇄' | '␣' | '✦' | '📋' | '🎤' | '⚙' | '⌘'
     )
 }
 
@@ -460,6 +494,37 @@ fn draw_builtin_vector_icon(
                 pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
             }
         }
+        '⚙' => {
+            if let Some(outer) = PathBuilder::from_circle(cx, cy, r * 0.62) {
+                pixmap.stroke_path(&outer, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+            let mut pb = PathBuilder::new();
+            for i in 0..6 {
+                let a = (i as f32) * (PI / 3.0);
+                pb.move_to(cx + r * 0.56 * a.cos(), cy + r * 0.56 * a.sin());
+                pb.line_to(cx + r * 0.90 * a.cos(), cy + r * 0.90 * a.sin());
+            }
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '⌘' => {
+            let s = r * 0.34;
+            if let Some(center) = Rect::from_xywh(cx - s, cy - s, s * 2.0, s * 2.0) {
+                let mut pb = PathBuilder::new();
+                pb.push_rect(center);
+                if let Some(p) = pb.finish() {
+                    pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                }
+            }
+            for (dx, dy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                if let Some(loop_c) =
+                    PathBuilder::from_circle(cx + dx * s * 1.65, cy + dy * s * 1.65, s * 0.72)
+                {
+                    pixmap.stroke_path(&loop_c, &stroke_paint, &stroke, Transform::identity(), None);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -469,6 +534,7 @@ fn to_skia_color(c: RgbaColor) -> Color {
 }
 
 /// 将 tiny-skia 的预乘 RGBA8888 拷贝为 Wayland Argb8888 (小端内存序 BGRA8888)
+#[allow(dead_code)]
 pub fn copy_pixmap_to_argb8888(pixmap: &Pixmap, dst_bgra: &mut [u8]) {
     let src = pixmap.data();
     let len = src.len().min(dst_bgra.len());
@@ -977,6 +1043,7 @@ pub enum TrackpadHit {
 }
 
 impl TrackpadZones {
+    #[allow(dead_code)]
     pub fn compute(cfg: &TrackpadConfig, scale: f32) -> Self {
         Self::compute_with_switches(cfg, scale, true)
     }
@@ -3235,7 +3302,7 @@ fn draw_style_chip(
 }
 
 pub const SETTINGS_BASE_W: f64 = 500.0;
-pub const SETTINGS_BASE_H: f64 = 300.0;
+pub const SETTINGS_BASE_H: f64 = 356.0;
 
 #[derive(Debug, Clone)]
 pub struct SettingsUiLayout {
@@ -3251,12 +3318,14 @@ pub struct SettingsUiLayout {
     pub tap_last: (f64, f64, f64, f64),
     pub tap_cycle: (f64, f64, f64, f64),
     pub agent_config_btn: (f64, f64, f64, f64),
+    pub quit_btn: (f64, f64, f64, f64),
     pub label_x: f64,
     pub label_w: f64,
     pub row1_y: f64,
     pub row2_y: f64,
     pub row3_y: f64,
     pub row4_y: f64,
+    pub row5_y: f64,
     pub note_y: f64,
 }
 
@@ -3271,6 +3340,7 @@ pub enum SettingsHit {
     TapLast,
     TapCycle,
     OpenAgentConfig,
+    QuitApp,
     Background,
 }
 
@@ -3312,18 +3382,22 @@ impl SettingsUiLayout {
         let tap_cycle = (right - w100, row3_y, w100, btn_h);
         let tap_last = (tap_cycle.0 - gap - w100, row3_y, w100, btn_h);
 
-        let row4_y = row3_y + (64.0 * s).max(40.0);
+        let row4_y = row3_y + (58.0 * s).max(36.0);
         let w130 = (130.0 * s).max(74.0);
         let agent_config_btn = (right - w130, row4_y, w130, btn_h);
+
+        let row5_y = row4_y + (58.0 * s).max(36.0);
+        let quit_btn = (right - w130, row5_y, w130, btn_h);
 
         let label_left = pad;
         let leftmost_btn_x = default_kb_87
             .0
             .min(restore_on.0)
             .min(tap_last.0)
-            .min(agent_config_btn.0);
+            .min(agent_config_btn.0)
+            .min(quit_btn.0);
         let label_w = (leftmost_btn_x - pad - (12.0 * s)).max(60.0);
-        let note_y = row4_y + btn_h + (18.0 * s).max(10.0);
+        let note_y = row5_y + btn_h + (18.0 * s).max(10.0);
 
         Self {
             scale: s,
@@ -3338,12 +3412,14 @@ impl SettingsUiLayout {
             tap_last,
             tap_cycle,
             agent_config_btn,
+            quit_btn,
             label_x: label_left,
             label_w,
             row1_y,
             row2_y,
             row3_y,
             row4_y,
+            row5_y,
             note_y,
         }
     }
@@ -3372,6 +3448,9 @@ impl SettingsUiLayout {
         }
         if point_in_rect(lx, ly, self.agent_config_btn) {
             return SettingsHit::OpenAgentConfig;
+        }
+        if point_in_rect(lx, ly, self.quit_btn) {
+            return SettingsHit::QuitApp;
         }
         if ly <= self.header_h {
             return SettingsHit::HeaderDrag;
@@ -3577,6 +3656,38 @@ pub fn draw_settings(
         font,
     );
 
+    draw_settings_row(
+        pixmap,
+        out_scale,
+        layout,
+        layout.row5_y,
+        "退出程序",
+        "关闭桌面悬浮球与所有已展开面板",
+        font,
+        palette,
+    );
+    {
+        let (bx, by, bw, bh) = scale_rect(layout.quit_btn, out_scale);
+        let pad_px = 1.5 * out_scale;
+        let rx = bx + pad_px;
+        let ry = by + pad_px;
+        let rw = (bw - pad_px * 2.0).max(8.0);
+        let rh = (bh - pad_px * 2.0).max(8.0);
+        let (fill, border, bw_px, fg, _) =
+            resolve_agent_card_colors(AgentCardStyle::Danger, false, out_scale, palette);
+        fill_rounded_rect(pixmap, rx, ry, rw, rh, 6.5 * hs * out_scale, fill);
+        stroke_rounded_rect(pixmap, rx, ry, rw, rh, 6.5 * hs * out_scale, bw_px, border);
+        font.draw_text_fitted(
+            &mut pixmap.as_mut(),
+            "退出程序",
+            rx + rw * 0.5,
+            ry + rh * 0.52,
+            11.0 * hs * out_scale,
+            rw - 6.0 * out_scale,
+            fg,
+        );
+    }
+
     font.draw_text_fitted(
         &mut pixmap.as_mut(),
         "修改即时保存到 config.toml · 长按悬浮球的「设置」扇区也可随时打开",
@@ -3726,6 +3837,10 @@ mod tests {
             l.hit_test(l.agent_config_btn.0 + 5.0, l.agent_config_btn.1 + 5.0),
             SettingsHit::OpenAgentConfig
         );
+        assert_eq!(
+            l.hit_test(l.quit_btn.0 + 5.0, l.quit_btn.1 + 5.0),
+            SettingsHit::QuitApp
+        );
     }
 
     #[test]
@@ -3856,7 +3971,7 @@ mod tests {
         let white = RgbaColor::new(255, 255, 255, 255);
         let icons = [
             '✓', '⚡', '✕', '⏹', '↵', '⇄', '␣', '✦', '▲', '▼', '↑', '↓', '←', '→', '−', '×', '📋',
-            '🎤',
+            '🎤', '⚙', '⌘', '确', '复',
         ];
         for ch in icons {
             let mut px = Pixmap::new(64, 64).unwrap();

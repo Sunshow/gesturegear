@@ -5,15 +5,20 @@ edition = "2021"
 authors = ["Sunshow <sunshow@gmail.com>"]
 license = "MIT"
 repository = "https://github.com/Sunshow/gesturegear"
-description = "Wayland/Hyprland touchscreen floating ball with radial quick-action wheel, floating virtual trackpad, and scalable 87-key virtual keyboard"
+description = "Cross-platform (Wayland/Hyprland & macOS) non-activating floating ball with radial quick-action wheel, virtual trackpad, scalable 87-key virtual keyboard, and customizable AI Agent pad"
 
 [dependencies]
-wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
-wayland-protocols-wlr = { version = "0.3", features = ["client"] }
-wayland-protocols-misc = { version = "0.3", features = ["client"] }
 tiny-skia = "0.11"
 ab_glyph = "0.2"
 libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"

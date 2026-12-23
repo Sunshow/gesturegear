@@ -357,6 +357,12 @@ impl Default for TrackpadConfig {
 
 impl Default for KeyboardConfig {
     fn default() -> Self {
+        let sym = if cfg!(target_os = "macos") { "⌘" } else { "^" };
+        let redo_label = if cfg!(target_os = "macos") {
+            "重做 ⇧⌘Z".into()
+        } else {
+            "重做 ^Y".into()
+        };
         Self {
             scale: 1.0,
             scale_step: 0.10,
@@ -364,43 +370,43 @@ impl Default for KeyboardConfig {
             repeat_interval_ms: 55,
             shortcuts: vec![
                 ShortcutItemConfig {
-                    label: "复制 ^C".into(),
+                    label: format!("复制 {}C", sym),
                     action: "copy".into(),
                 },
                 ShortcutItemConfig {
-                    label: "粘贴 ^V".into(),
+                    label: format!("粘贴 {}V", sym),
                     action: "paste".into(),
                 },
                 ShortcutItemConfig {
-                    label: "剪切 ^X".into(),
+                    label: format!("剪切 {}X", sym),
                     action: "cut".into(),
                 },
                 ShortcutItemConfig {
-                    label: "全选 ^A".into(),
+                    label: format!("全选 {}A", sym),
                     action: "select_all".into(),
                 },
                 ShortcutItemConfig {
-                    label: "撤销 ^Z".into(),
+                    label: format!("撤销 {}Z", sym),
                     action: "undo".into(),
                 },
                 ShortcutItemConfig {
-                    label: "重做 ^Y".into(),
+                    label: redo_label,
                     action: "redo".into(),
                 },
                 ShortcutItemConfig {
-                    label: "保存 ^S".into(),
+                    label: format!("保存 {}S", sym),
                     action: "save".into(),
                 },
                 ShortcutItemConfig {
-                    label: "查找 ^F".into(),
+                    label: format!("查找 {}F", sym),
                     action: "find".into(),
                 },
                 ShortcutItemConfig {
-                    label: "新页 ^T".into(),
+                    label: format!("新页 {}T", sym),
                     action: "new_tab".into(),
                 },
                 ShortcutItemConfig {
-                    label: "关页 ^W".into(),
+                    label: format!("关页 {}W", sym),
                     action: "close_tab".into(),
                 },
             ],
@@ -637,6 +643,37 @@ fn default_cli_agent_profile() -> AgentProfileConfig {
 }
 
 fn default_ide_agent_profile() -> AgentProfileConfig {
+    let (accept_sub, accept_act) = if cfg!(target_os = "macos") {
+        ("Cmd+Enter", "key:CMD+ENTER")
+    } else {
+        ("Ctrl+Enter", "key:CTRL+ENTER")
+    };
+    let (switch_sub, switch_act) = if cfg!(target_os = "macos") {
+        ("Cmd+Shift+A", "key:CMD+SHIFT+A")
+    } else {
+        ("Ctrl+Shift+A", "key:CTRL+SHIFT+A")
+    };
+    let (stop_sub, stop_act) = if cfg!(target_os = "macos") {
+        ("Cmd+Bksp", "key:CMD+BACKSPACE")
+    } else {
+        ("Ctrl+Bksp", "key:CTRL+BACKSPACE")
+    };
+    let (inline_lbl, inline_act) = if cfg!(target_os = "macos") {
+        ("Inline ⌘I", "key:CMD+I")
+    } else {
+        ("Inline ^I", "key:CTRL+I")
+    };
+    let (chat_lbl, chat_act) = if cfg!(target_os = "macos") {
+        ("Chat ⌘L", "key:CMD+L")
+    } else {
+        ("Chat ^L", "key:CTRL+L")
+    };
+    let undo_lbl = if cfg!(target_os = "macos") {
+        "撤销 ⌘Z"
+    } else {
+        "撤销 ^Z"
+    };
+
     AgentProfileConfig {
         name: "IDE".into(),
         left_zone: AgentZoneConfig {
@@ -646,8 +683,8 @@ fn default_ide_agent_profile() -> AgentProfileConfig {
             items: vec![
                 AgentCardConfig::hero(
                     "✓ 提交 / 接受",
-                    "Ctrl+Enter",
-                    "key:CTRL+ENTER",
+                    accept_sub,
+                    accept_act,
                     "success",
                     2,
                     1.55,
@@ -655,14 +692,14 @@ fn default_ide_agent_profile() -> AgentProfileConfig {
                 AgentCardConfig::hero("🎤 按住说话", "松开结束", "voice", "primary", 2, 1.25),
                 AgentCardConfig::hero(
                     "⇄ 切 Agent 窗",
-                    "Ctrl+Shift+A",
-                    "key:CTRL+SHIFT+A",
+                    switch_sub,
+                    switch_act,
                     "accent",
                     2,
                     1.0,
                 ),
                 AgentCardConfig::styled("✕ 拒绝", "Esc", "key:ESC", "normal"),
-                AgentCardConfig::styled("⏹ 停止", "Ctrl+Bksp", "key:CTRL+BACKSPACE", "danger"),
+                AgentCardConfig::styled("⏹ 停止", stop_sub, stop_act, "danger"),
                 AgentCardConfig::hero(
                     "清空输入",
                     "删除整行 / 整区",
@@ -708,8 +745,8 @@ fn default_ide_agent_profile() -> AgentProfileConfig {
                 cols: 4,
                 weight: 0.92,
                 items: vec![
-                    AgentCardConfig::styled("Inline ^I", "", "key:CTRL+I", "accent"),
-                    AgentCardConfig::card("Chat ^L", "key:CTRL+L"),
+                    AgentCardConfig::styled(inline_lbl, "", inline_act, "accent"),
+                    AgentCardConfig::card(chat_lbl, chat_act),
                     AgentCardConfig::card("补全 Tab", "key:TAB"),
                     AgentCardConfig::card("终端 ^`", "key:CTRL+GRAVE"),
                 ],
@@ -722,7 +759,7 @@ fn default_ide_agent_profile() -> AgentProfileConfig {
                     AgentCardConfig::styled("@ 引用", "", "draft:@", "accent"),
                     AgentCardConfig::card("粘贴", "paste"),
                     AgentCardConfig::card("复制", "copy"),
-                    AgentCardConfig::card("撤销 ^Z", "undo"),
+                    AgentCardConfig::card(undo_lbl, "undo"),
                 ],
             },
         ],

@@ -1,24 +1,30 @@
+#[cfg(target_os = "linux")]
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::process::Stdio;
 use std::time::Duration;
-use wayland_client::Connection;
 
+#[cfg(target_os = "linux")]
+use crate::input::hypr_request;
 use crate::input::{
-    active_window_is_terminal, hypr_request, VirtualInputEngine, BTN_MIDDLE, BTN_RIGHT, KEY_A,
+    active_window_is_terminal, PlatformConn, VirtualInputEngine, BTN_MIDDLE, BTN_RIGHT, KEY_A,
     KEY_APOSTROPHE, KEY_BACKSLASH, KEY_BACKSPACE, KEY_C, KEY_COMMA, KEY_DELETE, KEY_DOT, KEY_DOWN,
     KEY_END, KEY_ENTER, KEY_EQUAL, KEY_ESC, KEY_F, KEY_F1, KEY_F10, KEY_F11, KEY_F12, KEY_F2,
-    KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_GRAVE, KEY_HOME, KEY_INSERT,
-    KEY_LEFT, KEY_LEFTBRACE, KEY_MINUS, KEY_PAGEDOWN, KEY_PAGEUP, KEY_PAUSE, KEY_RIGHT,
-    KEY_RIGHTBRACE, KEY_S, KEY_SCROLLLOCK, KEY_SEMICOLON, KEY_SLASH, KEY_SPACE, KEY_SYSRQ,
-    KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL,
-    KEY_RIGHTMETA, KEY_RIGHTSHIFT, KEY_K, KEY_T, KEY_TAB, KEY_U, KEY_UP, KEY_V, KEY_W, KEY_X,
-    KEY_Y, KEY_Z, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER,
+    KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_FN, KEY_GRAVE, KEY_HOME,
+    KEY_INSERT, KEY_K, KEY_LEFT, KEY_LEFTALT, KEY_LEFTBRACE, KEY_LEFTCTRL, KEY_LEFTMETA,
+    KEY_LEFTSHIFT, KEY_MINUS, KEY_PAGEDOWN, KEY_PAGEUP, KEY_PAUSE, KEY_RIGHT, KEY_RIGHTALT,
+    KEY_RIGHTBRACE, KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT, KEY_S, KEY_SCROLLLOCK,
+    KEY_SEMICOLON, KEY_SLASH, KEY_SPACE, KEY_SYSRQ, KEY_T, KEY_TAB, KEY_U, KEY_UP, KEY_V, KEY_W,
+    KEY_X, KEY_Z, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER,
 };
+#[cfg(not(target_os = "macos"))]
+use crate::input::KEY_Y;
 
 /// 按下语音触发键并保持按住（用于物理按键同款的按住说话、松开停止）
 pub fn press_voice_key(
     engine: &mut VirtualInputEngine,
-    conn: &Connection,
+    conn: &PlatformConn,
     voice_key: &str,
 ) -> bool {
     if let Some((mods, key)) = parse_key_chord(voice_key) {
@@ -31,68 +37,118 @@ pub fn press_voice_key(
 }
 
 /// 松开当前按住的语音触发键
-pub fn release_voice_key(engine: &mut VirtualInputEngine, conn: Option<&Connection>) {
+pub fn release_voice_key(engine: &mut VirtualInputEngine, conn: Option<&PlatformConn>) {
     engine.hold_chord_up(conn);
 }
 
 /// 执行环形轮盘菜单或虚拟键盘快捷键栏配置的动作
-/// `voice_key` 为 Agent 配置中自定义的语音输入触发键（例如 RIGHTALT / RIGHTSUPER）
+/// `voice_key` 为 Agent 配置中自定义的语音输入触发键（例如 RIGHTALT / RIGHTSUPER / FN）
 pub fn execute_action(
     action_spec: &str,
     engine: &mut VirtualInputEngine,
-    conn: &Connection,
+    conn: &PlatformConn,
     voice_key: &str,
 ) {
     let spec = action_spec.trim();
     match spec {
         "copy" => {
-            if active_window_is_terminal() {
-                engine.send_key_chord(conn, MOD_CTRL | MOD_SHIFT, KEY_C);
-            } else {
-                engine.send_key_chord(conn, MOD_CTRL, KEY_C);
+            #[cfg(target_os = "macos")]
+            {
+                engine.send_key_chord(conn, MOD_SUPER, KEY_C);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                if active_window_is_terminal() {
+                    engine.send_key_chord(conn, MOD_CTRL | MOD_SHIFT, KEY_C);
+                } else {
+                    engine.send_key_chord(conn, MOD_CTRL, KEY_C);
+                }
             }
         }
         "paste" => {
-            if active_window_is_terminal() {
-                engine.send_key_chord(conn, MOD_CTRL | MOD_SHIFT, KEY_V);
-            } else {
-                engine.send_key_chord(conn, MOD_CTRL, KEY_V);
+            #[cfg(target_os = "macos")]
+            {
+                engine.send_key_chord(conn, MOD_SUPER, KEY_V);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                if active_window_is_terminal() {
+                    engine.send_key_chord(conn, MOD_CTRL | MOD_SHIFT, KEY_V);
+                } else {
+                    engine.send_key_chord(conn, MOD_CTRL, KEY_V);
+                }
             }
         }
         "cut" => {
+            #[cfg(target_os = "macos")]
+            engine.send_key_chord(conn, MOD_SUPER, KEY_X);
+            #[cfg(not(target_os = "macos"))]
             engine.send_key_chord(conn, MOD_CTRL, KEY_X);
         }
         "select_all" => {
+            #[cfg(target_os = "macos")]
+            engine.send_key_chord(conn, MOD_SUPER, KEY_A);
+            #[cfg(not(target_os = "macos"))]
             engine.send_key_chord(conn, MOD_CTRL, KEY_A);
         }
         "undo" => {
+            #[cfg(target_os = "macos")]
+            engine.send_key_chord(conn, MOD_SUPER, KEY_Z);
+            #[cfg(not(target_os = "macos"))]
             engine.send_key_chord(conn, MOD_CTRL, KEY_Z);
         }
         "redo" => {
-            if active_window_is_terminal() {
-                engine.send_key_chord(conn, MOD_CTRL, KEY_Y);
-            } else {
-                engine.send_key_chord(conn, MOD_CTRL | MOD_SHIFT, KEY_Z);
+            #[cfg(target_os = "macos")]
+            {
+                engine.send_key_chord(conn, MOD_SUPER | MOD_SHIFT, KEY_Z);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                if active_window_is_terminal() {
+                    engine.send_key_chord(conn, MOD_CTRL, KEY_Y);
+                } else {
+                    engine.send_key_chord(conn, MOD_CTRL | MOD_SHIFT, KEY_Z);
+                }
             }
         }
         "save" => {
+            #[cfg(target_os = "macos")]
+            engine.send_key_chord(conn, MOD_SUPER, KEY_S);
+            #[cfg(not(target_os = "macos"))]
             engine.send_key_chord(conn, MOD_CTRL, KEY_S);
         }
         "find" => {
+            #[cfg(target_os = "macos")]
+            engine.send_key_chord(conn, MOD_SUPER, KEY_F);
+            #[cfg(not(target_os = "macos"))]
             engine.send_key_chord(conn, MOD_CTRL, KEY_F);
         }
         "new_tab" => {
-            if active_window_is_terminal() {
-                engine.send_key_chord(conn, MOD_CTRL | MOD_SHIFT, KEY_T);
-            } else {
-                engine.send_key_chord(conn, MOD_CTRL, KEY_T);
+            #[cfg(target_os = "macos")]
+            {
+                engine.send_key_chord(conn, MOD_SUPER, KEY_T);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                if active_window_is_terminal() {
+                    engine.send_key_chord(conn, MOD_CTRL | MOD_SHIFT, KEY_T);
+                } else {
+                    engine.send_key_chord(conn, MOD_CTRL, KEY_T);
+                }
             }
         }
         "close_tab" => {
-            if active_window_is_terminal() {
-                engine.send_key_chord(conn, MOD_CTRL | MOD_SHIFT, KEY_W);
-            } else {
-                engine.send_key_chord(conn, MOD_CTRL, KEY_W);
+            #[cfg(target_os = "macos")]
+            {
+                engine.send_key_chord(conn, MOD_SUPER, KEY_W);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                if active_window_is_terminal() {
+                    engine.send_key_chord(conn, MOD_CTRL | MOD_SHIFT, KEY_W);
+                } else {
+                    engine.send_key_chord(conn, MOD_CTRL, KEY_W);
+                }
             }
         }
         "right_click" => {
@@ -109,22 +165,52 @@ pub fn execute_action(
             }
         }
         "clear_input" | "clear_line" | "delete_line" | "clear_agent_input" => {
-            // 先删除光标前内容再删除光标后内容，整行/整个 Agent 输入区一次清空
-            engine.send_key_chord(conn, MOD_CTRL, KEY_U);
-            std::thread::sleep(Duration::from_millis(18));
-            engine.send_key_chord(conn, MOD_CTRL, KEY_K);
+            #[cfg(target_os = "macos")]
+            {
+                if active_window_is_terminal() {
+                    // 终端 TUI / Readline：删除光标前后整行，避免 Cmd+A 选中整个终端历史缓冲区
+                    engine.send_key_chord(conn, MOD_CTRL, KEY_U);
+                    std::thread::sleep(Duration::from_millis(18));
+                    engine.send_key_chord(conn, MOD_CTRL, KEY_K);
+                } else {
+                    // GUI / IDE / 浏览器多行输入框：Cmd+A 全选后退格一次清空
+                    engine.send_key_chord(conn, MOD_SUPER, KEY_A);
+                    std::thread::sleep(Duration::from_millis(18));
+                    engine.send_key_chord(conn, 0, KEY_BACKSPACE);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                engine.send_key_chord(conn, MOD_CTRL, KEY_U);
+                std::thread::sleep(Duration::from_millis(18));
+                engine.send_key_chord(conn, MOD_CTRL, KEY_K);
+            }
         }
         "close_window" => {
-            let ok = hypr_request("dispatch hl.dsp.window.close()")
-                .map(|r| r.trim() == "ok")
-                .unwrap_or(false);
-            if !ok {
-                let _ = hypr_request("dispatch killactive");
+            #[cfg(target_os = "linux")]
+            {
+                let ok = hypr_request("dispatch hl.dsp.window.close()")
+                    .map(|r| r.trim() == "ok")
+                    .unwrap_or(false);
+                if !ok {
+                    let _ = hypr_request("dispatch killactive");
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                if !crate::input::close_active_window() {
+                    engine.send_key_chord(conn, MOD_SUPER, KEY_W);
+                }
             }
         }
         other => {
             if let Some(seq_body) = other.strip_prefix("seq:") {
-                for (i, step) in seq_body.split(';').map(str::trim).filter(|s| !s.is_empty()).enumerate() {
+                for (i, step) in seq_body
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .enumerate()
+                {
                     if i > 0 {
                         std::thread::sleep(Duration::from_millis(16));
                     }
@@ -156,9 +242,9 @@ pub fn execute_action(
 }
 
 /// 零焦点抢占向当前焦点窗口注入任意文本：
-/// - 纯短无空格 ASCII 字符串（如 `/plan`、`@`）：直接走 Wayland 虚拟键盘键入，不碰剪贴板，100% 触发 TUI 自动补全；
-/// - 含空格、中文或长文本（如 `commit and push`）：自动暂存当前 Wayland 剪贴板 -> `wl-copy` 写入 -> 终端/GUI 智能粘贴 -> 可选回车提交 -> 后台还原原剪贴板（避免空格/多词被输入法或极速按键吞掉）。
-fn inject_text(text: &str, submit_enter: bool, engine: &mut VirtualInputEngine, conn: &Connection) {
+/// - 纯短无空格 ASCII 字符串（如 `/plan`、`@`）：直接走虚拟键盘键入，不碰剪贴板，100% 触发 TUI 自动补全；
+/// - 含空格、中文或长文本（如 `commit and push`）：自动暂存当前剪贴板 -> 写入文本 -> 智能粘贴 -> 可选回车提交 -> 无感还原原剪贴板。
+fn inject_text(text: &str, submit_enter: bool, engine: &mut VirtualInputEngine, conn: &PlatformConn) {
     if text.is_empty() {
         if submit_enter {
             engine.send_key_chord(conn, 0, KEY_ENTER);
@@ -166,10 +252,7 @@ fn inject_text(text: &str, submit_enter: bool, engine: &mut VirtualInputEngine, 
         return;
     }
 
-    let is_fast_ascii = text.len() <= 80
-        && text
-            .chars()
-            .all(|c| c.is_ascii_graphic());
+    let is_fast_ascii = text.len() <= 80 && text.chars().all(|c| c.is_ascii_graphic());
     if is_fast_ascii && engine.type_ascii_sequence(conn, text) {
         if submit_enter {
             std::thread::sleep(Duration::from_millis(12));
@@ -178,32 +261,65 @@ fn inject_text(text: &str, submit_enter: bool, engine: &mut VirtualInputEngine, 
         return;
     }
 
-    let backup = snapshot_wayland_clipboard();
-    if !set_wayland_clipboard("text/plain;charset=utf-8", text.as_bytes()) {
-        eprintln!("[gesturegear] 调用 wl-copy 注入文本失败，请确认已安装 wl-clipboard");
-        return;
+    #[cfg(target_os = "linux")]
+    {
+        let backup = snapshot_wayland_clipboard();
+        if !set_wayland_clipboard("text/plain;charset=utf-8", text.as_bytes()) {
+            eprintln!("[gesturegear] 调用 wl-copy 注入文本失败，请确认已安装 wl-clipboard");
+            return;
+        }
+
+        std::thread::sleep(Duration::from_millis(14));
+        if active_window_is_terminal() {
+            engine.send_key_chord(conn, MOD_CTRL | MOD_SHIFT, KEY_V);
+        } else {
+            engine.send_key_chord(conn, MOD_CTRL, KEY_V);
+        }
+
+        if submit_enter {
+            std::thread::sleep(Duration::from_millis(28));
+            engine.send_key_chord(conn, 0, KEY_ENTER);
+        }
+
+        if let Some((mime, old_bytes)) = backup {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(140));
+                let _ = set_wayland_clipboard(&mime, &old_bytes);
+            });
+        }
     }
 
-    std::thread::sleep(Duration::from_millis(14));
-    if active_window_is_terminal() {
-        engine.send_key_chord(conn, MOD_CTRL | MOD_SHIFT, KEY_V);
-    } else {
-        engine.send_key_chord(conn, MOD_CTRL, KEY_V);
-    }
+    #[cfg(target_os = "macos")]
+    {
+        let snapshot = unsafe { crate::macos::gg_macos_clipboard_snapshot() };
+        let bytes = text.as_bytes();
+        let change_count =
+            unsafe { crate::macos::gg_macos_clipboard_set_utf8(bytes.as_ptr(), bytes.len()) };
+        if change_count < 0 {
+            unsafe {
+                crate::macos::gg_macos_clipboard_free_snapshot(snapshot);
+            }
+            eprintln!("[gesturegear] 写入 macOS NSPasteboard 失败");
+            return;
+        }
 
-    if submit_enter {
-        std::thread::sleep(Duration::from_millis(28));
-        engine.send_key_chord(conn, 0, KEY_ENTER);
-    }
+        std::thread::sleep(Duration::from_millis(14));
+        engine.send_key_chord(conn, MOD_SUPER, KEY_V);
 
-    if let Some((mime, old_bytes)) = backup {
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(140));
-            let _ = set_wayland_clipboard(&mime, &old_bytes);
-        });
+        if submit_enter {
+            std::thread::sleep(Duration::from_millis(28));
+            engine.send_key_chord(conn, 0, KEY_ENTER);
+        }
+
+        if !snapshot.is_null() {
+            unsafe {
+                crate::macos::gg_macos_clipboard_schedule_restore(snapshot, change_count, 160);
+            }
+        }
     }
 }
 
+#[cfg(target_os = "linux")]
 fn snapshot_wayland_clipboard() -> Option<(String, Vec<u8>)> {
     let types_out = Command::new("wl-paste").arg("--list-types").output().ok()?;
     if !types_out.status.success() {
@@ -228,6 +344,7 @@ fn snapshot_wayland_clipboard() -> Option<(String, Vec<u8>)> {
     Some((chosen_mime, data_out.stdout))
 }
 
+#[cfg(target_os = "linux")]
 fn set_wayland_clipboard(mime: &str, bytes: &[u8]) -> bool {
     let Ok(mut child) = Command::new("wl-copy")
         .args(["--type", mime])
@@ -257,20 +374,25 @@ pub fn parse_key_chord(spec: &str) -> Option<(u32, u32)> {
         match token.as_str() {
             "CTRL" | "CONTROL" => mods |= MOD_CTRL,
             "SHIFT" => mods |= MOD_SHIFT,
-            "ALT" => mods |= MOD_ALT,
-            "SUPER" | "WIN" | "META" => mods |= MOD_SUPER,
-            "RIGHTALT" | "RALT" | "ALT_R" | "RIGHT_ALT" => key = Some(KEY_RIGHTALT),
-            "RIGHTSUPER" | "RSUPER" | "SUPER_R" | "RIGHT_SUPER" | "RWIN" | "RIGHTMETA" => {
+            "ALT" | "OPT" | "OPTION" => mods |= MOD_ALT,
+            "SUPER" | "WIN" | "META" | "CMD" | "COMMAND" => mods |= MOD_SUPER,
+            "RIGHTALT" | "RALT" | "ALT_R" | "RIGHT_ALT" | "RIGHTOPT" | "ROPT" | "OPT_R"
+            | "RIGHT_OPT" | "RIGHTOPTION" => key = Some(KEY_RIGHTALT),
+            "RIGHTSUPER" | "RSUPER" | "SUPER_R" | "RIGHT_SUPER" | "RWIN" | "RIGHTMETA"
+            | "RIGHTCMD" | "RCMD" | "CMD_R" | "RIGHT_CMD" | "RIGHTCOMMAND" => {
                 key = Some(KEY_RIGHTMETA)
             }
-            "LEFTALT" | "LALT" | "ALT_L" | "LEFT_ALT" => key = Some(KEY_LEFTALT),
-            "LEFTSUPER" | "LSUPER" | "SUPER_L" | "LEFT_SUPER" | "LWIN" | "LEFTMETA" => {
+            "LEFTALT" | "LALT" | "ALT_L" | "LEFT_ALT" | "LEFTOPT" | "LOPT" | "OPT_L"
+            | "LEFT_OPT" | "LEFTOPTION" => key = Some(KEY_LEFTALT),
+            "LEFTSUPER" | "LSUPER" | "SUPER_L" | "LEFT_SUPER" | "LWIN" | "LEFTMETA"
+            | "LEFTCMD" | "LCMD" | "CMD_L" | "LEFT_CMD" | "LEFTCOMMAND" => {
                 key = Some(KEY_LEFTMETA)
             }
             "RIGHTCTRL" | "RCTRL" | "CTRL_R" => key = Some(KEY_RIGHTCTRL),
             "LEFTCTRL" | "LCTRL" | "CTRL_L" => key = Some(KEY_LEFTCTRL),
             "RIGHTSHIFT" | "RSHIFT" | "SHIFT_R" => key = Some(KEY_RIGHTSHIFT),
             "LEFTSHIFT" | "LSHIFT" | "SHIFT_L" => key = Some(KEY_LEFTSHIFT),
+            "FN" | "GLOBE" => key = Some(KEY_FN),
             "ESC" | "ESCAPE" => key = Some(KEY_ESC),
             "F1" => key = Some(KEY_F1),
             "F2" => key = Some(KEY_F2),
@@ -369,11 +491,16 @@ mod tests {
         );
         assert_eq!(parse_key_chord("ALT+F4"), Some((MOD_ALT, KEY_F4)));
         assert_eq!(parse_key_chord("SUPER+1"), Some((MOD_SUPER, 2)));
+        assert_eq!(parse_key_chord("CMD+ENTER"), Some((MOD_SUPER, KEY_ENTER)));
+        assert_eq!(parse_key_chord("OPT+SPACE"), Some((MOD_ALT, KEY_SPACE)));
         assert_eq!(parse_key_chord("CTRL+/"), Some((MOD_CTRL, KEY_SLASH)));
         assert_eq!(parse_key_chord("PGUP"), Some((0, KEY_PAGEUP)));
         assert_eq!(parse_key_chord("RIGHTALT"), Some((0, KEY_RIGHTALT)));
+        assert_eq!(parse_key_chord("RIGHTOPT"), Some((0, KEY_RIGHTALT)));
         assert_eq!(parse_key_chord("ALT_R"), Some((0, KEY_RIGHTALT)));
         assert_eq!(parse_key_chord("RIGHTSUPER"), Some((0, KEY_RIGHTMETA)));
+        assert_eq!(parse_key_chord("RIGHTCMD"), Some((0, KEY_RIGHTMETA)));
+        assert_eq!(parse_key_chord("FN"), Some((0, KEY_FN)));
         assert_eq!(parse_key_chord("CTRL+RIGHTALT"), Some((MOD_CTRL, KEY_RIGHTALT)));
     }
 }

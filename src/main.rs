@@ -5,13 +5,17 @@ mod config;
 mod config_ui;
 mod input;
 mod keyboard;
+#[cfg(target_os = "macos")]
+mod macos;
 mod modes;
 mod render;
 
 use std::env;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(target_os = "linux")]
 use wayland_client::Connection;
 
 use crate::app::AppState;
@@ -19,10 +23,17 @@ use crate::config::AppConfig;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+#[allow(dead_code)]
+pub fn request_stop() {
+    STOP_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+#[cfg(target_os = "linux")]
 extern "C" fn handle_signal(_sig: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::Relaxed);
 }
 
+#[cfg(target_os = "linux")]
 fn install_signal_handlers() {
     unsafe {
         libc::signal(
@@ -38,12 +49,12 @@ fn install_signal_handlers() {
 
 fn print_help() {
     println!(
-        "gesturegear - Wayland / Hyprland 触屏悬浮球、虚拟触控板与虚拟 87 键键盘工具\n\n\
+        "gesturegear - 跨平台 (Wayland / Hyprland & macOS) 桌面悬浮球、虚拟触控板、87 键虚拟键盘与 AI Agent 操控台\n\n\
          用法:\n\
            gesturegear [选项]\n\n\
          选项:\n\
            -c, --config <PATH>   指定自定义配置文件路径 (默认: ~/.config/gesturegear/config.toml)\n\
-           --reset-pos           重置悬浮球、虚拟触控板和虚拟键盘的保存位置及缩放比例\n\
+           --reset-pos           重置悬浮球、虚拟触控板、虚拟键盘与 Agent 面板的保存位置及缩放比例\n\
            -h, --help            显示帮助信息"
     );
 }
@@ -80,12 +91,25 @@ fn main() {
         i += 1;
     }
 
-    install_signal_handlers();
-
     let config_path = AppConfig::config_path(custom_config.as_deref());
     let cfg = AppConfig::load_or_create(custom_config.as_deref());
+
+    #[cfg(target_os = "linux")]
+    run_linux(cfg, reset_pos, config_path);
+
+    #[cfg(target_os = "macos")]
+    run_macos(cfg, reset_pos, config_path);
+}
+
+#[cfg(target_os = "linux")]
+fn run_linux(cfg: AppConfig, reset_pos: bool, config_path: std::path::PathBuf) {
+    install_signal_handlers();
+
     let conn = Connection::connect_to_env().unwrap_or_else(|e| {
-        eprintln!("[gesturegear] 无法连接到 Wayland 会话 (请确认在 Hyprland/Wayland 下运行): {}", e);
+        eprintln!(
+            "[gesturegear] 无法连接到 Wayland 会话 (请确认在 Hyprland/Wayland 下运行): {}",
+            e
+        );
         std::process::exit(1);
     });
 
@@ -141,6 +165,72 @@ fn main() {
                 }
             }
             // 若超时或被信号打断，read_guard 离开作用域自动 drop cancel_read
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos(cfg: AppConfig, reset_pos: bool, config_path: std::path::PathBuf) {
+    unsafe {
+        macos::gg_macos_init();
+    }
+
+    let trusted = unsafe { macos::gg_macos_check_accessibility(true) };
+    if !trusted {
+        eprintln!(
+            "[gesturegear] 提示: 尚未授予 macOS「辅助功能 (Accessibility)」权限。\n\
+             [gesturegear] 请在系统弹窗或「系统设置 -> 隐私与安全性 -> 辅助功能」中勾选授权当前程序（或终端），以启用虚拟鼠标与快捷键注入。"
+        );
+    }
+
+    let mut sw: u32 = 1440;
+    let mut sh: u32 = 900;
+    let mut scale: i32 = 2;
+    unsafe {
+        macos::gg_macos_get_screen_info(&mut sw, &mut sh, &mut scale);
+    }
+
+    let conn = macos::PlatformConn;
+    let qh = macos::PlatformQh::new();
+
+    let mut state = AppState::new(cfg, reset_pos, config_path);
+    state.screen_w = sw.max(320);
+    state.screen_h = sh.max(240);
+    state.output_scale = scale.max(1);
+    state.output_phys_w = state.screen_w * (state.output_scale as u32);
+    state.output_phys_h = state.screen_h * (state.output_scale as u32);
+
+    state.init_surfaces(&qh);
+    if !state.running {
+        std::process::exit(1);
+    }
+    state.tick_timers_and_render(&conn, &qh);
+
+    while state.running && !STOP_REQUESTED.load(Ordering::Relaxed) {
+        loop {
+            while let Some(ev) = macos::pop_event() {
+                state.handle_macos_event(ev, &conn, &qh);
+            }
+            if !state.running || STOP_REQUESTED.load(Ordering::Relaxed) {
+                break;
+            }
+            let pumped = unsafe { macos::gg_macos_pump_pending_event() };
+            if !pumped {
+                break;
+            }
+        }
+        if !state.running || STOP_REQUESTED.load(Ordering::Relaxed) {
+            break;
+        }
+
+        state.tick_timers_and_render(&conn, &qh);
+        if !state.running || STOP_REQUESTED.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let timeout_ms = state.next_timeout_ms();
+        unsafe {
+            macos::gg_macos_wait_events(timeout_ms);
         }
     }
 }

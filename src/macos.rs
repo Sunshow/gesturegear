@@ -1,0 +1,148 @@
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GgMacRawEvent {
+    pub kind: u32,
+    pub role: u32,
+    pub win_id: u64,
+    pub global_x: f64,
+    pub global_y: f64,
+    pub local_x: f64,
+    pub local_y: f64,
+    pub delta_x: f64,
+    pub delta_y: f64,
+    pub width: u32,
+    pub height: u32,
+    pub scale: i32,
+    pub flags: u8,
+}
+
+pub const GG_EV_MOUSE_DOWN: u32 = 1;
+pub const GG_EV_MOUSE_DRAGGED: u32 = 2;
+pub const GG_EV_MOUSE_UP: u32 = 3;
+pub const GG_EV_MOUSE_MOVED: u32 = 4;
+pub const GG_EV_SCROLL_WHEEL: u32 = 5;
+pub const GG_EV_EXTERNAL_MOUSE_DOWN: u32 = 6;
+pub const GG_EV_SCREEN_CHANGED: u32 = 7;
+pub const GG_EV_RIGHT_MOUSE_DOWN: u32 = 8;
+pub const GG_EV_TRAY_TOGGLE_PANEL: u32 = 9;
+pub const GG_EV_TRAY_OPEN_SETTINGS: u32 = 10;
+pub const GG_EV_TRAY_OPEN_AGENT_CONFIG: u32 = 11;
+pub const GG_EV_TRAY_RESET_POS: u32 = 12;
+
+static EVENT_QUEUE: Mutex<VecDeque<GgMacRawEvent>> = Mutex::new(VecDeque::new());
+static NEXT_WIN_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_window_id() -> u64 {
+    NEXT_WIN_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[no_mangle]
+pub extern "C" fn gg_rust_push_macos_event(ev: GgMacRawEvent) {
+    if let Ok(mut q) = EVENT_QUEUE.lock() {
+        q.push_back(ev);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn gg_rust_request_stop() {
+    crate::request_stop();
+}
+
+pub fn pop_event() -> Option<GgMacRawEvent> {
+    EVENT_QUEUE.lock().ok()?.pop_front()
+}
+
+extern "C" {
+    pub fn gg_macos_init();
+    pub fn gg_macos_check_accessibility(prompt: bool) -> bool;
+    pub fn gg_macos_get_screen_info(out_w: *mut u32, out_h: *mut u32, out_scale: *mut i32);
+    pub fn gg_macos_wait_events(timeout_ms: i32);
+    pub fn gg_macos_pump_pending_event() -> bool;
+
+    pub fn gg_macos_window_create(
+        role: u32,
+        win_id: u64,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+    ) -> *mut c_void;
+    pub fn gg_macos_window_set_rect(handle: *mut c_void, x: i32, y: i32, w: u32, h: u32);
+    pub fn gg_macos_window_set_ignores_mouse(handle: *mut c_void, ignores: bool);
+    pub fn gg_macos_window_present_rgba(
+        handle: *mut c_void,
+        rgba_ptr: *const u8,
+        phys_w: u32,
+        phys_h: u32,
+        scale: i32,
+    );
+    pub fn gg_macos_window_destroy(handle: *mut c_void);
+
+    pub fn gg_macos_get_cursor_pos(out_x: *mut f64, out_y: *mut f64);
+    pub fn gg_macos_set_mouse_associated(associated: bool);
+    pub fn gg_macos_warp_cursor(x: f64, y: f64);
+    pub fn gg_macos_move_mouse(inout_x: *mut f64, inout_y: *mut f64, left_down: bool);
+    pub fn gg_macos_mouse_button(
+        x: f64,
+        y: f64,
+        btn: u32,
+        pressed: bool,
+        click_state: i64,
+    );
+    pub fn gg_macos_scroll_pixel(wheel_y: i32, wheel_x: i32);
+    pub fn gg_macos_key_event(
+        cg_keycode: u16,
+        down: bool,
+        is_repeat: bool,
+        is_modifier: bool,
+        cg_flags: u64,
+    );
+    pub fn gg_macos_frontmost_is_terminal() -> bool;
+    pub fn gg_macos_get_frontmost_window_center(out_x: *mut f64, out_y: *mut f64) -> bool;
+    pub fn gg_macos_close_frontmost_window() -> bool;
+
+    pub fn gg_macos_clipboard_snapshot() -> *mut c_void;
+    pub fn gg_macos_clipboard_set_utf8(utf8_ptr: *const u8, utf8_len: usize) -> i64;
+    pub fn gg_macos_clipboard_schedule_restore(
+        snapshot_handle: *mut c_void,
+        expected_change_count: i64,
+        delay_ms: u64,
+    );
+    pub fn gg_macos_clipboard_free_snapshot(snapshot_handle: *mut c_void);
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct PlatformConn;
+
+impl PlatformConn {
+    pub fn flush(&self) -> Result<(), ()> {
+        Ok(())
+    }
+}
+
+pub struct PlatformQh<T = ()>(pub std::marker::PhantomData<T>);
+
+impl<T> PlatformQh<T> {
+    pub fn new() -> Self {
+        Self(std::marker::PhantomData)
+    }
+}
+
+impl<T> Default for PlatformQh<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> Clone for PlatformQh<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for PlatformQh<T> {}

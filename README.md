@@ -4,14 +4,14 @@
 
 # GestureGear
 
-**专为 Wayland / Hyprland 触屏平板打造的原生桌面悬浮球、环形快捷轮盘、虚拟触控板、可缩放 87 键键盘与全自定义 AI Agent 键盘**
+**专为 Linux（Wayland / Hyprland）与 macOS 打造的原生桌面悬浮球、环形快捷轮盘、虚拟触控板、可缩放 87 键键盘与全自定义 AI Agent 键盘**
 
-纯 **Rust** 单二进制构建，直接基于 Wayland 原生协议（`zwlr_layer_shell_v1` · `zwlr_virtual_pointer_v1` · `zwp_virtual_keyboard_v1`）。<br/>**无需 root 或 `/dev/uinput` 权限，全局置顶且绝不抢占原窗口焦点**，让脱离物理键鼠的 Linux 平板也能从容框选、悬停、复制与粘贴。
+纯 **Rust** 单二进制构建：Linux 端直接基于 Wayland 原生协议（`zwlr_layer_shell_v1` · `zwlr_virtual_pointer_v1` · `zwp_virtual_keyboard_v1`，无需 root 或 `/dev/uinput`）；macOS 端直接基于 Cocoa `NSPanel` 非激活浮层与 CoreGraphics `CGEvent`。<br/>**全局置顶且绝不抢占原窗口焦点**，无论是在无物理键鼠的触屏平板、便携触控副屏，还是在 macOS 桌面上单手操控 AI Agent，都能从容框选、悬停、复制、粘贴与指令直发。
 
 <p>
   <img src="https://img.shields.io/badge/%E6%9E%B6%E6%9E%84-Rust%20%E5%8D%95%E4%BA%8C%E8%BF%9B%E5%88%B6-c2410c?style=flat-square" alt="Rust Single Binary" />
-  <img src="https://img.shields.io/badge/%E7%8E%AF%E5%A2%83-Wayland%20%7C%20Hyprland-07182e?style=flat-square" alt="Wayland Hyprland" />
-  <img src="https://img.shields.io/badge/%E6%9D%83%E9%99%90-%E5%85%8D%20Root%20%2F%20%E5%85%8D%20uinput-0284c7?style=flat-square" alt="Rootless" />
+  <img src="https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Wayland%20%7C%20Hyprland%20%7C%20macOS-07182e?style=flat-square" alt="Wayland Hyprland macOS" />
+  <img src="https://img.shields.io/badge/%E6%9D%83%E9%99%90-%E5%85%8D%20Root%20%2F%20%E9%9B%B6%E6%8A%A2%E7%84%A6%E7%82%B9-0284c7?style=flat-square" alt="Rootless Non-activating" />
   <img src="https://img.shields.io/badge/%E5%BC%80%E6%BA%90%E5%8D%8F%E8%AE%AE-MIT-10b981?style=flat-square" alt="License MIT" />
 </p>
 
@@ -41,11 +41,11 @@
 - **绝大多数桌面软件没有触屏选词适配**：Wayland 底层的 `libinput` 不会把触屏长按转换为右键，也不会把单指滑动转换为鼠标框选。在终端（`foot`、`ghostty`、`alacritty`、`kitty`）、代码编辑器、Electron 或 XWayland 软件里，手指划过要么变成滚屏、要么只算单次点击——**根本选不中跨行文字**。
 - **选完也没法复制粘贴**：没有物理键盘的 `Ctrl+C / Ctrl+V`（终端里还是 `Ctrl+Shift+C / V`），长按又弹不出右键菜单；普通浮窗工具一旦点击还会**抢走当前窗口的输入焦点**，导致刚刚选中的高亮文字瞬间消失。
 
-**GestureGear** 用手机上最顺手的**「桌面悬浮球」**形态，一次性补齐了 Linux Wayland 平板的触控闭环：
+**GestureGear** 用手机上最顺手的**「桌面悬浮球」**形态，一次性补齐了 Linux Wayland 平板与 macOS 触控副屏 / 单手 Vibe Coding 的交互闭环：
 
-1. **全程零焦点抢占**：所有界面均挂载于 `zwlr_layer_shell_v1` 的 `Overlay` 置顶层，并强制设定 `KeyboardInteractivity::None`——无论点按轮盘还是搓动虚拟触控板，底层终端与浏览器的焦点和文本选区都纹丝不动。
-2. **免 Root 虚拟真鼠标与快捷键**：直接通过合成器原生 `zwlr_virtual_pointer_v1` 与 `zwp_virtual_keyboard_v1` 注入事件，所有桌面与 XWayland 程序均将其视为真实物理外设。
-3. **极低资源占用**：2x / 3x HiDPI 矢量直绘（`tiny-skia` + `ab_glyph`），平时仅渲染 `68×68` 逻辑像素微表面，静置时内核 `poll` 完全休眠（`0.0%` CPU 占用）。
+1. **全程零焦点抢占**：Linux 挂载于 `zwlr_layer_shell_v1` 的 `Overlay` 置顶层并设定 `KeyboardInteractivity::None`；macOS 基于 `NSWindowStyleMaskNonactivatingPanel` 置顶浮层（跨全屏空间常驻、不抢 Key Window）——无论点按轮盘、搓动虚拟触控板还是敲击软键盘，底层终端与浏览器的焦点和文本选区都纹丝不动。
+2. **原生虚拟键鼠与跨平台快捷键智能适配**：Linux 通过 `zwlr_virtual_pointer_v1` / `zwp_virtual_keyboard_v1` 注入事件；macOS 通过 CoreGraphics `CGEvent` 注入全键位事件（含物理同款 `FlagsChanged` 左右修饰键/Fn 语音长按事件），并自动将复制/粘贴/撤销/全选等动作切换为 macOS 标准 `⌘ Command` 快捷键。
+3. **极低资源占用**：2x / 3x Retina HiDPI 矢量直绘（`tiny-skia` + `ab_glyph`），平时仅渲染 `68×68` 逻辑像素微表面，静置时事件循环完全休眠（`0.0%` CPU 占用）。
 
 ---
 
@@ -130,7 +130,8 @@
 - **默认键盘**：选择触控板顶部单一键盘切换按钮指向 **`87键`** 还是 **`Agent`** 键盘；
 - **启动恢复上次模式**：开关重启后自动恢复上次打开的面板；
 - **单击悬浮球行为**：选择「直达上次」或「循环切换」；
-- **Agent 键盘布局配置**：一键跳转到 Agent 分区 / 卡片 / 预设布局编辑器。
+- **Agent 键盘布局配置**：一键跳转到 Agent 分区 / 卡片 / 预设布局编辑器；
+- **一键退出程序**：面板底部提供醒目的 **`退出程序`** 按钮（macOS 下同时提供右上角**系统菜单栏悬浮球图标**，支持一键展开/收起面板、打开设置、重置所有面板位置以及 `⌘Q` 退出）。
 
 ---
 
@@ -191,43 +192,57 @@
 
 ### 1. 环境要求
 
-- **操作系统**：Linux（运行支持 `wlr-layer-shell`、`wlr-virtual-pointer` 与 `virtual-keyboard` 协议的 Wayland 合成器，如 **Hyprland**、Sway 等）
-- **构建依赖**：Rust 工具链（`cargo` / `rustc 1.75+`）与 `libwayland-dev`（无需 GTK / Qt 头文件依赖）：
-  ```bash
-  # Ubuntu / Debian
-  sudo apt install build-essential pkg-config libwayland-dev
+- **Linux（Wayland）**：
+  - 运行支持 `wlr-layer-shell`、`wlr-virtual-pointer` 与 `virtual-keyboard` 协议的 Wayland 合成器（如 **Hyprland**、Sway 等）
+  - 构建依赖：Rust 工具链（`cargo` / `rustc 1.75+`）与 `libwayland-dev`（无需 GTK / Qt 头文件依赖）：
+    ```bash
+    # Ubuntu / Debian
+    sudo apt install build-essential pkg-config libwayland-dev
 
-  # Arch Linux
-  sudo pacman -S --needed base-devel pkgconf wayland
-  ```
-- **字体建议**：自动匹配系统中的中文字体（优先使用 `Maple Mono NF CN`、`Noto Sans CJK SC` 或 `fc-match` 匹配字体）。
+    # Arch Linux
+    sudo pacman -S --needed base-devel pkgconf wayland
+    ```
+- **macOS**：
+  - **macOS 12.0+**（原生支持 Apple Silicon `arm64` 与 Intel `x86_64`，完美适配 Retina HiDPI 与全屏 Spaces）
+  - 构建依赖：Xcode Command Line Tools（`xcode-select --install`）与 Rust 工具链（零第三方 GUI 框架依赖）
+  - **权限说明**：首次启动会提示授予 **「系统设置 -> 隐私与安全性 -> 辅助功能 (Accessibility)」** 权限，勾选允许 `GestureGear.app`（或运行它的终端）即可启用虚拟鼠标与快捷键注入。
+- **字体建议**：自动匹配系统中的中文字体（Linux 优先 `Maple Mono NF CN` / `Noto Sans CJK SC`；macOS 自动匹配 `Maple Mono NF CN` / `Hiragino Sans GB` / `STHeiti` / `Apple Symbols`）。
 
 ### 2. 一键编译与安装
 
 ```bash
 git clone https://github.com/Sunshow/gesturegear.git
 cd gesturegear
-make install    # Release 编译并安装至 ~/.local/bin/gesturegear
+
+# Linux / macOS 通用：编译并安装 CLI 单二进制至 ~/.local/bin/gesturegear
+make install
+
+# macOS 推荐：打包原生无 Dock 图标应用包并安装至 /Applications/GestureGear.app
+make install-app
 ```
 
 其他常用命令：
 
 ```bash
 make build      # 仅编译 Release 二进制
-make test       # 运行单元测试（形态状态机、边缘扇形几何与触控分区检测）
+make app        # [macOS] 构建 target/release/GestureGear.app 应用包
+make test       # 运行单元测试（形态状态机、边缘扇形几何、键位映射与触控分区检测）
 make run        # 编译并直接在前台启动调试
+make run-app    # [macOS] 构建并通过 open 启动 GestureGear.app
 ```
 
-### 3. 配置 Hyprland 开机自启
+### 3. 配置开机自启
 
-- **Hyprland 0.57+（Lua 配置 `~/.config/hypr/autostart.lua`）**：
+- **Linux · Hyprland 0.57+（Lua 配置 `~/.config/hypr/autostart.lua`）**：
   ```lua
   hl.exec_cmd("/home/sunshow/.local/bin/gesturegear")
   ```
-- **传统配置（`~/.config/hypr/hyprland.conf`）**：
+- **Linux · 传统配置（`~/.config/hypr/hyprland.conf`）**：
   ```ini
   exec-once = ~/.local/bin/gesturegear
   ```
+- **macOS**：
+  执行 `make install-app` 后，打开 **「系统设置 -> 通用 -> 登录项与扩展」**，在「登录时打开」中添加 `/Applications/GestureGear.app`。
 
 命令行参数：
 
@@ -419,19 +434,20 @@ action = "modes"            # 展开二级工作模式选择轮盘（触控板 /
 | `submit:<文本>` | 零抢焦点向当前窗口注入任意中英文文本并自动回车提交（短 ASCII 走原生键码，中文走剪贴板暂存粘贴并无感还原） |
 | `draft:<文本>` | 零抢焦点注入任意中英文文本但不回车（如 `draft:@` 唤起文件补全，或填入提示词前缀） |
 | `voice` | 在 Agent 键盘中按下时发送 `agent.voice_key` 绑定快捷键并保持按住，松开时释放（默认右 Alt，按住说话/松开停止，兼容 fcitx5 vinput） |
-| `clear_input` / `clear_line` | 一次清空当前整行文字或整个 Agent 输入区（依次发送 `Ctrl+U` 与 `Ctrl+K`） |
+| `clear_input` / `clear_line` | 一次清空当前整行文字或整个 Agent 输入区（终端内发送 `Ctrl+U` + `Ctrl+K`，macOS GUI 应用内自动发送 `⌘A` + `Backspace`） |
 | `seq:<动作1>;<动作2>` | 按顺序组合执行多个动作（如 `seq:key:CTRL+U;submit:/compact`） |
-| `copy` / `paste` | 智能识别焦点窗口（终端自动发 `Ctrl+Shift+C/V`，普通应用发 `Ctrl+C/V`） |
-| `cut` / `select_all` / `save` / `find` | 发送 `Ctrl+X` / `Ctrl+A` / `Ctrl+S` / `Ctrl+F` |
-| `new_tab` / `close_tab` | 智能识别焦点窗口（终端发 `Ctrl+Shift+T/W`，普通应用发 `Ctrl+T/W`） |
-| `undo` / `redo` | 发送 `Ctrl+Z` / 重做（普通窗口 `Ctrl+Shift+Z`，终端 `Ctrl+Y`） |
-| `right_click` / `middle_click` | 在当前鼠标指针位置触发虚拟鼠标右键 / 中键点击 |
-| `close_window` | 通过 Hyprland IPC 关闭当前活动窗口（兼容 0.57+ `hl.dsp.window.close()` 与旧版 `killactive`） |
-| `key:CTRL+SHIFT+T` | 发送任意自定义组合键（修饰键支持 `CTRL`、`SHIFT`、`ALT`、`SUPER`） |
+| `copy` / `paste` | 跨平台智能复制粘贴（macOS 发送 `⌘C/V`；Linux 终端发 `Ctrl+Shift+C/V`，普通应用发 `Ctrl+C/V`） |
+| `cut` / `select_all` / `save` / `find` | macOS 发送 `⌘X / ⌘A / ⌘S / ⌘F`；Linux 发送 `Ctrl+X / A / S / F` |
+| `new_tab` / `close_tab` | macOS 发送 `⌘T / ⌘W`；Linux 终端发 `Ctrl+Shift+T/W`，普通应用发 `Ctrl+T/W` |
+| `undo` / `redo` | macOS 发送 `⌘Z / ⇧⌘Z`；Linux 发送 `Ctrl+Z` / 重做（普通窗口 `Ctrl+Shift+Z`，终端 `Ctrl+Y`） |
+| `right_click` / `middle_click` | 在目标光标位置触发虚拟鼠标右键 / 中键点击 |
+| `close_window` | 关闭当前活动窗口（Linux 走 Hyprland IPC；macOS 走 Accessibility 窗口关闭按钮并回退 `⌘W`） |
+| `key:CTRL+SHIFT+T` | 发送任意自定义组合键（修饰键支持 `CTRL`、`SHIFT`、`ALT`/`OPT`、`SUPER`/`CMD`，单键还支持 `RIGHTALT`/`RIGHTOPT`、`RIGHTSUPER`/`RIGHTCMD`、`FN`） |
 | `exec:<命令>` | 异步执行任意外部命令或脚本（如 `exec:clipgear toggle`） |
 | `modes` | 展开二级工作模式选择轮盘（默认按 `modes` 中已启用的形态生成，可由 `[[radial.mode_items]]` 自定义） |
 | `mode:mouse` / `mode:keyboard` / `mode:agent` | 从轮盘一键直达指定工作模式（`mouse` 也兼容 `trackpad`，`keyboard` 兼容 `kb`，`agent` 兼容 `web` / `coding`） |
 | `settings` | 打开统一设置面板（也兼容 `setting` / `preferences` / `config`） |
+| `quit` / `exit` | 安全退出 GestureGear 进程 |
 
 ---
 

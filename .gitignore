@@ -1,1 +1,12 @@
 /target
+/dist
+
+# macOS
+.DS_Store
+
+# Code signing secrets & local config
+.env.signing
+*.p12
+*.cer
+*.certSigningRequest
+*.p8

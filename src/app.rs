@@ -1,29 +1,46 @@
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
 use std::os::fd::BorrowedFd;
 use std::ptr;
 use std::time::{Duration, Instant};
 
 use tiny_skia::Pixmap;
+#[cfg(target_os = "linux")]
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_output, wl_pointer, wl_region, wl_registry, wl_seat,
     wl_shm, wl_shm_pool, wl_surface, wl_touch,
 };
+#[cfg(target_os = "linux")]
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+#[cfg(target_os = "linux")]
 use wayland_protocols::xdg::xdg_output::zv1::client::{
-    zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1::{self, ZxdgOutputV1},
+    zxdg_output_manager_v1::ZxdgOutputManagerV1,
+    zxdg_output_v1::{self, ZxdgOutputV1},
 };
+#[cfg(target_os = "linux")]
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
 };
+#[cfg(target_os = "linux")]
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
     zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
 };
+#[cfg(target_os = "linux")]
 use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
     zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
 };
+
+#[cfg(target_os = "macos")]
+type Connection = crate::macos::PlatformConn;
+#[cfg(target_os = "macos")]
+type QueueHandle<T> = crate::macos::PlatformQh<T>;
+#[cfg(target_os = "linux")]
+type RenderShm = wl_shm::WlShm;
+#[cfg(target_os = "macos")]
+type RenderShm = ();
 
 use crate::action::{execute_action, press_voice_key, release_voice_key};
 use crate::agent_pad::{AgentHit, AgentPadLayout, ScrollStripMode};
@@ -32,25 +49,42 @@ use crate::config_ui::{
     apply_config_hit, ConfigHit, ConfigUiLayout, ConfigUiState, TextOp, SAVED_FLASH,
 };
 use crate::input::{
-    hypr_ensure_noanim_layer_rule, VirtualInputEngine, BTN_LEFT, BTN_RIGHT, KEY_BACKSPACE, KEY_DOWN,
-    KEY_ENTER, KEY_PAGEDOWN, KEY_PAGEUP, KEY_SPACE, KEY_TAB, KEY_UP,
+    hypr_ensure_noanim_layer_rule, VirtualInputEngine, BTN_LEFT, BTN_RIGHT, KEY_BACKSPACE,
+    KEY_DOWN, KEY_ENTER, KEY_PAGEDOWN, KEY_PAGEUP, KEY_SPACE, KEY_TAB, KEY_UP,
 };
 use crate::keyboard::{KeyKind, KeyboardHit, KeyboardLayout, ModifierBank, KEYS_87};
 use crate::modes::{ModeCycle, ModeId};
+#[cfg(target_os = "linux")]
+use crate::render::copy_pixmap_to_argb8888;
 use crate::render::{
-    copy_pixmap_to_argb8888, draw_agent_config, draw_agent_pad, draw_ball, draw_keyboard,
-    draw_radial_menu, draw_settings, draw_trackpad, FontRenderer, RadialHit, RadialLayout,
-    SettingsHit, SettingsUiLayout, TrackpadHit, TrackpadZones,
+    draw_agent_config, draw_agent_pad, draw_ball, draw_keyboard, draw_radial_menu, draw_settings,
+    draw_trackpad, FontRenderer, RadialHit, RadialLayout, SettingsHit, SettingsUiLayout,
+    TrackpadHit, TrackpadZones,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SurfaceRole {
-    Ball,
-    Radial,
-    Trackpad,
-    Keyboard,
-    Agent,
-    Settings,
+    Ball = 0,
+    Radial = 1,
+    Trackpad = 2,
+    Keyboard = 3,
+    Agent = 4,
+    Settings = 5,
+}
+
+impl SurfaceRole {
+    #[cfg(target_os = "macos")]
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Ball),
+            1 => Some(Self::Radial),
+            2 => Some(Self::Trackpad),
+            3 => Some(Self::Keyboard),
+            4 => Some(Self::Agent),
+            5 => Some(Self::Settings),
+            _ => None,
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -64,6 +98,7 @@ pub enum CallbackData {
 }
 
 /// 保证 Layer-Shell set_margin 高刷拖动零抖动的位置同步器
+#[allow(dead_code)]
 pub struct SyncedPos {
     pub active_x: i32,
     pub active_y: i32,
@@ -84,6 +119,7 @@ impl SyncedPos {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct ShmSlot {
     fd: i32,
     ptr: *mut u8,
@@ -94,6 +130,7 @@ struct ShmSlot {
     busy: bool,
 }
 
+#[cfg(target_os = "linux")]
 impl ShmSlot {
     fn create(
         shm: &wl_shm::WlShm,
@@ -159,6 +196,7 @@ impl ShmSlot {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for ShmSlot {
     fn drop(&mut self) {
         self.buffer.destroy();
@@ -173,6 +211,7 @@ impl Drop for ShmSlot {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub struct LayerWindow {
     pub role: SurfaceRole,
     pub wl_surface: wl_surface::WlSurface,
@@ -188,6 +227,7 @@ pub struct LayerWindow {
     pixmap: Option<Pixmap>,
 }
 
+#[cfg(target_os = "linux")]
 impl LayerWindow {
     #[allow(clippy::too_many_arguments)]
     pub fn create(
@@ -391,11 +431,209 @@ impl LayerWindow {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for LayerWindow {
     fn drop(&mut self) {
         self.layer_surface.destroy();
         self.wl_surface.destroy();
     }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub struct LayerWindow {
+    pub role: SurfaceRole,
+    pub win_id: u64,
+    pub handle: *mut std::ffi::c_void,
+    pub logical_w: u32,
+    pub logical_h: u32,
+    pub pos: SyncedPos,
+    pub configured: bool,
+    pub configure_inflight: bool,
+    pub needs_redraw: bool,
+    pixmap: Option<Pixmap>,
+}
+
+#[cfg(target_os = "macos")]
+impl LayerWindow {
+    pub fn create_macos(
+        role: SurfaceRole,
+        _namespace: &str,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+    ) -> Self {
+        let win_id = crate::macos::next_window_id();
+        let handle = unsafe {
+            crate::macos::gg_macos_window_create(role as u32, win_id, x, y, w.max(1), h.max(1))
+        };
+        Self {
+            role,
+            win_id,
+            handle,
+            logical_w: w.max(1),
+            logical_h: h.max(1),
+            pos: SyncedPos::new(x, y),
+            configured: true,
+            configure_inflight: false,
+            needs_redraw: true,
+            pixmap: None,
+        }
+    }
+
+    pub fn request_move(
+        &mut self,
+        new_x: i32,
+        new_y: i32,
+        _conn: &Connection,
+        _qh: &QueueHandle<AppState>,
+    ) {
+        self.pos.target_x = new_x;
+        self.pos.target_y = new_y;
+    }
+
+    pub fn request_resize_and_move(&mut self, new_w: u32, new_h: u32, new_x: i32, new_y: i32) {
+        let nw = new_w.max(1);
+        let nh = new_h.max(1);
+        self.pos.target_x = new_x;
+        self.pos.target_y = new_y;
+        if nw == self.logical_w
+            && nh == self.logical_h
+            && new_x == self.pos.active_x
+            && new_y == self.pos.active_y
+        {
+            return;
+        }
+        self.logical_w = nw;
+        self.logical_h = nh;
+        self.pos.active_x = new_x;
+        self.pos.active_y = new_y;
+        self.needs_redraw = true;
+        if !self.handle.is_null() {
+            unsafe {
+                crate::macos::gg_macos_window_set_rect(
+                    self.handle,
+                    self.pos.active_x,
+                    self.pos.active_y,
+                    self.logical_w,
+                    self.logical_h,
+                );
+            }
+        }
+    }
+
+    pub fn commit_pending_move(&mut self) {
+        if self.pos.active_x == self.pos.target_x && self.pos.active_y == self.pos.target_y {
+            return;
+        }
+        self.pos.active_x = self.pos.target_x;
+        self.pos.active_y = self.pos.target_y;
+        if !self.handle.is_null() {
+            unsafe {
+                crate::macos::gg_macos_window_set_rect(
+                    self.handle,
+                    self.pos.active_x,
+                    self.pos.active_y,
+                    self.logical_w,
+                    self.logical_h,
+                );
+            }
+        }
+    }
+
+    pub fn render_with<F>(
+        &mut self,
+        _shm: &RenderShm,
+        _qh: &QueueHandle<AppState>,
+        scale: i32,
+        draw_fn: F,
+    ) where
+        F: FnOnce(&mut Pixmap, f32),
+    {
+        if self.handle.is_null() {
+            return;
+        }
+        let scale_u = scale.max(1) as u32;
+        let phys_w = self.logical_w.max(1) * scale_u;
+        let phys_h = self.logical_h.max(1) * scale_u;
+
+        if self
+            .pixmap
+            .as_ref()
+            .map(|p| p.width() != phys_w || p.height() != phys_h)
+            .unwrap_or(true)
+        {
+            self.pixmap = Pixmap::new(phys_w, phys_h);
+        }
+        let Some(pixmap) = &mut self.pixmap else {
+            return;
+        };
+
+        draw_fn(pixmap, scale_u as f32);
+        unsafe {
+            crate::macos::gg_macos_window_present_rgba(
+                self.handle,
+                pixmap.data().as_ptr(),
+                phys_w,
+                phys_h,
+                scale.max(1),
+            );
+        }
+        self.needs_redraw = false;
+    }
+
+    pub fn set_empty_input_region_macos(&self) {
+        if !self.handle.is_null() {
+            unsafe {
+                crate::macos::gg_macos_window_set_ignores_mouse(self.handle, true);
+            }
+        }
+    }
+
+    pub fn set_full_input_region(&self) {
+        if !self.handle.is_null() {
+            unsafe {
+                crate::macos::gg_macos_window_set_ignores_mouse(self.handle, false);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for LayerWindow {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                crate::macos::gg_macos_window_destroy(self.handle);
+            }
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy)]
+enum MacPointerGrab {
+    Standard {
+        role: SurfaceRole,
+        win_id: u64,
+    },
+    TrackpadMainPad {
+        win_id: u64,
+        virt_lx: f64,
+        virt_ly: f64,
+        last_abs_global: (f64, f64),
+    },
+    ScrollStrip {
+        role: SurfaceRole,
+        win_id: u64,
+        virt_lx: f64,
+        virt_ly: f64,
+        last_abs_global: (f64, f64),
+        return_cursor: (f64, f64),
+        warped: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -564,16 +802,27 @@ pub struct AppState {
     pub config_path: std::path::PathBuf,
 
     // Wayland 全局对象
+    #[cfg(target_os = "linux")]
     pub compositor: Option<wl_compositor::WlCompositor>,
+    #[cfg(target_os = "linux")]
     pub shm: Option<wl_shm::WlShm>,
+    #[cfg(target_os = "linux")]
     pub seat: Option<wl_seat::WlSeat>,
+    #[cfg(target_os = "linux")]
     pub output: Option<wl_output::WlOutput>,
+    #[cfg(target_os = "linux")]
     pub xdg_output_mgr: Option<ZxdgOutputManagerV1>,
+    #[cfg(target_os = "linux")]
     pub xdg_output: Option<ZxdgOutputV1>,
+    #[cfg(target_os = "linux")]
     pub layer_shell: Option<ZwlrLayerShellV1>,
+    #[cfg(target_os = "linux")]
     pub vpointer_mgr: Option<ZwlrVirtualPointerManagerV1>,
+    #[cfg(target_os = "linux")]
     pub vkeyboard_mgr: Option<ZwpVirtualKeyboardManagerV1>,
+    #[cfg(target_os = "linux")]
     pub wl_touch: Option<wl_touch::WlTouch>,
+    #[cfg(target_os = "linux")]
     pub wl_pointer: Option<wl_pointer::WlPointer>,
 
     // 屏幕几何与缩放
@@ -593,10 +842,17 @@ pub struct AppState {
     settings_state: Option<SettingsState>,
 
     // 鼠标回退交互状态（便于同时支持触屏与鼠标测试）
+    #[cfg(target_os = "linux")]
     pointer_surface: Option<SurfaceRole>,
+    #[cfg(target_os = "linux")]
     pointer_lx: f64,
+    #[cfg(target_os = "linux")]
     pointer_ly: f64,
+    #[cfg(target_os = "linux")]
     pointer_left_down: bool,
+
+    #[cfg(target_os = "macos")]
+    mac_pointer_grab: Option<MacPointerGrab>,
 
     // 闲置半透明控制
     pub last_activity: Instant,
@@ -625,16 +881,27 @@ impl AppState {
             font,
             input_engine: VirtualInputEngine::new(),
             config_path,
+            #[cfg(target_os = "linux")]
             compositor: None,
+            #[cfg(target_os = "linux")]
             shm: None,
+            #[cfg(target_os = "linux")]
             seat: None,
+            #[cfg(target_os = "linux")]
             output: None,
+            #[cfg(target_os = "linux")]
             xdg_output_mgr: None,
+            #[cfg(target_os = "linux")]
             xdg_output: None,
+            #[cfg(target_os = "linux")]
             layer_shell: None,
+            #[cfg(target_os = "linux")]
             vpointer_mgr: None,
+            #[cfg(target_os = "linux")]
             vkeyboard_mgr: None,
+            #[cfg(target_os = "linux")]
             wl_touch: None,
+            #[cfg(target_os = "linux")]
             wl_pointer: None,
             output_phys_w: 3392,
             output_phys_h: 2400,
@@ -648,12 +915,67 @@ impl AppState {
             keyboard_state: None,
             agent_state: None,
             settings_state: None,
+            #[cfg(target_os = "linux")]
             pointer_surface: None,
+            #[cfg(target_os = "linux")]
             pointer_lx: 0.0,
+            #[cfg(target_os = "linux")]
             pointer_ly: 0.0,
+            #[cfg(target_os = "linux")]
             pointer_left_down: false,
+            #[cfg(target_os = "macos")]
+            mac_pointer_grab: None,
             last_activity: Instant::now(),
             is_idle_dimmed: false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_overlay_window(
+        &self,
+        role: SurfaceRole,
+        namespace: &str,
+        qh: &QueueHandle<Self>,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+    ) -> Option<LayerWindow> {
+        #[cfg(target_os = "linux")]
+        {
+            let (Some(compositor), Some(layer_shell)) = (&self.compositor, &self.layer_shell)
+            else {
+                return None;
+            };
+            Some(LayerWindow::create(
+                role,
+                namespace,
+                compositor,
+                layer_shell,
+                self.output.as_ref(),
+                qh,
+                x,
+                y,
+                w,
+                h,
+            ))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = qh;
+            Some(LayerWindow::create_macos(role, namespace, x, y, w, h))
+        }
+    }
+
+    fn set_window_empty_input(&self, win: &LayerWindow, qh: &QueueHandle<Self>) {
+        #[cfg(target_os = "linux")]
+        if let Some(compositor) = &self.compositor {
+            win.set_empty_input_region(compositor, qh);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = qh;
+            win.set_empty_input_region_macos();
         }
     }
 
@@ -665,49 +987,54 @@ impl AppState {
         // 先注册 no_anim 图层规则，消除 Hyprland 默认 ~380ms 的 layers 缓动拖影
         hypr_ensure_noanim_layer_rule();
 
-        let (Some(compositor), Some(layer_shell)) = (&self.compositor, &self.layer_shell) else {
-            eprintln!("[gesturegear] 错误: 当前合成器不支持 zwlr_layer_shell_v1");
-            self.running = false;
-            return;
-        };
+        #[cfg(target_os = "linux")]
+        {
+            if self.compositor.is_none() || self.layer_shell.is_none() {
+                eprintln!("[gesturegear] 错误: 当前合成器不支持 zwlr_layer_shell_v1");
+                self.running = false;
+                return;
+            }
 
-        // 初始化虚拟指针与虚拟键盘
-        if let Some(vp_mgr) = &self.vpointer_mgr {
-            let vp = vp_mgr.create_virtual_pointer(self.seat.as_ref(), qh, ());
-            self.input_engine.set_virtual_pointer(vp);
-        } else {
-            eprintln!("[gesturegear] 警告: 未检测到 zwlr_virtual_pointer_manager_v1，虚拟鼠标将不可用");
-        }
+            // 初始化虚拟指针与虚拟键盘
+            if let Some(vp_mgr) = &self.vpointer_mgr {
+                let vp = vp_mgr.create_virtual_pointer(self.seat.as_ref(), qh, ());
+                self.input_engine.set_virtual_pointer(vp);
+            } else {
+                eprintln!(
+                    "[gesturegear] 警告: 未检测到 zwlr_virtual_pointer_manager_v1，虚拟鼠标将不可用"
+                );
+            }
 
-        if let (Some(vk_mgr), Some(seat)) = (&self.vkeyboard_mgr, &self.seat) {
-            let vk = vk_mgr.create_virtual_keyboard(seat, qh, ());
-            self.input_engine.set_virtual_keyboard(vk);
-        } else {
-            eprintln!("[gesturegear] 警告: 未检测到 zwp_virtual_keyboard_manager_v1，快捷键发送将不可用");
+            if let (Some(vk_mgr), Some(seat)) = (&self.vkeyboard_mgr, &self.seat) {
+                let vk = vk_mgr.create_virtual_keyboard(seat, qh, ());
+                self.input_engine.set_virtual_keyboard(vk);
+            } else {
+                eprintln!(
+                    "[gesturegear] 警告: 未检测到 zwp_virtual_keyboard_manager_v1，快捷键发送将不可用"
+                );
+            }
         }
 
         let bsize = self.ball_surface_size();
         // 默认位置在屏幕内侧留足半径余量，开箱长按即可完整展开 360° 环形轮盘
         let default_x = (self.screen_w as i32 - bsize as i32 - 200).max(8);
-        let default_y = ((self.screen_h as i32) * 2 / 5).clamp(40, (self.screen_h as i32 - bsize as i32 - 12).max(40));
+        let default_y = ((self.screen_h as i32) * 2 / 5)
+            .clamp(40, (self.screen_h as i32 - bsize as i32 - 12).max(40));
 
         let (bx, by) = self.clamp_ball_pos(
             self.persist.ball_x.unwrap_or(default_x),
             self.persist.ball_y.unwrap_or(default_y),
         );
 
-        self.ball_win = Some(LayerWindow::create(
+        self.ball_win = self.create_overlay_window(
             SurfaceRole::Ball,
             "gesturegear-ball",
-            compositor,
-            layer_shell,
-            self.output.as_ref(),
             qh,
             bx,
             by,
             bsize,
             bsize,
-        ));
+        );
 
         // 记住上次打开的面板形态：启动时直接恢复，省去多次点击
         if self.config.restore_last_mode {
@@ -980,9 +1307,12 @@ impl AppState {
     }
 
     pub fn render_dirty_surfaces(&mut self, qh: &QueueHandle<Self>) {
+        #[cfg(target_os = "linux")]
         let Some(shm) = self.shm.clone() else {
             return;
         };
+        #[cfg(target_os = "macos")]
+        let shm: RenderShm = ();
         let scale = self.output_scale.max(1);
         let switch_kb_is_agent = self.resolve_default_keyboard_mode() == Some(ModeId::Agent);
 
@@ -1191,9 +1521,7 @@ impl AppState {
             self.close_radial_menu();
             return;
         }
-        let (Some(compositor), Some(layer_shell), Some(bw)) =
-            (&self.compositor, &self.layer_shell, &self.ball_win)
-        else {
+        let Some(bw) = &self.ball_win else {
             return;
         };
         let bhalf = self.ball_surface_size() as f32 * 0.5;
@@ -1210,21 +1538,20 @@ impl AppState {
             items.len(),
         );
 
-        let win = LayerWindow::create(
+        let Some(win) = self.create_overlay_window(
             SurfaceRole::Radial,
             "gesturegear-radial",
-            compositor,
-            layer_shell,
-            self.output.as_ref(),
             qh,
             layout.surf_x,
             layout.surf_y,
             layout.surf_w,
             layout.surf_h,
-        );
+        ) else {
+            return;
+        };
         if !sticky {
             // 长按按住滑动期间，触点抓取在 ball_surface 上，轮盘本身保持点击穿透即可
-            win.set_empty_input_region(compositor, qh);
+            self.set_window_empty_input(&win, qh);
         }
 
         self.radial_state = Some(RadialMenuState {
@@ -1304,6 +1631,13 @@ impl AppState {
                     target.config_key()
                 );
             }
+            return;
+        }
+        if matches!(
+            act.to_ascii_lowercase().as_str(),
+            "quit" | "exit" | "quit_app"
+        ) {
+            self.running = false;
             return;
         }
         if matches!(
@@ -1429,9 +1763,6 @@ impl AppState {
     }
 
     fn open_keyboard_window(&mut self, qh: &QueueHandle<Self>) {
-        let (Some(compositor), Some(layer_shell)) = (&self.compositor, &self.layer_shell) else {
-            return;
-        };
         let sc_count = self.config.keyboard.shortcuts.len();
         let show_mouse_switch = self.modes.contains(ModeId::Mouse);
         let show_agent_switch = self.modes.contains(ModeId::Agent);
@@ -1455,18 +1786,17 @@ impl AppState {
             _ => self.clamp_keyboard_pos(default_kx, default_ky, layout.width, layout.height),
         };
 
-        let win = LayerWindow::create(
+        let Some(win) = self.create_overlay_window(
             SurfaceRole::Keyboard,
             "gesturegear-keyboard",
-            compositor,
-            layer_shell,
-            self.output.as_ref(),
             qh,
             kx,
             ky,
             layout.width,
             layout.height,
-        );
+        ) else {
+            return;
+        };
 
         self.keyboard_state = Some(KeyboardState {
             window: win,
@@ -1530,9 +1860,6 @@ impl AppState {
     }
 
     fn open_agent_window(&mut self, qh: &QueueHandle<Self>) {
-        let (Some(compositor), Some(layer_shell)) = (&self.compositor, &self.layer_shell) else {
-            return;
-        };
         let show_kb_switch = self.modes.contains(ModeId::Keyboard);
         let show_mouse_switch = self.modes.contains(ModeId::Mouse);
         let p_count = self.config.agent.profiles.len().max(1);
@@ -1577,18 +1904,17 @@ impl AppState {
             _ => (default_ax, default_ay),
         };
 
-        let win = LayerWindow::create(
+        let Some(win) = self.create_overlay_window(
             SurfaceRole::Agent,
             "gesturegear-agent",
-            compositor,
-            layer_shell,
-            self.output.as_ref(),
             qh,
             ax,
             ay,
             layout.width,
             layout.height,
-        );
+        ) else {
+            return;
+        };
 
         self.agent_state = Some(AgentPadState {
             window: win,
@@ -1797,9 +2123,6 @@ impl AppState {
             }
             return;
         }
-        let (Some(compositor), Some(layer_shell)) = (&self.compositor, &self.layer_shell) else {
-            return;
-        };
         let scale = KeyboardLayout::clamp_scale_for_screen(
             0.82,
             self.screen_w,
@@ -1812,18 +2135,17 @@ impl AppState {
             .with_settings(false);
         let x = ((self.screen_w as i32 - layout.width as i32) / 2).max(6);
         let y = (self.screen_h as i32 - layout.height as i32 - 8).max(6);
-        let win = LayerWindow::create(
+        let Some(win) = self.create_overlay_window(
             SurfaceRole::Keyboard,
             "gesturegear-config-kb",
-            compositor,
-            layer_shell,
-            self.output.as_ref(),
             qh,
             x,
             y,
             layout.width,
             layout.height,
-        );
+        ) else {
+            return;
+        };
         self.keyboard_state = Some(KeyboardState {
             window: win,
             layout,
@@ -1931,9 +2253,6 @@ impl AppState {
     }
 
     fn open_trackpad_window(&mut self, qh: &QueueHandle<Self>) {
-        let (Some(compositor), Some(layer_shell)) = (&self.compositor, &self.layer_shell) else {
-            return;
-        };
         let default_kb = self.resolve_default_keyboard_mode();
         let show_kb_switch = default_kb.is_some();
         let init_scale = TrackpadZones::clamp_scale_for_screen(
@@ -1980,18 +2299,17 @@ impl AppState {
             _ => (default_tx, default_ty),
         };
 
-        let win = LayerWindow::create(
+        let Some(win) = self.create_overlay_window(
             SurfaceRole::Trackpad,
             "gesturegear-trackpad",
-            compositor,
-            layer_shell,
-            self.output.as_ref(),
             qh,
             tx,
             ty,
             tw,
             th,
-        );
+        ) else {
+            return;
+        };
 
         self.trackpad_state = Some(TrackpadState {
             window: win,
@@ -2065,9 +2383,6 @@ impl AppState {
             st.window.needs_redraw = true;
             return;
         }
-        let (Some(compositor), Some(layer_shell)) = (&self.compositor, &self.layer_shell) else {
-            return;
-        };
         let layout = SettingsUiLayout::compute(self.screen_w, self.screen_h);
         let sw = layout.width.round() as u32;
         let sh = layout.height.round() as u32;
@@ -2077,18 +2392,17 @@ impl AppState {
             (Some(px), Some(py)) => self.clamp_rect_pos(px, py, sw as i32, sh as i32),
             _ => self.clamp_rect_pos(default_x, default_y, sw as i32, sh as i32),
         };
-        let win = LayerWindow::create(
+        let Some(win) = self.create_overlay_window(
             SurfaceRole::Settings,
             "gesturegear-settings",
-            compositor,
-            layer_shell,
-            self.output.as_ref(),
             qh,
             sx,
             sy,
             sw,
             sh,
-        );
+        ) else {
+            return;
+        };
         self.settings_state = Some(SettingsState {
             window: win,
             layout,
@@ -2179,6 +2493,10 @@ impl AppState {
                 match pt.hit {
                     SettingsHit::CloseBtn => close = true,
                     SettingsHit::OpenAgentConfig => open_agent_config = true,
+                    SettingsHit::QuitApp => {
+                        self.running = false;
+                        return;
+                    }
                     other => hit_to_apply = Some(other),
                 }
             }
@@ -2253,6 +2571,7 @@ impl AppState {
         }
     }
 
+    #[allow(dead_code)]
     fn on_settings_touch_cancel(&mut self) {
         if let Some(st) = &mut self.settings_state {
             st.touches.clear();
@@ -3401,6 +3720,7 @@ impl AppState {
         }
     }
 
+    #[allow(dead_code)]
     fn on_keyboard_touch_cancel(&mut self) {
         if let Some(kb) = &mut self.keyboard_state {
             kb.touches.clear();
@@ -3866,6 +4186,7 @@ impl AppState {
         }
     }
 
+    #[allow(dead_code)]
     fn on_agent_touch_cancel(&mut self, conn: &Connection) {
         self.release_agent_voice(Some(conn));
         if let Some(ag) = &mut self.agent_state {
@@ -3881,6 +4202,7 @@ impl AppState {
         self.input_engine.release_all_vk_keys();
     }
 
+    #[allow(dead_code)]
     fn update_logical_screen_size(&mut self) {
         let s = self.output_scale.max(1) as u32;
         if self.output_phys_w > 0 && self.output_phys_h > 0 {
@@ -3890,7 +4212,565 @@ impl AppState {
     }
 }
 
+// ====================== macOS 事件派发实现 ======================
+
+#[cfg(target_os = "macos")]
+impl AppState {
+    fn mac_window_origin(&self, role: SurfaceRole, win_id: u64) -> Option<(i32, i32)> {
+        let win = match role {
+            SurfaceRole::Ball => self.ball_win.as_ref()?,
+            SurfaceRole::Radial => &self.radial_state.as_ref()?.window,
+            SurfaceRole::Trackpad => &self.trackpad_state.as_ref()?.window,
+            SurfaceRole::Keyboard => &self.keyboard_state.as_ref()?.window,
+            SurfaceRole::Agent => &self.agent_state.as_ref()?.window,
+            SurfaceRole::Settings => &self.settings_state.as_ref()?.window,
+        };
+        if win.win_id == win_id {
+            Some((win.pos.active_x, win.pos.active_y))
+        } else {
+            None
+        }
+    }
+
+    pub fn handle_macos_event(
+        &mut self,
+        ev: crate::macos::GgMacRawEvent,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        use crate::macos::{
+            GG_EV_EXTERNAL_MOUSE_DOWN, GG_EV_MOUSE_DOWN, GG_EV_MOUSE_DRAGGED, GG_EV_MOUSE_MOVED,
+            GG_EV_MOUSE_UP, GG_EV_RIGHT_MOUSE_DOWN, GG_EV_SCREEN_CHANGED, GG_EV_SCROLL_WHEEL,
+            GG_EV_TRAY_OPEN_AGENT_CONFIG, GG_EV_TRAY_OPEN_SETTINGS, GG_EV_TRAY_RESET_POS,
+            GG_EV_TRAY_TOGGLE_PANEL,
+        };
+
+        match ev.kind {
+            GG_EV_TRAY_TOGGLE_PANEL => {
+                self.close_radial_menu();
+                self.handle_ball_tap(qh);
+            }
+            GG_EV_TRAY_OPEN_SETTINGS => {
+                self.close_radial_menu();
+                self.open_settings_window(qh);
+            }
+            GG_EV_TRAY_OPEN_AGENT_CONFIG => {
+                self.close_radial_menu();
+                self.close_settings_window();
+                self.switch_to_mode(ModeId::Agent, qh);
+                self.open_agent_config_ui(qh);
+            }
+            GG_EV_TRAY_RESET_POS => {
+                self.close_radial_menu();
+                let last_mode = self.persist.last_mode;
+                let profile_idx = self.persist.agent_profile_idx;
+                self.persist = PersistentState {
+                    last_mode,
+                    agent_profile_idx: profile_idx,
+                    ..PersistentState::default()
+                };
+                self.persist.save();
+
+                let bsize = self.ball_surface_size();
+                let default_x = (self.screen_w as i32 - bsize as i32 - 200).max(8);
+                let default_y = ((self.screen_h as i32) * 2 / 5)
+                    .clamp(40, (self.screen_h as i32 - bsize as i32 - 12).max(40));
+                let (bx, by) = self.clamp_ball_pos(default_x, default_y);
+                if let Some(bw) = &mut self.ball_win {
+                    bw.request_move(bx, by, conn, qh);
+                    bw.needs_redraw = true;
+                }
+                let cur = self.modes.current();
+                if cur != ModeId::Ball {
+                    self.switch_to_mode(ModeId::Ball, qh);
+                    self.switch_to_mode(cur, qh);
+                }
+                if self.settings_state.is_some() {
+                    self.close_settings_window();
+                    self.open_settings_window(qh);
+                }
+            }
+            GG_EV_EXTERNAL_MOUSE_DOWN => {
+                if !self.input_engine.drag_locked && self.mac_pointer_grab.is_none() {
+                    self.input_engine.set_external_target(ev.global_x, ev.global_y);
+                }
+                if self.radial_state.as_ref().map(|r| r.sticky).unwrap_or(false) {
+                    self.close_radial_menu();
+                }
+            }
+            GG_EV_SCREEN_CHANGED => {
+                let sw = ev.width.max(320);
+                let sh = ev.height.max(240);
+                let sc = ev.scale.max(1);
+                self.screen_w = sw;
+                self.screen_h = sh;
+                self.output_scale = sc;
+                self.output_phys_w = sw * (sc as u32);
+                self.output_phys_h = sh * (sc as u32);
+
+                if let Some(bw) = &self.ball_win {
+                    let (bx, by) = self.clamp_ball_pos(bw.pos.target_x, bw.pos.target_y);
+                    if let Some(bw_mut) = &mut self.ball_win {
+                        bw_mut.request_move(bx, by, conn, qh);
+                        bw_mut.needs_redraw = true;
+                    }
+                }
+                if let Some(rs) = &mut self.radial_state {
+                    rs.window.needs_redraw = true;
+                }
+                if let Some(tp) = &self.trackpad_state {
+                    let (tx, ty) = self.clamp_rect_pos(
+                        tp.window.pos.target_x,
+                        tp.window.pos.target_y,
+                        tp.window.logical_w as i32,
+                        tp.window.logical_h as i32,
+                    );
+                    if let Some(tp_mut) = &mut self.trackpad_state {
+                        tp_mut.window.request_move(tx, ty, conn, qh);
+                        tp_mut.window.needs_redraw = true;
+                    }
+                }
+                if let Some(kb) = &self.keyboard_state {
+                    let (kx, ky) = self.clamp_keyboard_pos(
+                        kb.window.pos.target_x,
+                        kb.window.pos.target_y,
+                        kb.window.logical_w,
+                        kb.window.logical_h,
+                    );
+                    if let Some(kb_mut) = &mut self.keyboard_state {
+                        kb_mut.window.request_move(kx, ky, conn, qh);
+                        kb_mut.window.needs_redraw = true;
+                    }
+                }
+                if let Some(ag) = &self.agent_state {
+                    let (ax, ay) = self.clamp_keyboard_pos(
+                        ag.window.pos.target_x,
+                        ag.window.pos.target_y,
+                        ag.window.logical_w,
+                        ag.window.logical_h,
+                    );
+                    if let Some(ag_mut) = &mut self.agent_state {
+                        ag_mut.window.request_move(ax, ay, conn, qh);
+                        ag_mut.window.needs_redraw = true;
+                    }
+                }
+                if let Some(st) = &self.settings_state {
+                    let (sx, sy) = self.clamp_rect_pos(
+                        st.window.pos.target_x,
+                        st.window.pos.target_y,
+                        st.window.logical_w as i32,
+                        st.window.logical_h as i32,
+                    );
+                    if let Some(st_mut) = &mut self.settings_state {
+                        st_mut.window.request_move(sx, sy, conn, qh);
+                        st_mut.window.needs_redraw = true;
+                    }
+                }
+            }
+            GG_EV_RIGHT_MOUSE_DOWN => {
+                let Some(role) = SurfaceRole::from_u32(ev.role) else {
+                    return;
+                };
+                if self.mac_window_origin(role, ev.win_id).is_none() {
+                    return;
+                }
+                match role {
+                    SurfaceRole::Ball => {
+                        self.touch_activity();
+                        if self.radial_state.is_some() {
+                            self.close_radial_menu();
+                            self.ball_gesture = BallGesture::Idle;
+                        } else {
+                            self.ball_gesture = BallGesture::Idle;
+                            self.open_radial_menu(qh, true);
+                        }
+                    }
+                    SurfaceRole::Radial => {
+                        self.close_radial_menu();
+                    }
+                    _ => {}
+                }
+            }
+            GG_EV_MOUSE_MOVED => {
+                let Some(role) = SurfaceRole::from_u32(ev.role) else {
+                    return;
+                };
+                if role == SurfaceRole::Radial {
+                    if let Some(rs) = &mut self.radial_state {
+                        if rs.sticky && rs.window.win_id == ev.win_id {
+                            let lx = (ev.global_x - rs.window.pos.active_x as f64) as f32;
+                            let ly = (ev.global_y - rs.window.pos.active_y as f64) as f32;
+                            let next = match rs.layout.hit_test_local(lx, ly, false) {
+                                RadialHit::Sector(idx) => Some(idx),
+                                RadialHit::Center | RadialHit::Outside => None,
+                            };
+                            if rs.active_sector != next {
+                                rs.active_sector = next;
+                                rs.window.needs_redraw = true;
+                            }
+                        }
+                    }
+                }
+            }
+            GG_EV_SCROLL_WHEEL => {
+                let Some(role) = SurfaceRole::from_u32(ev.role) else {
+                    return;
+                };
+                if self.mac_window_origin(role, ev.win_id).is_none() {
+                    return;
+                }
+                let phase_ended = (ev.flags & 1) != 0;
+                match role {
+                    SurfaceRole::Agent => {
+                        let mut cfg_scrolled = false;
+                        let mut discrete_keys: Vec<u32> = Vec::new();
+                        let mut do_wheel = false;
+                        if let Some(ag) = &mut self.agent_state {
+                            if let Some(cu) = &mut ag.config_ui {
+                                let item_count = cu
+                                    .selected_zone(&self.config.agent)
+                                    .map(|z| z.items.len())
+                                    .unwrap_or(0);
+                                if ev.delta_y < -1.5 && item_count > 1 {
+                                    cu.list_scroll = (cu.list_scroll + 1).min(item_count - 1);
+                                    ag.window.needs_redraw = true;
+                                } else if ev.delta_y > 1.5 {
+                                    cu.list_scroll = cu.list_scroll.saturating_sub(1);
+                                    ag.window.needs_redraw = true;
+                                }
+                                cfg_scrolled = true;
+                            } else {
+                                match ag.layout.scroll_mode {
+                                    ScrollStripMode::Wheel => {
+                                        do_wheel = true;
+                                    }
+                                    ScrollStripMode::UpDown => {
+                                        ag.scroll_detent_acc += -ev.delta_y;
+                                        let step_px = 18.0;
+                                        while ag.scroll_detent_acc >= step_px {
+                                            ag.scroll_detent_acc -= step_px;
+                                            discrete_keys.push(KEY_DOWN);
+                                        }
+                                        while ag.scroll_detent_acc <= -step_px {
+                                            ag.scroll_detent_acc += step_px;
+                                            discrete_keys.push(KEY_UP);
+                                        }
+                                    }
+                                    ScrollStripMode::Page => {
+                                        ag.scroll_detent_acc += -ev.delta_y;
+                                        let step_px = 34.0;
+                                        while ag.scroll_detent_acc >= step_px {
+                                            ag.scroll_detent_acc -= step_px;
+                                            discrete_keys.push(KEY_PAGEDOWN);
+                                        }
+                                        while ag.scroll_detent_acc <= -step_px {
+                                            ag.scroll_detent_acc += step_px;
+                                            discrete_keys.push(KEY_PAGEUP);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !cfg_scrolled {
+                            if do_wheel && (ev.delta_x.abs() > 0.05 || ev.delta_y.abs() > 0.05) {
+                                let ret = (ev.global_x, ev.global_y);
+                                self.input_engine.warp_to_target();
+                                self.input_engine.scroll(-ev.delta_x * 0.5, -ev.delta_y * 0.5);
+                                self.input_engine.warp_to(ret.0, ret.1);
+                            }
+                            if phase_ended {
+                                self.input_engine.scroll_stop();
+                            }
+                            for kc in discrete_keys {
+                                self.input_engine.send_key_chord(conn, 0, kc);
+                            }
+                        }
+                    }
+                    SurfaceRole::Trackpad => {
+                        if ev.delta_x.abs() > 0.05 || ev.delta_y.abs() > 0.05 {
+                            let ret = (ev.global_x, ev.global_y);
+                            self.input_engine.warp_to_target();
+                            self.input_engine.scroll(-ev.delta_x * 0.5, -ev.delta_y * 0.5);
+                            self.input_engine.warp_to(ret.0, ret.1);
+                        }
+                        if phase_ended {
+                            self.input_engine.scroll_stop();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            GG_EV_MOUSE_DOWN => {
+                let Some(role) = SurfaceRole::from_u32(ev.role) else {
+                    return;
+                };
+                let Some((wx, wy)) = self.mac_window_origin(role, ev.win_id) else {
+                    return;
+                };
+                let lx = ev.global_x - wx as f64;
+                let ly = ev.global_y - wy as f64;
+                let is_abs_touch = (ev.flags & 1) != 0;
+
+                match role {
+                    SurfaceRole::Ball => {
+                        self.mac_pointer_grab = Some(MacPointerGrab::Standard {
+                            role,
+                            win_id: ev.win_id,
+                        });
+                        self.on_ball_press(None, lx, ly);
+                    }
+                    SurfaceRole::Radial => {
+                        self.on_radial_tap(lx, ly, conn, qh);
+                    }
+                    SurfaceRole::Trackpad => {
+                        let hit = self
+                            .trackpad_state
+                            .as_ref()
+                            .map(|tp| tp.zones.hit_test(lx, ly))
+                            .unwrap_or(TrackpadHit::Background);
+                        match hit {
+                            TrackpadHit::MainPad => {
+                                self.input_engine.warp_to_target();
+                                if !is_abs_touch {
+                                    self.input_engine.set_mouse_dissociated(true);
+                                }
+                                self.mac_pointer_grab = Some(MacPointerGrab::TrackpadMainPad {
+                                    win_id: ev.win_id,
+                                    virt_lx: lx,
+                                    virt_ly: ly,
+                                    last_abs_global: (ev.global_x, ev.global_y),
+                                });
+                            }
+                            TrackpadHit::ScrollStrip => {
+                                let ret = (ev.global_x, ev.global_y);
+                                self.input_engine.warp_to_target();
+                                if !is_abs_touch {
+                                    self.input_engine.set_mouse_dissociated(true);
+                                }
+                                self.mac_pointer_grab = Some(MacPointerGrab::ScrollStrip {
+                                    role,
+                                    win_id: ev.win_id,
+                                    virt_lx: lx,
+                                    virt_ly: ly,
+                                    last_abs_global: ret,
+                                    return_cursor: ret,
+                                    warped: true,
+                                });
+                            }
+                            _ => {
+                                self.mac_pointer_grab = Some(MacPointerGrab::Standard {
+                                    role,
+                                    win_id: ev.win_id,
+                                });
+                            }
+                        }
+                        self.on_trackpad_touch_down(-100, lx, ly, conn, qh);
+                    }
+                    SurfaceRole::Keyboard => {
+                        self.mac_pointer_grab = Some(MacPointerGrab::Standard {
+                            role,
+                            win_id: ev.win_id,
+                        });
+                        self.on_keyboard_touch_down(-100, lx, ly, conn, qh);
+                    }
+                    SurfaceRole::Agent => {
+                        let is_wheel_strip = self
+                            .agent_state
+                            .as_ref()
+                            .map(|ag| {
+                                ag.config_ui.is_none()
+                                    && ag.layout.hit_test(lx, ly) == AgentHit::ScrollStrip
+                                    && ag.layout.scroll_mode == ScrollStripMode::Wheel
+                            })
+                            .unwrap_or(false);
+                        if is_wheel_strip {
+                            let ret = (ev.global_x, ev.global_y);
+                            self.input_engine.warp_to_target();
+                            if !is_abs_touch {
+                                self.input_engine.set_mouse_dissociated(true);
+                            }
+                            self.mac_pointer_grab = Some(MacPointerGrab::ScrollStrip {
+                                role,
+                                win_id: ev.win_id,
+                                virt_lx: lx,
+                                virt_ly: ly,
+                                last_abs_global: ret,
+                                return_cursor: ret,
+                                warped: true,
+                            });
+                        } else {
+                            self.mac_pointer_grab = Some(MacPointerGrab::Standard {
+                                role,
+                                win_id: ev.win_id,
+                            });
+                        }
+                        self.on_agent_touch_down(-100, lx, ly, conn, qh);
+                    }
+                    SurfaceRole::Settings => {
+                        self.mac_pointer_grab = Some(MacPointerGrab::Standard {
+                            role,
+                            win_id: ev.win_id,
+                        });
+                        self.on_settings_touch_down(-100, lx, ly);
+                    }
+                }
+            }
+            GG_EV_MOUSE_DRAGGED => {
+                let is_abs_touch = (ev.flags & 1) != 0;
+                match self.mac_pointer_grab {
+                    Some(MacPointerGrab::Standard { role, win_id }) => {
+                        let Some((wx, wy)) = self.mac_window_origin(role, win_id) else {
+                            return;
+                        };
+                        let lx = ev.global_x - wx as f64;
+                        let ly = ev.global_y - wy as f64;
+                        match role {
+                            SurfaceRole::Ball => self.on_ball_motion(None, lx, ly, conn, qh),
+                            SurfaceRole::Trackpad => {
+                                self.on_trackpad_touch_motion(-100, lx, ly, conn, qh)
+                            }
+                            SurfaceRole::Keyboard => {
+                                self.on_keyboard_touch_motion(-100, lx, ly, conn, qh)
+                            }
+                            SurfaceRole::Agent => {
+                                self.on_agent_touch_motion(-100, lx, ly, conn, qh)
+                            }
+                            SurfaceRole::Settings => {
+                                self.on_settings_touch_motion(-100, lx, ly, conn, qh)
+                            }
+                            SurfaceRole::Radial => {}
+                        }
+                    }
+                    Some(MacPointerGrab::TrackpadMainPad {
+                        win_id,
+                        mut virt_lx,
+                        mut virt_ly,
+                        mut last_abs_global,
+                    }) => {
+                        if self.mac_window_origin(SurfaceRole::Trackpad, win_id).is_none() {
+                            return;
+                        }
+                        let (raw_dx, raw_dy) = if is_abs_touch {
+                            let d = (
+                                ev.global_x - last_abs_global.0,
+                                ev.global_y - last_abs_global.1,
+                            );
+                            last_abs_global = (ev.global_x, ev.global_y);
+                            d
+                        } else {
+                            (ev.delta_x, ev.delta_y)
+                        };
+                        virt_lx += raw_dx;
+                        virt_ly += raw_dy;
+                        self.mac_pointer_grab = Some(MacPointerGrab::TrackpadMainPad {
+                            win_id,
+                            virt_lx,
+                            virt_ly,
+                            last_abs_global,
+                        });
+                        self.on_trackpad_touch_motion(-100, virt_lx, virt_ly, conn, qh);
+                        // 将触点光晕钳制在主触控矩形内部，避免长距离滑动时光点溢出边框
+                        if let Some(tp) = &mut self.trackpad_state {
+                            if let Some((ix, iy)) = tp.touch_indicator {
+                                let pr = tp.zones.pad_rect;
+                                let cx = (ix as f64)
+                                    .clamp(pr.0 + 6.0, pr.0 + pr.2 - 6.0)
+                                    as f32;
+                                let cy = (iy as f64)
+                                    .clamp(pr.1 + 6.0, pr.1 + pr.3 - 6.0)
+                                    as f32;
+                                tp.touch_indicator = Some((cx, cy));
+                            }
+                        }
+                    }
+                    Some(MacPointerGrab::ScrollStrip {
+                        role,
+                        win_id,
+                        virt_lx,
+                        mut virt_ly,
+                        mut last_abs_global,
+                        return_cursor,
+                        warped,
+                    }) => {
+                        if self.mac_window_origin(role, win_id).is_none() {
+                            return;
+                        }
+                        let raw_dy = if is_abs_touch {
+                            let dy = ev.global_y - last_abs_global.1;
+                            last_abs_global = (ev.global_x, ev.global_y);
+                            if warped {
+                                self.input_engine.warp_to_target();
+                            }
+                            dy
+                        } else {
+                            ev.delta_y
+                        };
+                        virt_ly += raw_dy;
+                        self.mac_pointer_grab = Some(MacPointerGrab::ScrollStrip {
+                            role,
+                            win_id,
+                            virt_lx,
+                            virt_ly,
+                            last_abs_global,
+                            return_cursor,
+                            warped,
+                        });
+                        match role {
+                            SurfaceRole::Trackpad => {
+                                self.on_trackpad_touch_motion(-100, virt_lx, virt_ly, conn, qh);
+                            }
+                            SurfaceRole::Agent => {
+                                self.on_agent_touch_motion(-100, virt_lx, virt_ly, conn, qh);
+                            }
+                            _ => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+            GG_EV_MOUSE_UP => {
+                let grab = self.mac_pointer_grab.take();
+                self.input_engine.set_mouse_dissociated(false);
+                match grab {
+                    Some(MacPointerGrab::Standard { role, .. }) => match role {
+                        SurfaceRole::Ball => self.on_ball_release(None, conn, qh),
+                        SurfaceRole::Trackpad => self.on_trackpad_touch_up(-100, qh),
+                        SurfaceRole::Keyboard => self.on_keyboard_touch_up(-100, qh),
+                        SurfaceRole::Agent => self.on_agent_touch_up(-100, conn, qh),
+                        SurfaceRole::Settings => self.on_settings_touch_up(-100, qh),
+                        SurfaceRole::Radial => {}
+                    },
+                    Some(MacPointerGrab::TrackpadMainPad { .. }) => {
+                        self.on_trackpad_touch_up(-100, qh);
+                    }
+                    Some(MacPointerGrab::ScrollStrip {
+                        role,
+                        return_cursor,
+                        warped,
+                        ..
+                    }) => {
+                        match role {
+                            SurfaceRole::Trackpad => self.on_trackpad_touch_up(-100, qh),
+                            SurfaceRole::Agent => self.on_agent_touch_up(-100, conn, qh),
+                            _ => {}
+                        }
+                        if warped {
+                            self.input_engine.warp_to(return_cursor.0, return_cursor.1);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 // ====================== Wayland Dispatch 实现 ======================
+
+#[cfg(target_os = "linux")]
+mod wayland_dispatch {
+use super::*;
 
 impl Dispatch<wl_registry::WlRegistry, ()> for AppState {
     fn event(
@@ -4680,6 +5560,8 @@ impl Dispatch<ZwpVirtualKeyboardV1, ()> for AppState {
     ) {
     }
 }
+
+} // mod wayland_dispatch
 
 #[cfg(test)]
 mod tests {
