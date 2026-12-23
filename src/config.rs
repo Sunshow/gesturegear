@@ -1,5 +1,6 @@
 use crate::modes::ModeId;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -212,10 +213,13 @@ pub struct RadialConfig {
     pub outer_radius: f32,
     /// 轮盘内死区半径（逻辑像素，手指在此范围内松手则保持菜单展开等待点选）
     pub inner_radius: f32,
-    /// 轮盘主菜单项（action = "modes" 会展开二级工作模式选择，action = "mode:keyboard" 可直接直达）
+    /// 轮盘主菜单项（action = "layouts" 会展开二级布局选择，action = "layout:agent+keyboard" 可一键直达多面板平铺布局）
     pub items: Vec<RadialItemConfig>,
-    /// 二级「模式」菜单的可选配置；留空时自动列出 modes 中所有已启用的非 ball 形态
-    #[serde(default)]
+    /// 二级「布局」菜单的可选自定义配置；留空时自动生成单面板 + 多面板平铺组合预设
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layout_items: Vec<RadialItemConfig>,
+    /// 旧版二级「模式」菜单配置（向后兼容：当 layout_items 为空时自动回退读取）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mode_items: Vec<RadialItemConfig>,
 }
 
@@ -288,7 +292,47 @@ pub struct ResolvedPalette {
     pub accent: RgbaColor,
 }
 
-/// 持久化位置与缩放状态 (~/.local/state/gesturegear/state.toml)
+/// 单个面板在某套布局下的持久化坐标与缩放倍率
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PanelPlacement {
+    pub x: i32,
+    pub y: i32,
+    pub scale: f32,
+}
+
+/// 单套布局（如 "agent"、"agent+keyboard"、"mouse+agent+keyboard"）独立记忆的各面板位置与缩放
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedLayoutGeometry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trackpad: Option<PanelPlacement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyboard: Option<PanelPlacement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<PanelPlacement>,
+}
+
+impl SavedLayoutGeometry {
+    pub fn get(&self, mode: ModeId) -> Option<PanelPlacement> {
+        match mode {
+            ModeId::Mouse => self.trackpad,
+            ModeId::Keyboard => self.keyboard,
+            ModeId::Agent => self.agent,
+            ModeId::Ball => None,
+        }
+    }
+
+    pub fn set(&mut self, mode: ModeId, placement: PanelPlacement) {
+        match mode {
+            ModeId::Mouse => self.trackpad = Some(placement),
+            ModeId::Keyboard => self.keyboard = Some(placement),
+            ModeId::Agent => self.agent = Some(placement),
+            ModeId::Ball => {}
+        }
+    }
+}
+
+/// 持久化位置、缩放与多面板布局记忆状态 (~/.local/state/gesturegear/state.toml)
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistentState {
@@ -307,8 +351,16 @@ pub struct PersistentState {
     /// 统一设置面板位置
     pub settings_x: Option<i32>,
     pub settings_y: Option<i32>,
-    /// 上次打开的非悬浮球形态（启动时恢复与单击悬浮球直达）
+    /// 旧版单形态记忆字段（向后兼容自动迁移到 last_layout）
     pub last_mode: Option<ModeId>,
+    /// 上次打开的布局标识（如 "agent+keyboard"、"agent" 或自定义布局名）
+    pub last_layout: Option<String>,
+    /// 上次打开的面板集合（用于快速恢复多面板组合）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_panels: Vec<ModeId>,
+    /// 每套布局独立记忆的各面板位置与缩放
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub layouts: BTreeMap<String, SavedLayoutGeometry>,
 }
 
 impl Default for AppConfig {
@@ -818,10 +870,15 @@ impl Default for RadialConfig {
                     action: "undo".into(),
                 },
                 RadialItemConfig {
-                    label: "模式".into(),
-                    action: "modes".into(),
+                    label: "布局".into(),
+                    action: "layouts".into(),
+                },
+                RadialItemConfig {
+                    label: "设置".into(),
+                    action: "settings".into(),
                 },
             ],
+            layout_items: Vec::new(),
             mode_items: Vec::new(),
         }
     }
@@ -856,7 +913,7 @@ impl AppConfig {
     pub fn load_or_create(custom: Option<&str>) -> Self {
         const CONFIG_HEADER: &str = "# GestureGear 配置文件\n\
             # modes 可选: \"ball\", \"mouse\", \"keyboard\", \"agent\"\n\
-            # 动作支持: submit:<文本>(注入并回车), draft:<文本>(仅注入不回车), voice(语音输入), seq:<动作1>;<动作2>, mode:<mouse|keyboard|agent>, modes(二级模式菜单), settings(统一设置), copy, paste, cut, select_all, right_click, middle_click, undo, redo, save, find, new_tab, close_tab, close_window, key:CTRL+C, exec:命令\n\n";
+            # 动作支持: submit:<文本>(注入并回车), draft:<文本>(仅注入不回车), voice(语音输入), seq:<动作1>;<动作2>, layouts(二级布局菜单), layout:<mouse|keyboard|agent|agent+keyboard|all>, settings(统一设置), copy, paste, cut, select_all, right_click, middle_click, undo, redo, save, find, new_tab, close_tab, close_window, key:CTRL+C, exec:命令\n\n";
 
         let path = Self::config_path(custom);
         if path.exists() {
@@ -904,17 +961,35 @@ impl AppConfig {
                                 migrated = true;
                             }
                         }
-                        // 旧版本轮盘配置：自动补充「模式」二级选择扇区（可直达触控板 / 87键 / Agent）
-                        let has_mode_entry = cfg.radial.items.iter().any(|i| {
-                            let a = i.action.trim();
-                            a.eq_ignore_ascii_case("modes")
-                                || a.eq_ignore_ascii_case("switch_mode")
-                                || a.to_ascii_lowercase().starts_with("mode:")
+                        // 旧版轮盘「模式」(modes) 自动平滑升级为「布局」(layouts)，支持多面板同屏平铺与布局记忆
+                        for item in &mut cfg.radial.items {
+                            let act_lower = item.action.trim().to_ascii_lowercase();
+                            if matches!(act_lower.as_str(), "modes" | "switch_mode" | "mode_menu") {
+                                item.action = "layouts".into();
+                                if item.label.trim() == "模式" {
+                                    item.label = "布局".into();
+                                }
+                                migrated = true;
+                            }
+                        }
+                        let has_layout_entry = cfg.radial.items.iter().any(|i| {
+                            let a = i.action.trim().to_ascii_lowercase();
+                            matches!(
+                                a.as_str(),
+                                "layouts"
+                                    | "layout"
+                                    | "layout_menu"
+                                    | "layout_picker"
+                                    | "switch_layout"
+                                    | "modes"
+                                    | "switch_mode"
+                            ) || a.starts_with("layout:")
+                                || a.starts_with("mode:")
                         });
-                        if !has_mode_entry {
+                        if !has_layout_entry {
                             cfg.radial.items.push(RadialItemConfig {
-                                label: "模式".into(),
-                                action: "modes".into(),
+                                label: "布局".into(),
+                                action: "layouts".into(),
                             });
                             migrated = true;
                         }
@@ -1020,7 +1095,7 @@ impl AppConfig {
     pub fn save_to_path(&self, path: &std::path::Path) -> std::io::Result<()> {
         const CONFIG_HEADER: &str = "# GestureGear 配置文件\n\
             # modes 可选: \"ball\", \"mouse\", \"keyboard\", \"agent\"\n\
-            # 动作支持: submit:<文本>(注入并回车), draft:<文本>(仅注入不回车), voice(语音输入), seq:<动作1>;<动作2>, mode:<mouse|keyboard|agent>, modes(二级模式菜单), settings(统一设置), copy, paste, cut, select_all, right_click, middle_click, undo, redo, save, find, new_tab, close_tab, close_window, key:CTRL+C, exec:命令\n\n";
+            # 动作支持: submit:<文本>(注入并回车), draft:<文本>(仅注入不回车), voice(语音输入), seq:<动作1>;<动作2>, layouts(二级布局菜单), layout:<mouse|keyboard|agent|agent+keyboard|all>, settings(统一设置), copy, paste, cut, select_all, right_click, middle_click, undo, redo, save, find, new_tab, close_tab, close_window, key:CTRL+C, exec:命令\n\n";
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -1119,11 +1194,71 @@ impl PersistentState {
     pub fn load() -> Self {
         let path = Self::state_path();
         if let Ok(raw) = fs::read_to_string(path) {
-            if let Ok(st) = toml::from_str::<PersistentState>(&raw) {
+            if let Ok(mut st) = toml::from_str::<PersistentState>(&raw) {
+                st.migrate_legacy();
                 return st;
             }
         }
         Self::default()
+    }
+
+    /// 将旧版单面板坐标/缩放与 last_mode 平滑迁移至多布局独立记忆表
+    pub fn migrate_legacy(&mut self) {
+        if !self.layouts.contains_key("mouse") {
+            if let (Some(x), Some(y)) = (self.trackpad_x, self.trackpad_y) {
+                self.layouts.insert(
+                    "mouse".into(),
+                    SavedLayoutGeometry {
+                        trackpad: Some(PanelPlacement {
+                            x,
+                            y,
+                            scale: self.trackpad_scale.unwrap_or(1.0),
+                        }),
+                        ..SavedLayoutGeometry::default()
+                    },
+                );
+            }
+        }
+        if !self.layouts.contains_key("keyboard") {
+            if let (Some(x), Some(y)) = (self.keyboard_x, self.keyboard_y) {
+                self.layouts.insert(
+                    "keyboard".into(),
+                    SavedLayoutGeometry {
+                        keyboard: Some(PanelPlacement {
+                            x,
+                            y,
+                            scale: self.keyboard_scale.unwrap_or(1.0),
+                        }),
+                        ..SavedLayoutGeometry::default()
+                    },
+                );
+            }
+        }
+        if !self.layouts.contains_key("agent") {
+            if let (Some(x), Some(y)) = (self.agent_x, self.agent_y) {
+                self.layouts.insert(
+                    "agent".into(),
+                    SavedLayoutGeometry {
+                        agent: Some(PanelPlacement {
+                            x,
+                            y,
+                            scale: self.agent_scale.unwrap_or(1.0),
+                        }),
+                        ..SavedLayoutGeometry::default()
+                    },
+                );
+            }
+        }
+        if self.last_layout.is_none() {
+            if let Some(m) = self.last_mode {
+                if m != ModeId::Ball {
+                    self.last_layout = Some(m.config_key().to_string());
+                    if self.last_panels.is_empty() {
+                        self.last_panels = vec![m];
+                    }
+                }
+            }
+        }
     }
 
     pub fn save(&self) {

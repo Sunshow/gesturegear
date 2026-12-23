@@ -55,7 +55,8 @@ impl ModeId {
         }
     }
 
-    /// 轮盘二级模式菜单中的默认展示名称
+    /// 轮盘二级菜单中的单面板默认展示名称
+    #[allow(dead_code)]
     pub fn radial_label(self) -> &'static str {
         match self {
             ModeId::Ball => "悬浮球",
@@ -64,6 +65,164 @@ impl ModeId {
             ModeId::Agent => "Agent",
         }
     }
+}
+
+/// 将面板集合去重并规范化排序（不含 Ball；固定顺序：Mouse -> Agent -> Keyboard）
+pub fn canonical_panels(panels: &[ModeId]) -> Vec<ModeId> {
+    let mut out = Vec::with_capacity(3);
+    for target in [ModeId::Mouse, ModeId::Agent, ModeId::Keyboard] {
+        if panels.contains(&target) && target.is_implemented() {
+            out.push(target);
+        }
+    }
+    out
+}
+
+/// 根据面板集合生成稳定的标准布局键（用于 state.toml 独立记忆每套组合的各面板位置与缩放）
+pub fn canonical_layout_key(panels: &[ModeId]) -> String {
+    let canon = canonical_panels(panels);
+    if canon.is_empty() {
+        return "ball".to_string();
+    }
+    canon
+        .iter()
+        .map(|m| m.config_key())
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// 标准面板组合的默认中文展示名
+pub fn default_layout_label(panels: &[ModeId]) -> &'static str {
+    let canon = canonical_panels(panels);
+    match canon.as_slice() {
+        [] => "悬浮球",
+        [ModeId::Mouse] => "触控板",
+        [ModeId::Keyboard] => "87键",
+        [ModeId::Agent] => "Agent",
+        [ModeId::Agent, ModeId::Keyboard] => "Agent+87",
+        [ModeId::Mouse, ModeId::Agent] => "触控+Agent",
+        [ModeId::Mouse, ModeId::Keyboard] => "触控+87",
+        [ModeId::Mouse, ModeId::Agent, ModeId::Keyboard] => "全展开",
+        _ => "自定义布局",
+    }
+}
+
+/// 轮盘与配置动作解析出的目标布局指令
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayoutAction {
+    /// 收起所有面板回到悬浮球态
+    Collapse,
+    /// 展开/切换到指定布局（key 为记忆标识，panels 为需同时平铺显示的面板列表）
+    Apply {
+        key: String,
+        panels: Vec<ModeId>,
+    },
+}
+
+/// 解析面板列表表达式，例如 "agent+keyboard"、"87+agent"、"trackpad+agent"、"all"
+pub fn parse_panel_list_expr(expr: &str) -> Option<Vec<ModeId>> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "ball" | "none" | "collapse" | "close") {
+        return Some(Vec::new());
+    }
+    if matches!(lower.as_str(), "all" | "full" | "all_panels" | "three") {
+        return Some(vec![ModeId::Mouse, ModeId::Agent, ModeId::Keyboard]);
+    }
+
+    let mut parsed = Vec::new();
+    for part in trimmed.split(['+', ',']) {
+        let tok = part.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let m = ModeId::from_config_key(tok)?;
+        if m != ModeId::Ball {
+            parsed.push(m);
+        }
+    }
+    Some(canonical_panels(&parsed))
+}
+
+/// 解析 `layout:<spec>` 或向后兼容的 `mode:<spec>` 动作：
+/// - `layout:agent+keyboard` / `layout:agent+87` -> key="agent+keyboard", panels=[Agent, Keyboard]
+/// - `layout:all` -> key="mouse+agent+keyboard", panels=[Mouse, Agent, Keyboard]
+/// - `layout:my_setup=agent+87` -> 自定义命名布局 key="my_setup", panels=[Agent, Keyboard]
+/// - `mode:keyboard` -> key="keyboard", panels=[Keyboard]
+/// - `layout:ball` / `mode:ball` -> Collapse
+pub fn parse_layout_action(action: &str) -> Option<LayoutAction> {
+    let trimmed = action.trim();
+    let (is_layout_prefix, body) = if let Some(rest) = trimmed.strip_prefix("layout:") {
+        (true, rest.trim())
+    } else if let Some(rest) = trimmed.strip_prefix("mode:") {
+        (false, rest.trim())
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(idx) = lower.strip_prefix("layout:").map(|_| 7) {
+            (true, trimmed[idx..].trim())
+        } else if let Some(idx) = lower.strip_prefix("mode:").map(|_| 5) {
+            (false, trimmed[idx..].trim())
+        } else {
+            return None;
+        }
+    };
+
+    if body.is_empty() {
+        return None;
+    }
+
+    if is_layout_prefix {
+        if let Some((custom_name, panel_expr)) = body.split_once('=') {
+            let clean_name = custom_name.trim().to_ascii_lowercase();
+            if clean_name.is_empty() {
+                return None;
+            }
+            let panels = parse_panel_list_expr(panel_expr)?;
+            if panels.is_empty() {
+                return Some(LayoutAction::Collapse);
+            }
+            return Some(LayoutAction::Apply {
+                key: clean_name,
+                panels,
+            });
+        }
+    }
+
+    let panels = parse_panel_list_expr(body)?;
+    if panels.is_empty() {
+        Some(LayoutAction::Collapse)
+    } else {
+        Some(LayoutAction::Apply {
+            key: canonical_layout_key(&panels),
+            panels,
+        })
+    }
+}
+
+/// 根据当前启用的 modes 生成轮盘「布局」二级菜单的默认预设（单面板 + 组合平铺预设）
+pub fn default_layout_presets(enabled_modes: &[ModeId]) -> Vec<(String, String)> {
+    let candidates: &[&[ModeId]] = &[
+        &[ModeId::Mouse],
+        &[ModeId::Keyboard],
+        &[ModeId::Agent],
+        &[ModeId::Agent, ModeId::Keyboard],
+        &[ModeId::Mouse, ModeId::Agent],
+        &[ModeId::Mouse, ModeId::Keyboard],
+        &[ModeId::Mouse, ModeId::Agent, ModeId::Keyboard],
+    ];
+
+    let mut items = Vec::new();
+    for &combo in candidates {
+        if combo.iter().all(|m| enabled_modes.contains(m)) {
+            let label = default_layout_label(combo).to_string();
+            let action = format!("layout:{}", canonical_layout_key(combo));
+            items.push((label, action));
+        }
+    }
+    items
 }
 
 /// 形态循环状态机
@@ -109,6 +268,7 @@ impl ModeCycle {
     }
 
     /// 点击悬浮球：切换到下一个已启用形态
+    #[allow(dead_code)]
     pub fn advance(&mut self) -> ModeId {
         self.current_idx = (self.current_idx + 1) % self.modes.len();
         self.current()
@@ -169,5 +329,55 @@ mod tests {
         assert_eq!(ModeId::Ball.display_name(), "悬浮球");
         assert_eq!(ModeId::Mouse.display_name(), "鼠标");
         assert_eq!(ModeId::Keyboard.display_name(), "键盘");
+        assert_eq!(ModeId::Ball.radial_label(), "悬浮球");
+    }
+
+    #[test]
+    fn layout_actions_canonicalize_combos_aliases_and_custom_names() {
+        assert_eq!(
+            parse_layout_action("layout:87+agent"),
+            Some(LayoutAction::Apply {
+                key: "agent+keyboard".into(),
+                panels: vec![ModeId::Agent, ModeId::Keyboard],
+            })
+        );
+        assert_eq!(
+            parse_layout_action("layout:all"),
+            Some(LayoutAction::Apply {
+                key: "mouse+agent+keyboard".into(),
+                panels: vec![ModeId::Mouse, ModeId::Agent, ModeId::Keyboard],
+            })
+        );
+        assert_eq!(
+            parse_layout_action("layout:desk_left=trackpad+87"),
+            Some(LayoutAction::Apply {
+                key: "desk_left".into(),
+                panels: vec![ModeId::Mouse, ModeId::Keyboard],
+            })
+        );
+        assert_eq!(
+            parse_layout_action("mode:keyboard"),
+            Some(LayoutAction::Apply {
+                key: "keyboard".into(),
+                panels: vec![ModeId::Keyboard],
+            })
+        );
+        assert_eq!(
+            parse_layout_action("layout:ball"),
+            Some(LayoutAction::Collapse)
+        );
+
+        let presets = default_layout_presets(&[
+            ModeId::Ball,
+            ModeId::Mouse,
+            ModeId::Keyboard,
+            ModeId::Agent,
+        ]);
+        assert_eq!(presets.len(), 7);
+        assert_eq!(presets[3], ("Agent+87".into(), "layout:agent+keyboard".into()));
+        assert_eq!(
+            presets[6],
+            ("全展开".into(), "layout:mouse+agent+keyboard".into())
+        );
     }
 }

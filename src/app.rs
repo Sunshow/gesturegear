@@ -38,13 +38,18 @@ type Connection = crate::macos::PlatformConn;
 #[cfg(target_os = "macos")]
 type QueueHandle<T> = crate::macos::PlatformQh<T>;
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 type RenderShm = wl_shm::WlShm;
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
 type RenderShm = ();
 
 use crate::action::{execute_action, press_voice_key, release_voice_key};
-use crate::agent_pad::{AgentHit, AgentPadLayout, ScrollStripMode};
-use crate::config::{AppConfig, PersistentState, RadialItemConfig, ResolvedPalette};
+use crate::agent_pad::{AgentHit, AgentPadLayout, ScrollStripMode, AGENT_MIN_SCALE};
+use crate::config::{
+    AppConfig, PanelPlacement, PersistentState, RadialItemConfig, ResolvedPalette,
+    SavedLayoutGeometry,
+};
 use crate::config_ui::{
     apply_config_hit, ConfigHit, ConfigUiLayout, ConfigUiState, TextOp, SAVED_FLASH,
 };
@@ -52,14 +57,17 @@ use crate::input::{
     hypr_ensure_noanim_layer_rule, VirtualInputEngine, BTN_LEFT, BTN_RIGHT, KEY_BACKSPACE,
     KEY_DOWN, KEY_ENTER, KEY_PAGEDOWN, KEY_PAGEUP, KEY_SPACE, KEY_TAB, KEY_UP,
 };
-use crate::keyboard::{KeyKind, KeyboardHit, KeyboardLayout, ModifierBank, KEYS_87};
-use crate::modes::{ModeCycle, ModeId};
+use crate::keyboard::{KeyKind, KeyboardHit, KeyboardLayout, ModifierBank, KB_MIN_SCALE, KEYS_87};
+use crate::modes::{
+    canonical_layout_key, canonical_panels, default_layout_presets, parse_layout_action,
+    parse_panel_list_expr, LayoutAction, ModeCycle, ModeId,
+};
 #[cfg(target_os = "linux")]
 use crate::render::copy_pixmap_to_argb8888;
 use crate::render::{
     draw_agent_config, draw_agent_pad, draw_ball, draw_keyboard, draw_radial_menu, draw_settings,
     draw_trackpad, FontRenderer, RadialHit, RadialLayout, SettingsHit, SettingsUiLayout,
-    TrackpadHit, TrackpadZones,
+    TrackpadHit, TrackpadZones, TRACKPAD_MIN_SCALE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -668,6 +676,7 @@ struct RadialMenuState {
     layout: RadialLayout,
     items: Vec<RadialItemConfig>,
     active_sector: Option<usize>,
+    checked_sector: Option<usize>,
     sticky: bool,
 }
 
@@ -796,6 +805,8 @@ pub struct AppState {
     pub palette: ResolvedPalette,
     pub persist: PersistentState,
     pub modes: ModeCycle,
+    /// 当前展开的布局记忆标识（如 "agent+keyboard"、"agent" 或自定义布局名；全部收起时为 None）
+    pub active_layout_key: Option<String>,
     pub font: FontRenderer,
     pub input_engine: VirtualInputEngine,
     /// 当前实际加载的配置文件路径（配置界面修改后写回该文件）
@@ -878,6 +889,7 @@ impl AppState {
             palette,
             persist,
             modes,
+            active_layout_key: None,
             font,
             input_engine: VirtualInputEngine::new(),
             config_path,
@@ -1036,13 +1048,73 @@ impl AppState {
             bsize,
         );
 
-        // 记住上次打开的面板形态：启动时直接恢复，省去多次点击
+        // 记住上次打开的多面板平铺布局：启动时直接恢复，省去重复展开与摆放
         if self.config.restore_last_mode {
-            if let Some(last) = self.persist.last_mode {
-                if last != ModeId::Ball && self.modes.contains(last) {
-                    self.switch_to_mode(last, qh);
-                }
+            if let Some((key, panels)) = self.resolve_saved_last_layout() {
+                self.apply_layout(&key, &panels, qh);
             }
+        }
+    }
+
+    pub fn is_aux_keyboard(&self) -> bool {
+        self.keyboard_state
+            .as_ref()
+            .map(|kb| kb.aux_config_input)
+            .unwrap_or(false)
+    }
+
+    pub fn is_agent_config_editing(&self) -> bool {
+        self.agent_state
+            .as_ref()
+            .and_then(|ag| ag.config_ui.as_ref())
+            .and_then(|cu| cu.editing.as_ref())
+            .is_some()
+    }
+
+    pub fn is_panel_open(&self, mode: ModeId) -> bool {
+        match mode {
+            ModeId::Mouse => self.trackpad_state.is_some(),
+            ModeId::Keyboard => self
+                .keyboard_state
+                .as_ref()
+                .map(|kb| !kb.aux_config_input)
+                .unwrap_or(false),
+            ModeId::Agent => self.agent_state.is_some(),
+            ModeId::Ball => !self.has_any_open_panel(),
+        }
+    }
+
+    pub fn open_panels(&self) -> Vec<ModeId> {
+        let mut out = Vec::with_capacity(3);
+        for m in [ModeId::Mouse, ModeId::Agent, ModeId::Keyboard] {
+            if self.is_panel_open(m) {
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    pub fn has_any_open_panel(&self) -> bool {
+        self.is_panel_open(ModeId::Mouse)
+            || self.is_panel_open(ModeId::Keyboard)
+            || self.is_panel_open(ModeId::Agent)
+    }
+
+    fn mark_all_open_panels_dirty(&mut self) {
+        if let Some(bw) = &mut self.ball_win {
+            bw.needs_redraw = true;
+        }
+        if let Some(tp) = &mut self.trackpad_state {
+            tp.window.needs_redraw = true;
+        }
+        if let Some(kb) = &mut self.keyboard_state {
+            kb.window.needs_redraw = true;
+        }
+        if let Some(ag) = &mut self.agent_state {
+            ag.window.needs_redraw = true;
+        }
+        if let Some(st) = &mut self.settings_state {
+            st.window.needs_redraw = true;
         }
     }
 
@@ -1161,9 +1233,9 @@ impl AppState {
             }
         }
 
-        // 5. 悬浮球闲置半透明定时器（仅在收起态且未打开轮盘时变淡）
+        // 5. 悬浮球闲置半透明定时器（仅在全部面板收起态且未打开轮盘时变淡）
         if !self.is_idle_dimmed
-            && self.modes.current() == ModeId::Ball
+            && !self.has_any_open_panel()
             && self.radial_state.is_none()
             && matches!(self.ball_gesture, BallGesture::Idle)
         {
@@ -1275,7 +1347,7 @@ impl AppState {
 
         // 5. 检查悬浮球闲置半透明
         if !self.is_idle_dimmed
-            && self.modes.current() == ModeId::Ball
+            && !self.has_any_open_panel()
             && self.radial_state.is_none()
             && matches!(self.ball_gesture, BallGesture::Idle)
             && now.duration_since(self.last_activity)
@@ -1314,28 +1386,34 @@ impl AppState {
         #[cfg(target_os = "macos")]
         let shm: RenderShm = ();
         let scale = self.output_scale.max(1);
-        let switch_kb_is_agent = self.resolve_default_keyboard_mode() == Some(ModeId::Agent);
+        let mouse_open = self.is_panel_open(ModeId::Mouse);
+        let kb_open = self.is_panel_open(ModeId::Keyboard);
+        let agent_open = self.is_panel_open(ModeId::Agent);
+        let open_list = self.open_panels();
 
         if let Some(bw) = &mut self.ball_win {
             if bw.needs_redraw && bw.configured {
                 let pressed = !matches!(self.ball_gesture, BallGesture::Idle)
                     || self.radial_state.is_some();
-                let opacity = if self.is_idle_dimmed && !pressed {
+                let opacity = if self.is_idle_dimmed && !pressed && open_list.is_empty() {
                     self.config.idle_opacity.clamp(0.15, 1.0)
                 } else {
                     1.0
                 };
                 let diameter = self.config.ball_diameter as f32;
-                let mode = self.modes.current();
-                let status_active = match mode {
-                    ModeId::Mouse => self.input_engine.drag_locked,
-                    ModeId::Keyboard => self
-                        .keyboard_state
-                        .as_ref()
-                        .map(|kb| kb.modifiers.has_any_active())
-                        .unwrap_or(false),
-                    ModeId::Ball | ModeId::Agent => false,
+                let multi_panel = open_list.len() >= 2;
+                let mode = if open_list.len() == 1 {
+                    open_list[0]
+                } else {
+                    ModeId::Ball
                 };
+                let status_active = (mouse_open && self.input_engine.drag_locked)
+                    || (kb_open
+                        && self
+                            .keyboard_state
+                            .as_ref()
+                            .map(|kb| kb.modifiers.has_any_active())
+                            .unwrap_or(false));
                 let palette = self.palette;
                 let font = &self.font;
                 bw.render_with(&shm, qh, scale, |pixmap, s| {
@@ -1344,6 +1422,7 @@ impl AppState {
                         s,
                         diameter,
                         mode,
+                        multi_panel,
                         pressed,
                         status_active,
                         opacity,
@@ -1359,17 +1438,20 @@ impl AppState {
                 let layout = rs.layout.clone();
                 let items = rs.items.clone();
                 let active = rs.active_sector;
+                let checked = rs.checked_sector;
                 let sticky = rs.sticky;
                 let palette = self.palette;
                 let font = &self.font;
                 rs.window.render_with(&shm, qh, scale, |pixmap, s| {
-                    draw_radial_menu(pixmap, s, &layout, &items, active, sticky, &palette, font);
+                    draw_radial_menu(
+                        pixmap, s, &layout, &items, active, checked, sticky, &palette, font,
+                    );
                 });
             }
         }
 
         if let Some(tp) = &mut self.trackpad_state {
-            if tp.window.needs_redraw && tp.window.configured {
+            if tp.window.needs_redraw && tp.window.configured && !tp.window.configure_inflight {
                 let zones = tp.zones;
                 let left_held = self.input_engine.left_pressed;
                 let drag_locked = self.input_engine.drag_locked;
@@ -1388,7 +1470,8 @@ impl AppState {
                         right_flash,
                         indicator,
                         resizing,
-                        switch_kb_is_agent,
+                        kb_open,
+                        agent_open,
                         &palette,
                         font,
                     );
@@ -1423,6 +1506,8 @@ impl AppState {
                         flashing,
                         &modifiers,
                         resizing,
+                        mouse_open,
+                        agent_open,
                         &palette,
                         font,
                     );
@@ -1451,6 +1536,8 @@ impl AppState {
                             &agent_cfg,
                             &cu,
                             voice_flash,
+                            kb_open,
+                            mouse_open,
                             &palette,
                             font,
                         );
@@ -1474,6 +1561,8 @@ impl AppState {
                             voice_flash,
                             scroll_ind,
                             resizing,
+                            kb_open,
+                            mouse_open,
                             &palette,
                             font,
                         );
@@ -1485,7 +1574,6 @@ impl AppState {
         if let Some(st) = &mut self.settings_state {
             if st.window.needs_redraw && st.window.configured {
                 let layout = st.layout.clone();
-                let default_keyboard = self.config.default_keyboard.clone();
                 let restore_last = self.config.restore_last_mode;
                 let tap_mode = self.config.ball_tap_mode.clone();
                 let palette = self.palette;
@@ -1495,7 +1583,9 @@ impl AppState {
                         pixmap,
                         s,
                         &layout,
-                        &default_keyboard,
+                        mouse_open,
+                        kb_open,
+                        agent_open,
                         restore_last,
                         &tap_mode,
                         &palette,
@@ -1508,7 +1598,7 @@ impl AppState {
 
     fn open_radial_menu(&mut self, qh: &QueueHandle<Self>, sticky: bool) {
         let items = self.config.radial.items.clone();
-        self.open_radial_menu_with_items(qh, sticky, items);
+        self.open_radial_menu_with_items(qh, sticky, items, None, self.config.radial.outer_radius);
     }
 
     fn open_radial_menu_with_items(
@@ -1516,6 +1606,8 @@ impl AppState {
         qh: &QueueHandle<Self>,
         sticky: bool,
         items: Vec<RadialItemConfig>,
+        checked_sector: Option<usize>,
+        outer_radius: f32,
     ) {
         if items.is_empty() {
             self.close_radial_menu();
@@ -1534,7 +1626,7 @@ impl AppState {
             self.screen_w,
             self.screen_h,
             self.config.radial.inner_radius,
-            self.config.radial.outer_radius,
+            outer_radius,
             items.len(),
         );
 
@@ -1559,6 +1651,7 @@ impl AppState {
             layout,
             items,
             active_sector: None,
+            checked_sector,
             sticky,
         });
         if let Some(bw_mut) = &mut self.ball_win {
@@ -1566,48 +1659,90 @@ impl AppState {
         }
     }
 
-    /// 构建二级「工作模式」选择菜单：优先使用 radial.mode_items 自定义配置，
-    /// 留空则自动列出 modes 中已启用的所有非悬浮球形态。
-    fn build_mode_picker_items(&self) -> Vec<RadialItemConfig> {
+    /// 构建二级「选择布局」菜单：优先使用 radial.layout_items（或向后兼容的 radial.mode_items），
+    /// 留空则自动生成单面板 + 多面板同屏平铺预设（如 Agent+87、触控+Agent、触控+87、全展开）。
+    pub fn build_layout_picker_items(&self) -> Vec<RadialItemConfig> {
+        let configured_source = if !self.config.radial.layout_items.is_empty() {
+            &self.config.radial.layout_items
+        } else {
+            &self.config.radial.mode_items
+        };
+
         let mut items = Vec::new();
-        for item in &self.config.radial.mode_items {
-            let Some(mode) = Self::parse_mode_action(&item.action) else {
-                continue;
-            };
-            if mode != ModeId::Ball && self.modes.contains(mode) {
-                items.push(item.clone());
+        for item in configured_source {
+            match parse_layout_action(&item.action) {
+                Some(LayoutAction::Apply { panels, .. }) => {
+                    if !panels.is_empty() && panels.iter().all(|m| self.modes.contains(*m)) {
+                        items.push(item.clone());
+                    }
+                }
+                Some(LayoutAction::Collapse) => {
+                    items.push(item.clone());
+                }
+                None => {}
             }
         }
+
         if items.is_empty() {
-            for &mode in self.modes.enabled_modes() {
-                if mode == ModeId::Ball {
-                    continue;
-                }
-                items.push(RadialItemConfig {
-                    label: mode.radial_label().into(),
-                    action: format!("mode:{}", mode.config_key()),
-                });
+            for (label, action) in default_layout_presets(self.modes.enabled_modes()) {
+                items.push(RadialItemConfig { label, action });
             }
         }
         items
     }
 
-    fn open_mode_picker(&mut self, qh: &QueueHandle<Self>) {
-        let items = self.build_mode_picker_items();
-        self.open_radial_menu_with_items(qh, true, items);
+    fn compute_checked_layout_sector(&self, items: &[RadialItemConfig]) -> Option<usize> {
+        if !self.has_any_open_panel() {
+            return items.iter().position(|it| {
+                matches!(parse_layout_action(&it.action), Some(LayoutAction::Collapse))
+            });
+        }
+        let open = self.open_panels();
+        let cur_key = self
+            .active_layout_key
+            .clone()
+            .unwrap_or_else(|| canonical_layout_key(&open));
+
+        if let Some(idx) = items.iter().position(|it| {
+            matches!(
+                parse_layout_action(&it.action),
+                Some(LayoutAction::Apply { key, .. }) if key == cur_key
+            )
+        }) {
+            return Some(idx);
+        }
+
+        items.iter().position(|it| {
+            matches!(
+                parse_layout_action(&it.action),
+                Some(LayoutAction::Apply { panels, .. }) if panels == open
+            )
+        })
     }
 
-    fn parse_mode_action(action: &str) -> Option<ModeId> {
-        action
-            .trim()
-            .strip_prefix("mode:")
-            .and_then(ModeId::from_config_key)
+    fn open_layout_picker(&mut self, qh: &QueueHandle<Self>) {
+        let items = self.build_layout_picker_items();
+        let checked = self.compute_checked_layout_sector(&items);
+        let outer_r = if items.len() >= 7 {
+            self.config.radial.outer_radius.max(154.0)
+        } else {
+            self.config.radial.outer_radius
+        };
+        self.open_radial_menu_with_items(qh, true, items, checked, outer_r);
     }
 
-    fn is_mode_picker_action(action: &str) -> bool {
+    fn is_layout_picker_action(action: &str) -> bool {
         matches!(
             action.trim().to_ascii_lowercase().as_str(),
-            "modes" | "switch_mode" | "mode_menu" | "mode_picker"
+            "layouts"
+                | "layout"
+                | "layout_menu"
+                | "layout_picker"
+                | "switch_layout"
+                | "modes"
+                | "switch_mode"
+                | "mode_menu"
+                | "mode_picker"
         )
     }
 
@@ -1618,18 +1753,29 @@ impl AppState {
         qh: &QueueHandle<Self>,
     ) {
         let act = action.trim();
-        if Self::is_mode_picker_action(act) {
-            self.open_mode_picker(qh);
+        if Self::is_layout_picker_action(act) {
+            self.open_layout_picker(qh);
             return;
         }
-        if let Some(target) = Self::parse_mode_action(act) {
-            if target == ModeId::Ball || self.modes.contains(target) {
-                self.switch_to_mode(target, qh);
-            } else {
-                eprintln!(
-                    "[gesturegear] 模式 {} 未在 modes 中启用，已忽略",
-                    target.config_key()
-                );
+        if let Some(layout_act) = parse_layout_action(act) {
+            match layout_act {
+                LayoutAction::Collapse => {
+                    self.collapse_all_panels();
+                }
+                LayoutAction::Apply { key, panels } => {
+                    let enabled: Vec<ModeId> = panels
+                        .into_iter()
+                        .filter(|m| self.modes.contains(*m))
+                        .collect();
+                    if enabled.is_empty() {
+                        eprintln!(
+                            "[gesturegear] 布局 {} 中的面板未在 modes 中启用，已忽略",
+                            key
+                        );
+                    } else {
+                        self.apply_layout(&key, &enabled, qh);
+                    }
+                }
             }
             return;
         }
@@ -1659,117 +1805,942 @@ impl AppState {
         }
     }
 
-    fn apply_mode_transition(&mut self, prev: ModeId, next: ModeId, qh: &QueueHandle<Self>) {
-        if prev == next {
-            return;
-        }
-        // 记忆最近打开的非悬浮球形态（写入 state.toml，重启后自动恢复）
-        if next != ModeId::Ball && self.persist.last_mode != Some(next) {
-            self.persist.last_mode = Some(next);
-            self.persist.save();
-        }
-        match prev {
+    pub fn measure_panel_size(&self, mode: ModeId, desired_scale: f32) -> (f32, u32, u32) {
+        match mode {
             ModeId::Mouse => {
-                self.trackpad_state = None;
-                self.input_engine.on_leave_mouse_mode();
+                let show_kb = self.modes.contains(ModeId::Keyboard);
+                let show_ag = self.modes.contains(ModeId::Agent);
+                let s = TrackpadZones::clamp_scale_for_screen(
+                    &self.config.trackpad,
+                    desired_scale,
+                    self.screen_w,
+                    self.screen_h,
+                );
+                let z = TrackpadZones::compute_with_switches(
+                    &self.config.trackpad,
+                    s,
+                    show_kb,
+                    show_ag,
+                );
+                (s, z.width.round() as u32, z.height.round() as u32)
             }
             ModeId::Keyboard => {
-                self.keyboard_state = None;
-                self.input_engine.on_leave_keyboard_mode();
+                let sc_count = self.config.keyboard.shortcuts.len();
+                let show_mouse = self.modes.contains(ModeId::Mouse);
+                let show_ag = self.modes.contains(ModeId::Agent);
+                let s = KeyboardLayout::clamp_scale_for_screen(
+                    desired_scale,
+                    self.screen_w,
+                    self.screen_h,
+                    sc_count,
+                    show_mouse,
+                );
+                let l = KeyboardLayout::compute(s, sc_count, show_mouse)
+                    .with_agent_switch(show_ag)
+                    .with_settings(true);
+                (s, l.width, l.height)
             }
             ModeId::Agent => {
-                self.release_agent_voice(None);
-                self.agent_state = None;
-                self.keyboard_state = None;
+                let show_kb = self.modes.contains(ModeId::Keyboard);
+                let show_mouse = self.modes.contains(ModeId::Mouse);
+                let p_count = self.config.agent.profiles.len().max(1);
+                let pidx = self.persist.agent_profile_idx.unwrap_or(0).min(p_count - 1);
+                let s = AgentPadLayout::clamp_scale_for_screen(
+                    &self.config.agent,
+                    desired_scale,
+                    self.screen_w,
+                    self.screen_h,
+                );
+                let l = AgentPadLayout::compute(
+                    &self.config.agent,
+                    s,
+                    pidx,
+                    show_kb,
+                    show_mouse,
+                );
+                (s, l.width, l.height)
+            }
+            ModeId::Ball => (1.0, 0, 0),
+        }
+    }
+
+    fn configured_base_scale(&self, mode: ModeId) -> f32 {
+        match mode {
+            ModeId::Mouse => self.config.trackpad.scale,
+            ModeId::Keyboard => self.config.keyboard.scale,
+            ModeId::Agent => self.config.agent.scale,
+            ModeId::Ball => 1.0,
+        }
+    }
+
+    fn min_panel_scale(mode: ModeId) -> f32 {
+        match mode {
+            ModeId::Mouse => TRACKPAD_MIN_SCALE,
+            ModeId::Keyboard => KB_MIN_SCALE,
+            ModeId::Agent => AGENT_MIN_SCALE,
+            ModeId::Ball => 1.0,
+        }
+    }
+
+    fn single_panel_near_ball_pos(&self, w: u32, h: u32, fallback_rx: i32, fallback_by: i32) -> (i32, i32) {
+        if let Some(bw) = &self.ball_win {
+            let bx = bw.pos.active_x;
+            let by = bw.pos.active_y;
+            let bsize = self.ball_surface_size() as i32;
+            let px = if bx > (self.screen_w as i32) / 2 {
+                bx - w as i32 - 14
+            } else {
+                bx + bsize + 14
+            };
+            let py = by - (h as i32) / 3;
+            self.clamp_rect_pos(px, py, w as i32, h as i32)
+        } else {
+            self.clamp_rect_pos(
+                (self.screen_w as i32 - w as i32 - fallback_rx).max(6),
+                (self.screen_h as i32 - h as i32 - fallback_by).max(6),
+                w as i32,
+                h as i32,
+            )
+        }
+    }
+
+    fn try_fit_single_row(
+        &self,
+        row: &[ModeId],
+        min_factor: f32,
+        gap: i32,
+        margin_bottom: i32,
+    ) -> Option<SavedLayoutGeometry> {
+        let avail_w = self.screen_w.saturating_sub(20).max(180);
+        let avail_h = self.screen_h.saturating_sub(10 + margin_bottom as u32).max(140);
+        let gaps = (row.len().saturating_sub(1) as u32) * (gap as u32);
+
+        let mut factor = 1.0f32;
+        for _ in 0..6 {
+            let mut sum_w = 0u32;
+            let mut max_h = 0u32;
+            let mut any_can_shrink = false;
+            for &m in row {
+                let (s, w, h) = self.measure_panel_size(m, self.configured_base_scale(m) * factor);
+                sum_w += w;
+                max_h = max_h.max(h);
+                if s > Self::min_panel_scale(m) + 0.004 {
+                    any_can_shrink = true;
+                }
+            }
+            let full_w = sum_w + gaps;
+            if (full_w <= avail_w && max_h <= avail_h) || !any_can_shrink {
+                break;
+            }
+            let rw = (avail_w.saturating_sub(gaps).max(1) as f32) / (sum_w.max(1) as f32);
+            let rh = (avail_h.max(1) as f32) / (max_h.max(1) as f32);
+            let step = rw.min(rh);
+            if step >= 0.999 {
+                break;
+            }
+            factor *= step * 0.99;
+        }
+
+        if factor < min_factor {
+            return None;
+        }
+
+        let mut measured = Vec::with_capacity(row.len());
+        let mut sum_w = 0u32;
+        let mut max_h = 0u32;
+        for &m in row {
+            let (s, w, h) = self.measure_panel_size(m, self.configured_base_scale(m) * factor);
+            sum_w += w;
+            max_h = max_h.max(h);
+            measured.push((m, s, w, h));
+        }
+        let full_w = sum_w + gaps;
+        if full_w > self.screen_w.saturating_sub(12) || max_h > self.screen_h.saturating_sub(12) {
+            return None;
+        }
+
+        let mut cur_x = ((self.screen_w as i32 - full_w as i32) / 2).max(6);
+        let bottom_y = (self.screen_h as i32 - margin_bottom)
+            .max(6 + max_h as i32)
+            .min(self.screen_h as i32 - 6);
+
+        let mut geom = SavedLayoutGeometry::default();
+        for (m, s, w, h) in measured {
+            let y = (bottom_y - h as i32).max(6);
+            geom.set(m, PanelPlacement { x: cur_x, y, scale: s });
+            cur_x += w as i32 + gap;
+        }
+        Some(geom)
+    }
+
+    fn try_fit_two_rows(
+        &self,
+        top_row: &[ModeId],
+        bot_row: &[ModeId],
+        gap: i32,
+        margin_bottom: i32,
+    ) -> Option<(f32, SavedLayoutGeometry)> {
+        let avail_w = self.screen_w.saturating_sub(20).max(180);
+        let avail_h = self.screen_h.saturating_sub(10 + margin_bottom as u32).max(160);
+        let top_gaps = (top_row.len().saturating_sub(1) as u32) * (gap as u32);
+        let bot_gaps = (bot_row.len().saturating_sub(1) as u32) * (gap as u32);
+
+        let mut factor = 1.0f32;
+        for _ in 0..6 {
+            let mut top_sum_w = 0u32;
+            let mut top_max_h = 0u32;
+            let mut bot_sum_w = 0u32;
+            let mut bot_max_h = 0u32;
+            let mut any_can_shrink = false;
+
+            for &m in top_row {
+                let (s, w, h) = self.measure_panel_size(m, self.configured_base_scale(m) * factor);
+                top_sum_w += w;
+                top_max_h = top_max_h.max(h);
+                if s > Self::min_panel_scale(m) + 0.004 {
+                    any_can_shrink = true;
+                }
+            }
+            for &m in bot_row {
+                let (s, w, h) = self.measure_panel_size(m, self.configured_base_scale(m) * factor);
+                bot_sum_w += w;
+                bot_max_h = bot_max_h.max(h);
+                if s > Self::min_panel_scale(m) + 0.004 {
+                    any_can_shrink = true;
+                }
+            }
+
+            let top_full_w = top_sum_w + top_gaps;
+            let bot_full_w = bot_sum_w + bot_gaps;
+            let need_w = top_full_w.max(bot_full_w);
+            let need_h = top_max_h + (gap as u32) + bot_max_h;
+
+            if (need_w <= avail_w && need_h <= avail_h) || !any_can_shrink {
+                break;
+            }
+            let rw_top = if top_full_w > avail_w {
+                (avail_w.saturating_sub(top_gaps).max(1) as f32) / (top_sum_w.max(1) as f32)
+            } else {
+                1.0
+            };
+            let rw_bot = if bot_full_w > avail_w {
+                (avail_w.saturating_sub(bot_gaps).max(1) as f32) / (bot_sum_w.max(1) as f32)
+            } else {
+                1.0
+            };
+            let rh = if need_h > avail_h {
+                (avail_h.saturating_sub(gap as u32).max(1) as f32)
+                    / ((top_max_h + bot_max_h).max(1) as f32)
+            } else {
+                1.0
+            };
+            let step = rw_top.min(rw_bot).min(rh);
+            if step >= 0.999 {
+                break;
+            }
+            factor *= step * 0.99;
+        }
+
+        let mut top_measured = Vec::with_capacity(top_row.len());
+        let mut top_sum_w = 0u32;
+        let mut top_max_h = 0u32;
+        for &m in top_row {
+            let (s, w, h) = self.measure_panel_size(m, self.configured_base_scale(m) * factor);
+            top_sum_w += w;
+            top_max_h = top_max_h.max(h);
+            top_measured.push((m, s, w, h));
+        }
+        let mut bot_measured = Vec::with_capacity(bot_row.len());
+        let mut bot_sum_w = 0u32;
+        let mut bot_max_h = 0u32;
+        for &m in bot_row {
+            let (s, w, h) = self.measure_panel_size(m, self.configured_base_scale(m) * factor);
+            bot_sum_w += w;
+            bot_max_h = bot_max_h.max(h);
+            bot_measured.push((m, s, w, h));
+        }
+
+        let top_full_w = top_sum_w + top_gaps;
+        let bot_full_w = bot_sum_w + bot_gaps;
+        let need_w = top_full_w.max(bot_full_w);
+        let need_h = top_max_h + (gap as u32) + bot_max_h;
+
+        if need_w > self.screen_w.saturating_sub(12) || need_h > self.screen_h.saturating_sub(12) {
+            return None;
+        }
+
+        let bot_start_x = ((self.screen_w as i32 - bot_full_w as i32) / 2).max(6);
+        let bottom_y = (self.screen_h as i32 - margin_bottom)
+            .max(6 + need_h as i32)
+            .min(self.screen_h as i32 - 6);
+        let bot_top_y = bottom_y - bot_max_h as i32;
+        let top_bottom_y = bot_top_y - gap;
+
+        let ball_on_right = self
+            .ball_win
+            .as_ref()
+            .map(|bw| bw.pos.active_x > (self.screen_w as i32) / 2)
+            .unwrap_or(true);
+        let raw_top_x = if top_row.len() == 1 && bot_row.len() >= 2 && top_full_w < bot_full_w {
+            if ball_on_right {
+                bot_start_x
+            } else {
+                bot_start_x + bot_full_w as i32 - top_full_w as i32
+            }
+        } else {
+            (self.screen_w as i32 - top_full_w as i32) / 2
+        };
+        let max_top_x = (self.screen_w as i32 - top_full_w as i32 - 6).max(6);
+        let mut cur_top_x = raw_top_x.clamp(6, max_top_x);
+
+        let mut geom = SavedLayoutGeometry::default();
+        for (m, s, w, h) in top_measured {
+            let y = (top_bottom_y - h as i32).max(6);
+            geom.set(
+                m,
+                PanelPlacement {
+                    x: cur_top_x,
+                    y,
+                    scale: s,
+                },
+            );
+            cur_top_x += w as i32 + gap;
+        }
+
+        let mut cur_bot_x = bot_start_x;
+        for (m, s, w, h) in bot_measured {
+            let y = (bottom_y - h as i32).max(6);
+            geom.set(
+                m,
+                PanelPlacement {
+                    x: cur_bot_x,
+                    y,
+                    scale: s,
+                },
+            );
+            cur_bot_x += w as i32 + gap;
+        }
+
+        Some((factor, geom))
+    }
+
+    fn fit_vertical_stack(&self, stack: &[ModeId], gap: i32, margin_bottom: i32) -> SavedLayoutGeometry {
+        let avail_w = self.screen_w.saturating_sub(20).max(180);
+        let avail_h = self.screen_h.saturating_sub(12 + margin_bottom as u32).max(160);
+        let total_gaps = (stack.len().saturating_sub(1) as u32) * (gap as u32);
+
+        let mut factor = 1.0f32;
+        for _ in 0..6 {
+            let mut max_w = 0u32;
+            let mut sum_h = 0u32;
+            let mut any_can_shrink = false;
+            for &m in stack {
+                let (s, w, h) = self.measure_panel_size(m, self.configured_base_scale(m) * factor);
+                max_w = max_w.max(w);
+                sum_h += h;
+                if s > Self::min_panel_scale(m) + 0.004 {
+                    any_can_shrink = true;
+                }
+            }
+            let full_h = sum_h + total_gaps;
+            if (max_w <= avail_w && full_h <= avail_h) || !any_can_shrink {
+                break;
+            }
+            let rw = (avail_w as f32) / (max_w.max(1) as f32);
+            let rh = (avail_h.saturating_sub(total_gaps).max(1) as f32) / (sum_h.max(1) as f32);
+            let step = rw.min(rh);
+            if step >= 0.999 {
+                break;
+            }
+            factor *= step * 0.99;
+        }
+
+        let mut measured = Vec::with_capacity(stack.len());
+        let mut sum_h = 0u32;
+        for &m in stack {
+            let (s, w, h) = self.measure_panel_size(m, self.configured_base_scale(m) * factor);
+            sum_h += h;
+            measured.push((m, s, w, h));
+        }
+        let full_h = sum_h + total_gaps;
+        let mut cur_y = (self.screen_h as i32 - margin_bottom - full_h as i32).max(6);
+
+        let mut geom = SavedLayoutGeometry::default();
+        for (m, s, w, h) in measured {
+            let x = ((self.screen_w as i32 - w as i32) / 2).max(6);
+            let (cx, cy) = self.clamp_rect_pos(x, cur_y, w as i32, h as i32);
+            geom.set(m, PanelPlacement { x: cx, y: cy, scale: s });
+            cur_y = cy + h as i32 + gap;
+        }
+        geom
+    }
+
+    /// 为任意单面板或多面板组合生成首次打开时的零重叠自动平铺布局
+    pub fn compute_default_layout_geometry(&self, panels: &[ModeId]) -> SavedLayoutGeometry {
+        let canon = canonical_panels(panels);
+        let gap = 12i32;
+        let margin_bottom = 18i32;
+        let mut geom = SavedLayoutGeometry::default();
+
+        match canon.as_slice() {
+            [] => geom,
+            [ModeId::Mouse] => {
+                let (s, tw, th) = self.measure_panel_size(ModeId::Mouse, self.config.trackpad.scale);
+                let (tx, ty) = self.single_panel_near_ball_pos(tw, th, 90, 80);
+                geom.set(
+                    ModeId::Mouse,
+                    PanelPlacement {
+                        x: tx,
+                        y: ty,
+                        scale: s,
+                    },
+                );
+                geom
+            }
+            [ModeId::Keyboard] => {
+                let (s, kw, kh) =
+                    self.measure_panel_size(ModeId::Keyboard, self.config.keyboard.scale);
+                let kx = ((self.screen_w as i32 - kw as i32) / 2).max(6);
+                let ky = (self.screen_h as i32 - kh as i32 - 26).max(6);
+                let (cx, cy) = self.clamp_keyboard_pos(kx, ky, kw, kh);
+                geom.set(
+                    ModeId::Keyboard,
+                    PanelPlacement {
+                        x: cx,
+                        y: cy,
+                        scale: s,
+                    },
+                );
+                geom
+            }
+            [ModeId::Agent] => {
+                let (s, aw, ah) = self.measure_panel_size(ModeId::Agent, self.config.agent.scale);
+                let (ax, ay) = self.single_panel_near_ball_pos(aw, ah, 60, 50);
+                geom.set(
+                    ModeId::Agent,
+                    PanelPlacement {
+                        x: ax,
+                        y: ay,
+                        scale: s,
+                    },
+                );
+                geom
+            }
+            [ModeId::Agent, ModeId::Keyboard] => {
+                if let Some(row_geom) = self.try_fit_single_row(
+                    &[ModeId::Agent, ModeId::Keyboard],
+                    0.72,
+                    gap,
+                    margin_bottom,
+                ) {
+                    return row_geom;
+                }
+                if let Some((_, two_geom)) = self.try_fit_two_rows(
+                    &[ModeId::Agent],
+                    &[ModeId::Keyboard],
+                    gap,
+                    margin_bottom,
+                ) {
+                    return two_geom;
+                }
+                self.fit_vertical_stack(&[ModeId::Agent, ModeId::Keyboard], gap, margin_bottom)
+            }
+            [ModeId::Mouse, ModeId::Keyboard] => {
+                if let Some(row_geom) = self.try_fit_single_row(
+                    &[ModeId::Keyboard, ModeId::Mouse],
+                    0.72,
+                    gap,
+                    margin_bottom,
+                ) {
+                    return row_geom;
+                }
+                if let Some((_, two_geom)) = self.try_fit_two_rows(
+                    &[ModeId::Mouse],
+                    &[ModeId::Keyboard],
+                    gap,
+                    margin_bottom,
+                ) {
+                    return two_geom;
+                }
+                self.fit_vertical_stack(&[ModeId::Mouse, ModeId::Keyboard], gap, margin_bottom)
+            }
+            [ModeId::Mouse, ModeId::Agent] => {
+                if let Some(row_geom) = self.try_fit_single_row(
+                    &[ModeId::Agent, ModeId::Mouse],
+                    0.72,
+                    gap,
+                    margin_bottom,
+                ) {
+                    return row_geom;
+                }
+                if let Some((_, two_geom)) =
+                    self.try_fit_two_rows(&[ModeId::Mouse], &[ModeId::Agent], gap, margin_bottom)
+                {
+                    return two_geom;
+                }
+                self.fit_vertical_stack(&[ModeId::Mouse, ModeId::Agent], gap, margin_bottom)
+            }
+            [ModeId::Mouse, ModeId::Agent, ModeId::Keyboard] => {
+                // 宽屏优先尝试底部一字并排 [Agent] [87键] [触控板]
+                if let Some(row_geom) = self.try_fit_single_row(
+                    &[ModeId::Agent, ModeId::Keyboard, ModeId::Mouse],
+                    0.82,
+                    gap,
+                    margin_bottom,
+                ) {
+                    return row_geom;
+                }
+                // 中等屏幕或竖屏平板：比较两套零重叠双层网格，自动择优
+                let plan_a = self.try_fit_two_rows(
+                    &[ModeId::Agent],
+                    &[ModeId::Keyboard, ModeId::Mouse],
+                    gap,
+                    margin_bottom,
+                );
+                let plan_b = self.try_fit_two_rows(
+                    &[ModeId::Agent, ModeId::Mouse],
+                    &[ModeId::Keyboard],
+                    gap,
+                    margin_bottom,
+                );
+                match (plan_a, plan_b) {
+                    (Some((fa, ga)), Some((fb, gb))) => {
+                        if self.screen_w >= self.screen_h {
+                            if fb > fa + 0.06 {
+                                gb
+                            } else {
+                                ga
+                            }
+                        } else if fa > fb + 0.06 {
+                            ga
+                        } else {
+                            gb
+                        }
+                    }
+                    (Some((_, ga)), None) => ga,
+                    (None, Some((_, gb))) => gb,
+                    (None, None) => self.fit_vertical_stack(
+                        &[ModeId::Mouse, ModeId::Agent, ModeId::Keyboard],
+                        gap,
+                        margin_bottom,
+                    ),
+                }
+            }
+            other => self.fit_vertical_stack(other, gap, margin_bottom),
+        }
+    }
+
+    /// 将当前打开面板的坐标与缩放持久化到当前激活布局键下（各布局独立记忆互不覆盖）
+    fn save_current_layout_geometry(&mut self) {
+        let open = self.open_panels();
+        if open.is_empty() {
+            return;
+        }
+        let key = self
+            .active_layout_key
+            .clone()
+            .unwrap_or_else(|| canonical_layout_key(&open));
+        let entry = self.persist.layouts.entry(key).or_default();
+
+        if let Some(tp) = &self.trackpad_state {
+            let p = PanelPlacement {
+                x: tp.window.pos.target_x,
+                y: tp.window.pos.target_y,
+                scale: tp.zones.scale as f32,
+            };
+            entry.set(ModeId::Mouse, p);
+            if open.as_slice() == [ModeId::Mouse] {
+                self.persist.trackpad_x = Some(p.x);
+                self.persist.trackpad_y = Some(p.y);
+                self.persist.trackpad_scale = Some(p.scale);
+            }
+        }
+        if let Some(kb) = &self.keyboard_state {
+            if !kb.aux_config_input {
+                let p = PanelPlacement {
+                    x: kb.window.pos.target_x,
+                    y: kb.window.pos.target_y,
+                    scale: kb.layout.scale,
+                };
+                entry.set(ModeId::Keyboard, p);
+                if open.as_slice() == [ModeId::Keyboard] {
+                    self.persist.keyboard_x = Some(p.x);
+                    self.persist.keyboard_y = Some(p.y);
+                    self.persist.keyboard_scale = Some(p.scale);
+                }
+            }
+        }
+        if let Some(ag) = &self.agent_state {
+            let saved_scale = ag
+                .config_ui
+                .as_ref()
+                .map(|c| c.pre_config_scale)
+                .unwrap_or(ag.layout.scale);
+            let p = PanelPlacement {
+                x: ag.window.pos.target_x,
+                y: ag.window.pos.target_y,
+                scale: saved_scale,
+            };
+            entry.set(ModeId::Agent, p);
+            if open.as_slice() == [ModeId::Agent] {
+                self.persist.agent_x = Some(p.x);
+                self.persist.agent_y = Some(p.y);
+                self.persist.agent_scale = Some(p.scale);
+            }
+        }
+        self.persist.save();
+    }
+
+    /// 收起当前所有打开的面板回到悬浮球态（保留 persist.last_layout 以便再次单击悬浮球一键恢复整套平铺布局）
+    pub fn collapse_all_panels(&mut self) {
+        let had_mouse = self.trackpad_state.take().is_some();
+        let had_kb = self.keyboard_state.take().is_some();
+        let had_agent = if self.agent_state.is_some() {
+            if self
+                .agent_state
+                .as_ref()
+                .and_then(|ag| ag.config_ui.as_ref())
+                .is_some()
+            {
+                let mut changed = false;
+                if let Some(ag) = &mut self.agent_state {
+                    if let Some(cu) = &mut ag.config_ui {
+                        changed = cu.commit_edit(&mut self.config.agent);
+                    }
+                }
+                if changed {
+                    self.save_config_file();
+                }
+            }
+            self.release_agent_voice(None);
+            self.agent_state = None;
+            true
+        } else {
+            false
+        };
+
+        if had_mouse {
+            self.input_engine.on_leave_mouse_mode();
+        }
+        if had_kb || had_agent {
+            self.input_engine.on_leave_keyboard_mode();
+        }
+
+        self.active_layout_key = None;
+        self.modes.set_mode(ModeId::Ball);
+        self.mark_all_open_panels_dirty();
+    }
+
+    /// 应用指定布局（同时展开/复用目标面板集合，读取或初始化该布局专属的坐标与缩放，并写入 state.toml）
+    pub fn apply_layout(
+        &mut self,
+        layout_key: &str,
+        requested_panels: &[ModeId],
+        qh: &QueueHandle<Self>,
+    ) {
+        let target_panels: Vec<ModeId> = canonical_panels(requested_panels)
+            .into_iter()
+            .filter(|m| self.modes.contains(*m))
+            .collect();
+
+        if target_panels.is_empty() {
+            self.collapse_all_panels();
+            return;
+        }
+
+        let clean_key = if layout_key.trim().is_empty() {
+            canonical_layout_key(&target_panels)
+        } else {
+            layout_key.trim().to_ascii_lowercase()
+        };
+
+        let want_mouse = target_panels.contains(&ModeId::Mouse);
+        let want_kb = target_panels.contains(&ModeId::Keyboard);
+        let want_agent = target_panels.contains(&ModeId::Agent);
+
+        // 1. 若需要打开真实 87 键键盘，先移除可能存在的临时配置辅助键盘
+        if want_kb && self.is_aux_keyboard() {
+            self.keyboard_state = None;
+        }
+
+        // 2. 关闭不在目标布局中的面板并触发对应的虚拟输入释放钩子
+        if !want_mouse && self.trackpad_state.take().is_some() {
+            self.input_engine.on_leave_mouse_mode();
+        }
+        if !want_agent && self.agent_state.is_some() {
+            if self
+                .agent_state
+                .as_ref()
+                .and_then(|ag| ag.config_ui.as_ref())
+                .is_some()
+            {
+                self.finish_agent_config_text_edit();
+            }
+            self.release_agent_voice(None);
+            self.agent_state = None;
+            if !want_kb {
                 self.input_engine.on_leave_keyboard_mode();
             }
-            ModeId::Ball => {}
+        }
+        if !want_kb && self.is_panel_open(ModeId::Keyboard) {
+            self.keyboard_state = None;
+            self.input_engine.on_leave_keyboard_mode();
         }
 
-        match next {
-            ModeId::Mouse => {
-                self.input_engine.on_enter_mouse_mode();
-                self.open_trackpad_window(qh);
-            }
-            ModeId::Keyboard => {
-                self.open_keyboard_window(qh);
-            }
-            ModeId::Agent => {
-                self.open_agent_window(qh);
-            }
-            ModeId::Ball => {}
+        // 3. 解析该布局的专属面板位置与缩放（已有记忆则恢复，首次使用则自动平铺无重叠排布）
+        let saved_geom = self.persist.layouts.get(&clean_key).cloned();
+        let default_geom = self.compute_default_layout_geometry(&target_panels);
+        let mut resolved_geom = saved_geom.unwrap_or_default();
+
+        for &panel in &target_panels {
+            let placement = resolved_geom
+                .get(panel)
+                .or_else(|| default_geom.get(panel))
+                .unwrap_or(PanelPlacement {
+                    x: 40,
+                    y: 40,
+                    scale: self.configured_base_scale(panel),
+                });
+            let applied = match panel {
+                ModeId::Mouse => self.ensure_trackpad_window(placement, qh),
+                ModeId::Keyboard => self.ensure_keyboard_window(placement, qh),
+                ModeId::Agent => self.ensure_agent_window(placement, qh),
+                ModeId::Ball => placement,
+            };
+            resolved_geom.set(panel, applied);
         }
 
-        if let Some(bw) = &mut self.ball_win {
-            bw.needs_redraw = true;
+        self.active_layout_key = Some(clean_key.clone());
+        if target_panels.len() == 1 {
+            self.modes.set_mode(target_panels[0]);
+            self.persist.last_mode = Some(target_panels[0]);
+        } else if let Some(&first) = target_panels.first() {
+            self.modes.set_mode(first);
         }
+
+        self.persist.last_layout = Some(clean_key.clone());
+        self.persist.last_panels = target_panels.clone();
+        self.persist.layouts.insert(clean_key, resolved_geom.clone());
+
+        if target_panels.as_slice() == [ModeId::Mouse] {
+            if let Some(p) = resolved_geom.get(ModeId::Mouse) {
+                self.persist.trackpad_x = Some(p.x);
+                self.persist.trackpad_y = Some(p.y);
+                self.persist.trackpad_scale = Some(p.scale);
+            }
+        } else if target_panels.as_slice() == [ModeId::Keyboard] {
+            if let Some(p) = resolved_geom.get(ModeId::Keyboard) {
+                self.persist.keyboard_x = Some(p.x);
+                self.persist.keyboard_y = Some(p.y);
+                self.persist.keyboard_scale = Some(p.scale);
+            }
+        } else if target_panels.as_slice() == [ModeId::Agent] {
+            if let Some(p) = resolved_geom.get(ModeId::Agent) {
+                self.persist.agent_x = Some(p.x);
+                self.persist.agent_y = Some(p.y);
+                self.persist.agent_scale = Some(p.scale);
+            }
+        }
+        self.persist.save();
+        self.mark_all_open_panels_dirty();
     }
 
-    fn switch_to_mode(&mut self, target: ModeId, qh: &QueueHandle<Self>) {
-        let prev = self.modes.current();
-        let next = self.modes.set_mode(target);
-        self.apply_mode_transition(prev, next, qh);
-    }
-
-    fn cycle_next_mode(&mut self, qh: &QueueHandle<Self>) {
-        let prev = self.modes.current();
-        let next = self.modes.advance();
-        self.apply_mode_transition(prev, next, qh);
-    }
-
-    /// 单击悬浮球：
-    /// - "last" 模式：悬浮球态下直达上次使用的面板（无记录则取第一个面板形态）；面板态下收起回悬浮球
-    /// - "cycle" 模式：保持旧版按 modes 顺序循环切换
-    fn handle_ball_tap(&mut self, qh: &QueueHandle<Self>) {
-        if self.config.ball_tap_mode.eq_ignore_ascii_case("cycle") {
-            self.cycle_next_mode(qh);
+    /// 面板顶栏快捷按钮：在当前布局中同屏开关指定面板（例如在 Agent 上点 [87键] 即同屏并排展开/收起 87 键）
+    pub fn toggle_panel_in_layout(&mut self, panel: ModeId, qh: &QueueHandle<Self>) {
+        if panel == ModeId::Ball || !self.modes.contains(panel) {
             return;
         }
-        if self.modes.current() != ModeId::Ball {
-            self.switch_to_mode(ModeId::Ball, qh);
-            return;
-        }
-        let target = self
-            .persist
-            .last_mode
-            .filter(|&m| m != ModeId::Ball && self.modes.contains(m))
-            .or_else(|| self.modes.first_panel());
-        if let Some(mode) = target {
-            self.switch_to_mode(mode, qh);
+        let mut next = self.open_panels();
+        if let Some(pos) = next.iter().position(|&m| m == panel) {
+            next.remove(pos);
         } else {
-            self.cycle_next_mode(qh);
+            next.push(panel);
+        }
+        let next = canonical_panels(&next);
+        if next.is_empty() {
+            self.collapse_all_panels();
+        } else {
+            let key = canonical_layout_key(&next);
+            self.apply_layout(&key, &next, qh);
         }
     }
 
-    /// 解析设置中的默认键盘形态：优先使用 default_keyboard 配置，未启用时回退到另一块已启用键盘
-    fn resolve_default_keyboard_mode(&self) -> Option<ModeId> {
-        let primary = if self.config.default_keyboard.eq_ignore_ascii_case("keyboard") {
-            ModeId::Keyboard
+    /// 单个面板右上角 `×`：仅关闭该面板；若还有其他并排面板则平滑切到剩余面板布局，若是最后一个面板则收起回悬浮球
+    pub fn close_single_panel(&mut self, panel: ModeId, qh: &QueueHandle<Self>) {
+        let mut next = self.open_panels();
+        next.retain(|&m| m != panel);
+        if next.is_empty() {
+            self.collapse_all_panels();
         } else {
-            ModeId::Agent
-        };
-        if self.modes.contains(primary) {
-            return Some(primary);
+            let key = canonical_layout_key(&next);
+            self.apply_layout(&key, &next, qh);
         }
-        let fallback = if primary == ModeId::Keyboard {
-            ModeId::Agent
-        } else {
-            ModeId::Keyboard
-        };
-        if self.modes.contains(fallback) {
-            return Some(fallback);
+    }
+
+    /// 重置当前激活布局的手动拖拽记忆，重新执行零重叠自动平铺
+    pub fn retile_current_layout(&mut self, qh: &QueueHandle<Self>) {
+        let open = self.open_panels();
+        if open.is_empty() {
+            return;
         }
+        let key = self
+            .active_layout_key
+            .clone()
+            .unwrap_or_else(|| canonical_layout_key(&open));
+        self.persist.layouts.remove(&key);
+        self.apply_layout(&key, &open, qh);
+    }
+
+    fn ensure_agent_open_for_config(&mut self, qh: &QueueHandle<Self>) {
+        if self.is_panel_open(ModeId::Agent) {
+            return;
+        }
+        if !self.modes.contains(ModeId::Agent) {
+            return;
+        }
+        let mut next = self.open_panels();
+        next.push(ModeId::Agent);
+        let next = canonical_panels(&next);
+        let key = canonical_layout_key(&next);
+        self.apply_layout(&key, &next, qh);
+    }
+
+    /// 解析 state.toml 中记忆的上次布局（支持多面板组合与自定义命名布局）
+    pub fn resolve_saved_last_layout(&self) -> Option<(String, Vec<ModeId>)> {
+        if let Some(last_key_raw) = &self.persist.last_layout {
+            let last_key = last_key_raw.trim().to_ascii_lowercase();
+            if !last_key.is_empty() && last_key != "ball" {
+                // 1. 先在二级布局菜单与主轮盘动作中查找同名自定义布局（例如 layout:my_setup=agent+87）
+                for item in self
+                    .build_layout_picker_items()
+                    .iter()
+                    .chain(self.config.radial.items.iter())
+                {
+                    if let Some(LayoutAction::Apply { key, panels }) =
+                        parse_layout_action(&item.action)
+                    {
+                        if key == last_key {
+                            let enabled: Vec<ModeId> = panels
+                                .into_iter()
+                                .filter(|m| self.modes.contains(*m))
+                                .collect();
+                            if !enabled.is_empty() {
+                                return Some((key, enabled));
+                            }
+                        }
+                    }
+                }
+                // 2. 直接按标准组合键解析（如 "agent+keyboard"）
+                if let Some(panels) = parse_panel_list_expr(&last_key) {
+                    let enabled: Vec<ModeId> = panels
+                        .into_iter()
+                        .filter(|m| self.modes.contains(*m))
+                        .collect();
+                    if !enabled.is_empty() {
+                        return Some((canonical_layout_key(&enabled), enabled));
+                    }
+                }
+            }
+        }
+
+        if !self.persist.last_panels.is_empty() {
+            let enabled: Vec<ModeId> = canonical_panels(&self.persist.last_panels)
+                .into_iter()
+                .filter(|m| self.modes.contains(*m))
+                .collect();
+            if !enabled.is_empty() {
+                let key = self
+                    .persist
+                    .last_layout
+                    .clone()
+                    .filter(|s| !s.trim().is_empty() && s.trim() != "ball")
+                    .unwrap_or_else(|| canonical_layout_key(&enabled));
+                return Some((key, enabled));
+            }
+        }
+
+        if let Some(last_mode) = self.persist.last_mode {
+            if last_mode != ModeId::Ball && self.modes.contains(last_mode) {
+                return Some((last_mode.config_key().to_string(), vec![last_mode]));
+            }
+        }
+
         None
     }
 
-    fn open_keyboard_window(&mut self, qh: &QueueHandle<Self>) {
+    fn cycle_next_layout(&mut self, qh: &QueueHandle<Self>) {
+        let presets: Vec<(String, Vec<ModeId>)> = self
+            .build_layout_picker_items()
+            .into_iter()
+            .filter_map(|it| match parse_layout_action(&it.action) {
+                Some(LayoutAction::Apply { key, panels }) if !panels.is_empty() => {
+                    Some((key, panels))
+                }
+                _ => None,
+            })
+            .collect();
+
+        if presets.is_empty() {
+            self.collapse_all_panels();
+            return;
+        }
+
+        if !self.has_any_open_panel() {
+            let (key, panels) = &presets[0];
+            self.apply_layout(key, panels, qh);
+            return;
+        }
+
+        let open = self.open_panels();
+        let cur_key = self
+            .active_layout_key
+            .clone()
+            .unwrap_or_else(|| canonical_layout_key(&open));
+        let cur_idx = presets
+            .iter()
+            .position(|(k, _)| *k == cur_key)
+            .or_else(|| presets.iter().position(|(_, p)| *p == open));
+
+        match cur_idx {
+            Some(idx) if idx + 1 < presets.len() => {
+                let (key, panels) = &presets[idx + 1];
+                self.apply_layout(key, panels, qh);
+            }
+            _ => {
+                self.collapse_all_panels();
+            }
+        }
+    }
+
+    /// 单击悬浮球：
+    /// - "last" 模式：任意面板展开时一键收起全部面板回悬浮球；悬浮球态下一键恢复上次整套多面板平铺布局
+    /// - "cycle" 模式：在预设布局列表与悬浮球收起态之间顺序循环
+    fn handle_ball_tap(&mut self, qh: &QueueHandle<Self>) {
+        if self.config.ball_tap_mode.eq_ignore_ascii_case("cycle") {
+            self.cycle_next_layout(qh);
+            return;
+        }
+        if self.has_any_open_panel() {
+            self.collapse_all_panels();
+            return;
+        }
+        if let Some((key, panels)) = self.resolve_saved_last_layout() {
+            self.apply_layout(&key, &panels, qh);
+        } else if let Some(first) = self.modes.first_panel() {
+            self.apply_layout(first.config_key(), &[first], qh);
+        }
+    }
+
+    fn ensure_keyboard_window(
+        &mut self,
+        placement: PanelPlacement,
+        qh: &QueueHandle<Self>,
+    ) -> PanelPlacement {
         let sc_count = self.config.keyboard.shortcuts.len();
         let show_mouse_switch = self.modes.contains(ModeId::Mouse);
         let show_agent_switch = self.modes.contains(ModeId::Agent);
         let init_scale = KeyboardLayout::clamp_scale_for_screen(
-            self.persist
-                .keyboard_scale
-                .unwrap_or(self.config.keyboard.scale),
+            placement.scale,
             self.screen_w,
             self.screen_h,
             sc_count,
@@ -1778,15 +2749,26 @@ impl AppState {
         let layout = KeyboardLayout::compute(init_scale, sc_count, show_mouse_switch)
             .with_agent_switch(show_agent_switch)
             .with_settings(true);
+        let (kx, ky) = self.clamp_keyboard_pos(placement.x, placement.y, layout.width, layout.height);
 
-        let default_kx = ((self.screen_w as i32 - layout.width as i32) / 2).max(6);
-        let default_ky = (self.screen_h as i32 - layout.height as i32 - 26).max(6);
-        let (kx, ky) = match (self.persist.keyboard_x, self.persist.keyboard_y) {
-            (Some(px), Some(py)) => self.clamp_keyboard_pos(px, py, layout.width, layout.height),
-            _ => self.clamp_keyboard_pos(default_kx, default_ky, layout.width, layout.height),
-        };
+        if self.is_aux_keyboard() {
+            self.keyboard_state = None;
+        }
 
-        let Some(win) = self.create_overlay_window(
+        if let Some(kb) = &mut self.keyboard_state {
+            let nw = layout.width;
+            let nh = layout.height;
+            kb.layout = layout;
+            kb.window.request_resize_and_move(nw, nh, kx, ky);
+            kb.window.needs_redraw = true;
+            return PanelPlacement {
+                x: kx,
+                y: ky,
+                scale: init_scale,
+            };
+        }
+
+        if let Some(win) = self.create_overlay_window(
             SurfaceRole::Keyboard,
             "gesturegear-keyboard",
             qh,
@@ -1794,21 +2776,25 @@ impl AppState {
             ky,
             layout.width,
             layout.height,
-        ) else {
-            return;
-        };
+        ) {
+            self.keyboard_state = Some(KeyboardState {
+                window: win,
+                layout,
+                modifiers: ModifierBank::default(),
+                touches: HashMap::new(),
+                header_grab: None,
+                resize_grab: None,
+                repeat_state: None,
+                shortcut_flash: None,
+                aux_config_input: false,
+            });
+        }
 
-        self.keyboard_state = Some(KeyboardState {
-            window: win,
-            layout,
-            modifiers: ModifierBank::default(),
-            touches: HashMap::new(),
-            header_grab: None,
-            resize_grab: None,
-            repeat_state: None,
-            shortcut_flash: None,
-            aux_config_input: false,
-        });
+        PanelPlacement {
+            x: kx,
+            y: ky,
+            scale: init_scale,
+        }
     }
 
     fn apply_keyboard_scale(&mut self, desired_scale: f32, persist_immediately: bool) {
@@ -1828,10 +2814,7 @@ impl AppState {
         };
         if (kb_ref.layout.scale - clamped_scale).abs() < 0.004 {
             if persist_immediately {
-                self.persist.keyboard_scale = Some(kb_ref.layout.scale);
-                self.persist.keyboard_x = Some(kb_ref.window.pos.target_x);
-                self.persist.keyboard_y = Some(kb_ref.window.pos.target_y);
-                self.persist.save();
+                self.save_current_layout_geometry();
             }
             return;
         }
@@ -1852,59 +2835,67 @@ impl AppState {
         }
 
         if persist_immediately {
-            self.persist.keyboard_scale = Some(clamped_scale);
-            self.persist.keyboard_x = Some(nx);
-            self.persist.keyboard_y = Some(ny);
-            self.persist.save();
+            self.save_current_layout_geometry();
         }
     }
 
-    fn open_agent_window(&mut self, qh: &QueueHandle<Self>) {
+    fn ensure_agent_window(
+        &mut self,
+        placement: PanelPlacement,
+        qh: &QueueHandle<Self>,
+    ) -> PanelPlacement {
         let show_kb_switch = self.modes.contains(ModeId::Keyboard);
         let show_mouse_switch = self.modes.contains(ModeId::Mouse);
         let p_count = self.config.agent.profiles.len().max(1);
-        let profile_idx = self.persist.agent_profile_idx.unwrap_or(0).min(p_count - 1);
+        let profile_idx = self
+            .agent_state
+            .as_ref()
+            .map(|ag| ag.profile_idx)
+            .unwrap_or_else(|| self.persist.agent_profile_idx.unwrap_or(0))
+            .min(p_count - 1);
 
         let init_scale = AgentPadLayout::clamp_scale_for_screen(
             &self.config.agent,
-            self.persist.agent_scale.unwrap_or(self.config.agent.scale),
+            placement.scale,
             self.screen_w,
             self.screen_h,
         );
+        let effective_scale = if self
+            .agent_state
+            .as_ref()
+            .and_then(|ag| ag.config_ui.as_ref())
+            .is_some()
+        {
+            init_scale.max(1.15)
+        } else {
+            init_scale
+        };
         let layout = AgentPadLayout::compute(
             &self.config.agent,
-            init_scale,
+            effective_scale,
             profile_idx,
             show_kb_switch,
             show_mouse_switch,
         );
+        let (ax, ay) = self.clamp_keyboard_pos(placement.x, placement.y, layout.width, layout.height);
 
-        let (default_ax, default_ay) = if let Some(bw) = &self.ball_win {
-            let bx = bw.pos.active_x;
-            let by = bw.pos.active_y;
-            let bsize = self.ball_surface_size() as i32;
-            let ax = if bx > (self.screen_w as i32) / 2 {
-                bx - layout.width as i32 - 14
-            } else {
-                bx + bsize + 14
+        if let Some(ag) = &mut self.agent_state {
+            if let Some(cu) = &mut ag.config_ui {
+                cu.pre_config_scale = init_scale;
+            }
+            let nw = layout.width;
+            let nh = layout.height;
+            ag.layout = layout;
+            ag.window.request_resize_and_move(nw, nh, ax, ay);
+            ag.window.needs_redraw = true;
+            return PanelPlacement {
+                x: ax,
+                y: ay,
+                scale: init_scale,
             };
-            let ay = by - (layout.height as i32) / 3;
-            self.clamp_keyboard_pos(ax, ay, layout.width, layout.height)
-        } else {
-            self.clamp_keyboard_pos(
-                (self.screen_w as i32 - layout.width as i32 - 60).max(6),
-                (self.screen_h as i32 - layout.height as i32 - 50).max(6),
-                layout.width,
-                layout.height,
-            )
-        };
+        }
 
-        let (ax, ay) = match (self.persist.agent_x, self.persist.agent_y) {
-            (Some(px), Some(py)) => self.clamp_keyboard_pos(px, py, layout.width, layout.height),
-            _ => (default_ax, default_ay),
-        };
-
-        let Some(win) = self.create_overlay_window(
+        if let Some(win) = self.create_overlay_window(
             SurfaceRole::Agent,
             "gesturegear-agent",
             qh,
@@ -1912,25 +2903,29 @@ impl AppState {
             ay,
             layout.width,
             layout.height,
-        ) else {
-            return;
-        };
+        ) {
+            self.agent_state = Some(AgentPadState {
+                window: win,
+                layout,
+                profile_idx,
+                touches: HashMap::new(),
+                header_grab: None,
+                resize_grab: None,
+                repeat_state: None,
+                card_flash: None,
+                voice_flash: None,
+                voice_touch_id: None,
+                scroll_indicator_y: None,
+                scroll_detent_acc: 0.0,
+                config_ui: None,
+            });
+        }
 
-        self.agent_state = Some(AgentPadState {
-            window: win,
-            layout,
-            profile_idx,
-            touches: HashMap::new(),
-            header_grab: None,
-            resize_grab: None,
-            repeat_state: None,
-            card_flash: None,
-            voice_flash: None,
-            voice_touch_id: None,
-            scroll_indicator_y: None,
-            scroll_detent_acc: 0.0,
-            config_ui: None,
-        });
+        PanelPlacement {
+            x: ax,
+            y: ay,
+            scale: init_scale,
+        }
     }
 
     fn apply_agent_scale(&mut self, desired_scale: f32, persist_immediately: bool) {
@@ -1948,10 +2943,12 @@ impl AppState {
         };
         if (ag_ref.layout.scale - clamped_scale).abs() < 0.004 {
             if persist_immediately {
-                self.persist.agent_scale = Some(ag_ref.layout.scale);
-                self.persist.agent_x = Some(ag_ref.window.pos.target_x);
-                self.persist.agent_y = Some(ag_ref.window.pos.target_y);
-                self.persist.save();
+                if let Some(ag) = &mut self.agent_state {
+                    if let Some(cu) = &mut ag.config_ui {
+                        cu.pre_config_scale = ag.layout.scale;
+                    }
+                }
+                self.save_current_layout_geometry();
             }
             return;
         }
@@ -1972,15 +2969,17 @@ impl AppState {
             let nw = new_layout.width;
             let nh = new_layout.height;
             ag.layout = new_layout;
+            if persist_immediately {
+                if let Some(cu) = &mut ag.config_ui {
+                    cu.pre_config_scale = clamped_scale;
+                }
+            }
             ag.window.request_resize_and_move(nw, nh, nx, ny);
             ag.window.needs_redraw = true;
         }
 
         if persist_immediately {
-            self.persist.agent_scale = Some(clamped_scale);
-            self.persist.agent_x = Some(nx);
-            self.persist.agent_y = Some(ny);
-            self.persist.save();
+            self.save_current_layout_geometry();
         }
     }
 
@@ -2112,15 +3111,11 @@ impl AppState {
     }
 
     fn open_config_text_keyboard(&mut self, qh: &QueueHandle<Self>) {
-        if self
-            .keyboard_state
-            .as_ref()
-            .map(|k| k.aux_config_input)
-            .unwrap_or(false)
-        {
-            if let Some(kb) = &mut self.keyboard_state {
-                kb.window.needs_redraw = true;
-            }
+        // 若用户已经同屏展开了真实 87 键键盘（或临时配置键盘），直接复用当前键盘输入而不覆盖
+        if let Some(kb) = &mut self.keyboard_state {
+            kb.repeat_state = None;
+            kb.window.needs_redraw = true;
+            self.input_engine.release_all_vk_keys();
             return;
         }
         let scale = KeyboardLayout::clamp_scale_for_screen(
@@ -2170,7 +3165,7 @@ impl AppState {
         let changed = cu.commit_edit(&mut self.config.agent);
         let pre_scale = cu.pre_config_scale;
         let pidx = cu.profile_idx;
-        self.keyboard_state = None;
+        self.close_config_text_keyboard();
         let p_count = self.config.agent.profiles.len().max(1);
         let pidx = pidx.min(p_count - 1);
         if let Some(ag) = &mut self.agent_state {
@@ -2252,14 +3247,16 @@ impl AppState {
         let _ = &mut res;
     }
 
-    fn open_trackpad_window(&mut self, qh: &QueueHandle<Self>) {
-        let default_kb = self.resolve_default_keyboard_mode();
-        let show_kb_switch = default_kb.is_some();
+    fn ensure_trackpad_window(
+        &mut self,
+        placement: PanelPlacement,
+        qh: &QueueHandle<Self>,
+    ) -> PanelPlacement {
+        let show_kb_switch = self.modes.contains(ModeId::Keyboard);
+        let show_agent_switch = self.modes.contains(ModeId::Agent);
         let init_scale = TrackpadZones::clamp_scale_for_screen(
             &self.config.trackpad,
-            self.persist
-                .trackpad_scale
-                .unwrap_or(self.config.trackpad.scale),
+            placement.scale,
             self.screen_w,
             self.screen_h,
         );
@@ -2267,39 +3264,25 @@ impl AppState {
             &self.config.trackpad,
             init_scale,
             show_kb_switch,
+            show_agent_switch,
         );
         let tw = zones.width.round() as u32;
         let th = zones.height.round() as u32;
+        let (tx, ty) = self.clamp_rect_pos(placement.x, placement.y, tw as i32, th as i32);
 
-        // 默认出现在悬浮球内侧顺手位置（若有历史拖动位置则优先恢复）
-        let (default_tx, default_ty) = if let Some(bw) = &self.ball_win {
-            let bx = bw.pos.active_x;
-            let by = bw.pos.active_y;
-            let bsize = self.ball_surface_size() as i32;
-            let tx = if bx > (self.screen_w as i32) / 2 {
-                bx - tw as i32 - 14
-            } else {
-                bx + bsize + 14
+        if let Some(tp) = &mut self.trackpad_state {
+            tp.zones = zones;
+            tp.window.request_resize_and_move(tw, th, tx, ty);
+            tp.window.needs_redraw = true;
+            return PanelPlacement {
+                x: tx,
+                y: ty,
+                scale: init_scale,
             };
-            let ty = by - (th as i32) / 3;
-            self.clamp_rect_pos(tx, ty, tw as i32, th as i32)
-        } else {
-            self.clamp_rect_pos(
-                self.screen_w as i32 - tw as i32 - 90,
-                self.screen_h as i32 - th as i32 - 80,
-                tw as i32,
-                th as i32,
-            )
-        };
+        }
 
-        let (tx, ty) = match (self.persist.trackpad_x, self.persist.trackpad_y) {
-            (Some(px), Some(py)) => {
-                self.clamp_rect_pos(px, py, tw as i32, th as i32)
-            }
-            _ => (default_tx, default_ty),
-        };
-
-        let Some(win) = self.create_overlay_window(
+        self.input_engine.on_enter_mouse_mode();
+        if let Some(win) = self.create_overlay_window(
             SurfaceRole::Trackpad,
             "gesturegear-trackpad",
             qh,
@@ -2307,31 +3290,35 @@ impl AppState {
             ty,
             tw,
             th,
-        ) else {
-            return;
-        };
+        ) {
+            self.trackpad_state = Some(TrackpadState {
+                window: win,
+                zones,
+                touches: HashMap::new(),
+                header_grab: None,
+                resize_grab: None,
+                two_finger_gesture: false,
+                two_finger_start: None,
+                two_finger_last_center: None,
+                two_finger_moved: 0.0,
+                last_single_tap: None,
+                double_tap_dragging: false,
+                btn_left_finger_held: false,
+                right_flash_until: None,
+                touch_indicator: None,
+            });
+        }
 
-        self.trackpad_state = Some(TrackpadState {
-            window: win,
-            zones,
-            touches: HashMap::new(),
-            header_grab: None,
-            resize_grab: None,
-            two_finger_gesture: false,
-            two_finger_start: None,
-            two_finger_last_center: None,
-            two_finger_moved: 0.0,
-            last_single_tap: None,
-            double_tap_dragging: false,
-            btn_left_finger_held: false,
-            right_flash_until: None,
-            touch_indicator: None,
-        });
+        PanelPlacement {
+            x: tx,
+            y: ty,
+            scale: init_scale,
+        }
     }
 
     fn apply_trackpad_scale(&mut self, desired_scale: f32, persist_immediately: bool) {
-        let default_kb = self.resolve_default_keyboard_mode();
-        let show_kb_switch = default_kb.is_some();
+        let show_kb_switch = self.modes.contains(ModeId::Keyboard);
+        let show_agent_switch = self.modes.contains(ModeId::Agent);
         let clamped_scale = TrackpadZones::clamp_scale_for_screen(
             &self.config.trackpad,
             desired_scale,
@@ -2344,10 +3331,7 @@ impl AppState {
         };
         if (tp_ref.zones.scale as f32 - clamped_scale).abs() < 0.004 {
             if persist_immediately {
-                self.persist.trackpad_scale = Some(clamped_scale);
-                self.persist.trackpad_x = Some(tp_ref.window.pos.target_x);
-                self.persist.trackpad_y = Some(tp_ref.window.pos.target_y);
-                self.persist.save();
+                self.save_current_layout_geometry();
             }
             return;
         }
@@ -2356,6 +3340,7 @@ impl AppState {
             &self.config.trackpad,
             clamped_scale,
             show_kb_switch,
+            show_agent_switch,
         );
         let cur_x = tp_ref.window.pos.target_x;
         let cur_y = tp_ref.window.pos.target_y;
@@ -2371,10 +3356,7 @@ impl AppState {
         }
 
         if persist_immediately {
-            self.persist.trackpad_scale = Some(clamped_scale);
-            self.persist.trackpad_x = Some(nx);
-            self.persist.trackpad_y = Some(ny);
-            self.persist.save();
+            self.save_current_layout_geometry();
         }
     }
 
@@ -2510,17 +3492,17 @@ impl AppState {
         if let Some(hit) = hit_to_apply {
             let mut changed = false;
             match hit {
-                SettingsHit::DefaultKeyboardKeyboard => {
-                    if self.config.default_keyboard != "keyboard" {
-                        self.config.default_keyboard = "keyboard".into();
-                        changed = true;
-                    }
+                SettingsHit::ToggleMousePanel => {
+                    self.toggle_panel_in_layout(ModeId::Mouse, qh);
                 }
-                SettingsHit::DefaultKeyboardAgent => {
-                    if self.config.default_keyboard != "agent" {
-                        self.config.default_keyboard = "agent".into();
-                        changed = true;
-                    }
+                SettingsHit::ToggleKeyboardPanel => {
+                    self.toggle_panel_in_layout(ModeId::Keyboard, qh);
+                }
+                SettingsHit::ToggleAgentPanel => {
+                    self.toggle_panel_in_layout(ModeId::Agent, qh);
+                }
+                SettingsHit::RetileLayout => {
+                    self.retile_current_layout(qh);
                 }
                 SettingsHit::RestoreOn => {
                     if !self.config.restore_last_mode {
@@ -2550,12 +3532,6 @@ impl AppState {
             }
             if changed {
                 self.save_config_file();
-                if let Some(st) = &mut self.settings_state {
-                    st.window.needs_redraw = true;
-                }
-                if let Some(tp) = &mut self.trackpad_state {
-                    tp.window.needs_redraw = true;
-                }
             }
             if let Some(st) = &mut self.settings_state {
                 st.window.needs_redraw = true;
@@ -2566,7 +3542,7 @@ impl AppState {
         }
         if open_agent_config {
             self.close_settings_window();
-            self.switch_to_mode(ModeId::Agent, qh);
+            self.ensure_agent_open_for_config(qh);
             self.open_agent_config_ui(qh);
         }
     }
@@ -2806,8 +3782,8 @@ impl AppState {
                     .and_then(|rs| rs.items.get(idx))
                     .map(|i| i.action.clone());
                 if let Some(act) = action_str {
-                    if Self::is_mode_picker_action(&act) {
-                        self.open_mode_picker(qh);
+                    if Self::is_layout_picker_action(&act) {
+                        self.open_layout_picker(qh);
                     } else {
                         self.close_radial_menu();
                         self.dispatch_radial_action(&act, conn, qh);
@@ -2904,6 +3880,7 @@ impl AppState {
             | TrackpadHit::ZoomResetBtn
             | TrackpadHit::ZoomInBtn
             | TrackpadHit::SwitchKeyboardBtn
+            | TrackpadHit::SwitchAgentBtn
             | TrackpadHit::SettingsBtn
             | TrackpadHit::Background => {}
         }
@@ -3077,14 +4054,13 @@ impl AppState {
 
     fn on_trackpad_touch_up(&mut self, id: i32, qh: &QueueHandle<Self>) {
         self.touch_activity();
-        let mut should_collapse = false;
-        let mut target_mode: Option<ModeId> = None;
+        let mut should_close_trackpad = false;
+        let mut toggle_panel: Option<ModeId> = None;
         let mut scale_request: Option<f32> = None;
-        let mut save_trackpad_pos: Option<(i32, i32, f32)> = None;
+        let mut should_save_geom = false;
         let mut open_settings = false;
         let step = self.config.trackpad.scale_step.clamp(0.04, 0.35);
         let default_scale = self.config.trackpad.scale;
-        let default_kb_mode = self.resolve_default_keyboard_mode();
 
         if let Some(tp) = &mut self.trackpad_state {
             let Some(pt) = tp.touches.remove(&id) else {
@@ -3096,12 +4072,17 @@ impl AppState {
             match pt.zone {
                 TrackpadHit::CloseBtn => {
                     if pt.max_move < 18.0 {
-                        should_collapse = true;
+                        should_close_trackpad = true;
                     }
                 }
                 TrackpadHit::SwitchKeyboardBtn => {
                     if pt.max_move < 20.0 {
-                        target_mode = default_kb_mode;
+                        toggle_panel = Some(ModeId::Keyboard);
+                    }
+                }
+                TrackpadHit::SwitchAgentBtn => {
+                    if pt.max_move < 20.0 {
+                        toggle_panel = Some(ModeId::Agent);
                     }
                 }
                 TrackpadHit::SettingsBtn => {
@@ -3126,20 +4107,12 @@ impl AppState {
                 }
                 TrackpadHit::HeaderDrag => {
                     tp.header_grab = None;
-                    save_trackpad_pos = Some((
-                        tp.window.pos.target_x,
-                        tp.window.pos.target_y,
-                        tp.zones.scale as f32,
-                    ));
+                    should_save_geom = true;
                 }
                 TrackpadHit::ResizeHandle => {
                     tp.resize_grab = None;
                     tp.window.needs_redraw = true;
-                    save_trackpad_pos = Some((
-                        tp.window.pos.target_x,
-                        tp.window.pos.target_y,
-                        tp.zones.scale as f32,
-                    ));
+                    should_save_geom = true;
                 }
                 TrackpadHit::BtnLeft => {
                     tp.btn_left_finger_held = false;
@@ -3205,20 +4178,17 @@ impl AppState {
         if let Some(sc) = scale_request {
             self.apply_trackpad_scale(sc, true);
         }
-        if let Some((tx, ty, sc)) = save_trackpad_pos {
-            self.persist.trackpad_x = Some(tx);
-            self.persist.trackpad_y = Some(ty);
-            self.persist.trackpad_scale = Some(sc);
-            self.persist.save();
+        if should_save_geom {
+            self.save_current_layout_geometry();
         }
         if open_settings {
             self.open_settings_window(qh);
         }
-        if let Some(mode) = target_mode {
-            self.switch_to_mode(mode, qh);
+        if let Some(panel) = toggle_panel {
+            self.toggle_panel_in_layout(panel, qh);
         }
-        if should_collapse {
-            self.switch_to_mode(ModeId::Ball, qh);
+        if should_close_trackpad {
+            self.close_single_panel(ModeId::Mouse, qh);
         }
     }
 
@@ -3242,6 +4212,7 @@ impl AppState {
             .as_ref()
             .map(|kb| kb.aux_config_input)
             .unwrap_or(false);
+        let route_to_config_text = aux_input || self.is_agent_config_editing();
         let mut shortcut_action: Option<String> = None;
         let mut sync_mods: Option<(u32, u32)> = None;
         let mut press_key: Option<(u32, u32, u32)> = None;
@@ -3276,7 +4247,7 @@ impl AppState {
                     }
                 }
                 KeyboardHit::Shortcut(sc_idx) => {
-                    if !kb.aux_config_input {
+                    if !route_to_config_text {
                         kb.repeat_state = None;
                         kb.shortcut_flash = Some((sc_idx, now + Duration::from_millis(160)));
                         kb.window.needs_redraw = true;
@@ -3291,8 +4262,8 @@ impl AppState {
                 KeyboardHit::Key(k_idx) => {
                     if let Some(spec) = KEYS_87.get(k_idx).copied() {
                         kb.window.needs_redraw = true;
-                        if kb.aux_config_input {
-                            // 配置界面文本输入：按键仅改写当前编辑字段，不注入到外部应用
+                        if route_to_config_text {
+                            // 配置界面文本输入（含同屏展开的真实 87 键键盘）：按键改写当前编辑字段，不注入到外部应用
                             match spec.kind {
                                 KeyKind::Modifier(mk) => {
                                     kb.modifiers.on_mod_press(mk);
@@ -3399,7 +4370,7 @@ impl AppState {
             );
         }
 
-        if !aux_input {
+        if !route_to_config_text {
             if let Some((dep, locked)) = sync_mods {
                 self.input_engine.sync_vk_modifiers(dep, locked);
             }
@@ -3558,9 +4529,11 @@ impl AppState {
             .as_ref()
             .map(|kb| kb.aux_config_input)
             .unwrap_or(false);
-        let mut target_mode: Option<ModeId> = None;
+        let route_to_config_text = aux_input || self.is_agent_config_editing();
+        let mut toggle_panel: Option<ModeId> = None;
+        let mut should_close_keyboard = false;
         let mut scale_request: Option<f32> = None;
-        let mut save_pos_and_scale: Option<(i32, i32, f32)> = None;
+        let mut should_save_geom = false;
         let mut sync_mods: Option<(u32, u32)> = None;
         let mut release_key: Option<(u32, u32, u32)> = None;
         let mut close_aux_text = false;
@@ -3588,18 +4561,18 @@ impl AppState {
                         if kb.aux_config_input {
                             close_aux_text = true;
                         } else {
-                            target_mode = Some(ModeId::Ball);
+                            should_close_keyboard = true;
                         }
                     }
                 }
                 KeyboardHit::SwitchMouseBtn => {
                     if pt.max_move < 20.0 && !kb.aux_config_input {
-                        target_mode = Some(ModeId::Mouse);
+                        toggle_panel = Some(ModeId::Mouse);
                     }
                 }
                 KeyboardHit::SwitchAgentBtn => {
                     if pt.max_move < 20.0 && !kb.aux_config_input {
-                        target_mode = Some(ModeId::Agent);
+                        toggle_panel = Some(ModeId::Agent);
                     }
                 }
                 KeyboardHit::SettingsBtn => {
@@ -3625,22 +4598,14 @@ impl AppState {
                 KeyboardHit::HeaderDrag => {
                     kb.header_grab = None;
                     if !kb.aux_config_input {
-                        save_pos_and_scale = Some((
-                            kb.window.pos.target_x,
-                            kb.window.pos.target_y,
-                            kb.layout.scale,
-                        ));
+                        should_save_geom = true;
                     }
                 }
                 KeyboardHit::ResizeHandle => {
                     kb.resize_grab = None;
                     kb.window.needs_redraw = true;
                     if !kb.aux_config_input {
-                        save_pos_and_scale = Some((
-                            kb.window.pos.target_x,
-                            kb.window.pos.target_y,
-                            kb.layout.scale,
-                        ));
+                        should_save_geom = true;
                     }
                 }
                 KeyboardHit::Key(k_idx) => {
@@ -3660,7 +4625,7 @@ impl AppState {
                             | KeyKind::Dual
                             | KeyKind::Function
                             | KeyKind::Action => {
-                                if !kb.aux_config_input {
+                                if !route_to_config_text {
                                     let still_held = kb.touches.values().any(|other| {
                                         if let KeyboardHit::Key(oi) = other.hit {
                                             KEYS_87
@@ -3687,7 +4652,7 @@ impl AppState {
             }
         }
 
-        if !aux_input {
+        if !route_to_config_text {
             if let Some((dep, locked)) = sync_mods {
                 self.input_engine.sync_vk_modifiers(dep, locked);
             }
@@ -3700,11 +4665,8 @@ impl AppState {
                 bw.needs_redraw = true;
             }
         }
-        if let Some((kx, ky, ks)) = save_pos_and_scale {
-            self.persist.keyboard_x = Some(kx);
-            self.persist.keyboard_y = Some(ky);
-            self.persist.keyboard_scale = Some(ks);
-            self.persist.save();
+        if should_save_geom {
+            self.save_current_layout_geometry();
         }
         if let Some(desired) = scale_request {
             self.apply_keyboard_scale(desired, true);
@@ -3715,8 +4677,11 @@ impl AppState {
         if open_settings {
             self.open_settings_window(qh);
         }
-        if let Some(mode) = target_mode {
-            self.switch_to_mode(mode, qh);
+        if let Some(panel) = toggle_panel {
+            self.toggle_panel_in_layout(panel, qh);
+        }
+        if should_close_keyboard {
+            self.close_single_panel(ModeId::Keyboard, qh);
         }
     }
 
@@ -4041,10 +5006,11 @@ impl AppState {
 
     fn on_agent_touch_up(&mut self, id: i32, conn: &Connection, qh: &QueueHandle<Self>) {
         self.touch_activity();
-        let mut target_mode: Option<ModeId> = None;
+        let mut toggle_panel: Option<ModeId> = None;
+        let mut should_close_agent = false;
         let mut target_profile: Option<usize> = None;
         let mut scale_request: Option<f32> = None;
-        let mut save_pos_and_scale: Option<(i32, i32, f32)> = None;
+        let mut should_save_geom = false;
         let mut stop_wheel = false;
         let mut voice_up = false;
         let mut open_settings = false;
@@ -4071,17 +5037,17 @@ impl AppState {
             match pt.hit {
                 AgentHit::CloseBtn => {
                     if pt.max_move < 20.0 {
-                        target_mode = Some(ModeId::Ball);
+                        should_close_agent = true;
                     }
                 }
                 AgentHit::SwitchKeyboardBtn => {
                     if pt.max_move < 20.0 {
-                        target_mode = Some(ModeId::Keyboard);
+                        toggle_panel = Some(ModeId::Keyboard);
                     }
                 }
                 AgentHit::SwitchMouseBtn => {
                     if pt.max_move < 20.0 {
-                        target_mode = Some(ModeId::Mouse);
+                        toggle_panel = Some(ModeId::Mouse);
                     }
                 }
                 AgentHit::SettingsBtn => {
@@ -4111,30 +5077,12 @@ impl AppState {
                 }
                 AgentHit::HeaderDrag => {
                     ag.header_grab = None;
-                    let saved_scale = ag
-                        .config_ui
-                        .as_ref()
-                        .map(|c| c.pre_config_scale)
-                        .unwrap_or(ag.layout.scale);
-                    save_pos_and_scale = Some((
-                        ag.window.pos.target_x,
-                        ag.window.pos.target_y,
-                        saved_scale,
-                    ));
+                    should_save_geom = true;
                 }
                 AgentHit::ResizeHandle => {
                     ag.resize_grab = None;
                     ag.window.needs_redraw = true;
-                    let saved_scale = ag
-                        .config_ui
-                        .as_ref()
-                        .map(|c| c.pre_config_scale)
-                        .unwrap_or(ag.layout.scale);
-                    save_pos_and_scale = Some((
-                        ag.window.pos.target_x,
-                        ag.window.pos.target_y,
-                        saved_scale,
-                    ));
+                    should_save_geom = true;
                 }
                 AgentHit::ScrollStrip => {
                     ag.scroll_indicator_y = None;
@@ -4160,11 +5108,8 @@ impl AppState {
         if let Some(p_idx) = target_profile {
             self.switch_agent_profile(p_idx);
         }
-        if let Some((ax, ay, sc)) = save_pos_and_scale {
-            self.persist.agent_x = Some(ax);
-            self.persist.agent_y = Some(ay);
-            self.persist.agent_scale = Some(sc);
-            self.persist.save();
+        if should_save_geom {
+            self.save_current_layout_geometry();
         }
         if let Some(desired) = scale_request {
             self.apply_agent_scale(desired, true);
@@ -4172,8 +5117,13 @@ impl AppState {
         if open_settings {
             self.open_settings_window(qh);
         }
-        if let Some(mode) = target_mode {
-            // 若配置界面中仍有正在编辑的字段，先提交保存再切换形态
+        if let Some(panel) = toggle_panel {
+            if self.is_aux_keyboard() && panel == ModeId::Keyboard {
+                self.finish_agent_config_text_edit();
+            }
+            self.toggle_panel_in_layout(panel, qh);
+        }
+        if should_close_agent {
             if self
                 .agent_state
                 .as_ref()
@@ -4182,7 +5132,7 @@ impl AppState {
             {
                 self.finish_agent_config_text_edit();
             }
-            self.switch_to_mode(mode, qh);
+            self.close_single_panel(ModeId::Agent, qh);
         }
     }
 
@@ -4257,15 +5207,19 @@ impl AppState {
             GG_EV_TRAY_OPEN_AGENT_CONFIG => {
                 self.close_radial_menu();
                 self.close_settings_window();
-                self.switch_to_mode(ModeId::Agent, qh);
+                self.ensure_agent_open_for_config(qh);
                 self.open_agent_config_ui(qh);
             }
             GG_EV_TRAY_RESET_POS => {
                 self.close_radial_menu();
                 let last_mode = self.persist.last_mode;
+                let last_layout = self.persist.last_layout.clone();
+                let last_panels = self.persist.last_panels.clone();
                 let profile_idx = self.persist.agent_profile_idx;
                 self.persist = PersistentState {
                     last_mode,
+                    last_layout,
+                    last_panels,
                     agent_profile_idx: profile_idx,
                     ..PersistentState::default()
                 };
@@ -4280,11 +5234,7 @@ impl AppState {
                     bw.request_move(bx, by, conn, qh);
                     bw.needs_redraw = true;
                 }
-                let cur = self.modes.current();
-                if cur != ModeId::Ball {
-                    self.switch_to_mode(ModeId::Ball, qh);
-                    self.switch_to_mode(cur, qh);
-                }
+                self.retile_current_layout(qh);
                 if self.settings_state.is_some() {
                     self.close_settings_window();
                     self.open_settings_window(qh);
@@ -5016,6 +5966,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceRole> for AppState {
                     SurfaceRole::Trackpad => {
                         if let Some(tp) = &mut state.trackpad_state {
                             if tp.window.layer_surface.id() == layer_surface.id() {
+                                tp.window.configure_inflight = false;
                                 if width > 0 {
                                     tp.window.logical_w = width;
                                 }
@@ -5074,7 +6025,13 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceRole> for AppState {
                     }
                 }
                 state.render_dirty_surfaces(qh);
-                if *role == SurfaceRole::Keyboard {
+                if *role == SurfaceRole::Trackpad {
+                    if let Some(tp) = &mut state.trackpad_state {
+                        if tp.window.layer_surface.id() == layer_surface.id() {
+                            tp.window.flush_chained_resize_after_configure();
+                        }
+                    }
+                } else if *role == SurfaceRole::Keyboard {
                     if let Some(kb) = &mut state.keyboard_state {
                         if kb.window.layer_surface.id() == layer_surface.id() {
                             kb.window.flush_chained_resize_after_configure();
@@ -5349,9 +6306,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                 surface_y,
                 ..
             } => {
-                state.pointer_surface = surface.data::<SurfaceRole>().copied();
-                state.pointer_lx = surface_x;
-                state.pointer_ly = surface_y;
+                if !state.pointer_left_down {
+                    state.pointer_surface = surface.data::<SurfaceRole>().copied();
+                    state.pointer_lx = surface_x;
+                    state.pointer_ly = surface_y;
+                }
             }
             wl_pointer::Event::Leave { .. } => {
                 if !state.pointer_left_down {
@@ -5575,5 +6534,171 @@ mod tests {
         assert_eq!(AppState::snap_ball_pos(1595, 540, 68, 1696, 1200, 42), (1622, 540));
         assert_eq!(AppState::snap_ball_pos(820, 60, 68, 1696, 1200, 42), (820, 34));
         assert_eq!(AppState::snap_ball_pos(820, 1100, 68, 1696, 1200, 42), (820, 1126));
+    }
+
+    fn rects_overlap(a: (i32, i32, u32, u32), b: (i32, i32, u32, u32)) -> bool {
+        let a_right = a.0 + a.2 as i32;
+        let a_bottom = a.1 + a.3 as i32;
+        let b_right = b.0 + b.2 as i32;
+        let b_bottom = b.1 + b.3 as i32;
+        a.0 < b_right && a_right > b.0 && a.1 < b_bottom && a_bottom > b.1
+    }
+
+    #[test]
+    fn auto_tiled_multi_panel_layouts_never_overlap_and_fit_screen_bounds() {
+        let combos: &[&[ModeId]] = &[
+            &[ModeId::Agent, ModeId::Keyboard],
+            &[ModeId::Mouse, ModeId::Keyboard],
+            &[ModeId::Mouse, ModeId::Agent],
+            &[ModeId::Mouse, ModeId::Agent, ModeId::Keyboard],
+        ];
+        let resolutions = [
+            (1920u32, 1080u32),
+            (1696, 1200),
+            (1440, 900),
+            (1280, 800),
+            (900, 1400),
+        ];
+
+        let mut app = AppState::new(
+            AppConfig::default(),
+            false,
+            std::path::PathBuf::from("/tmp/gesturegear-test-config.toml"),
+        );
+        app.persist = PersistentState::default();
+
+        for (sw, sh) in resolutions {
+            app.screen_w = sw;
+            app.screen_h = sh;
+
+            for &combo in combos {
+                let geom = app.compute_default_layout_geometry(combo);
+                let mut rects: Vec<(ModeId, (i32, i32, u32, u32))> = Vec::new();
+                for &m in combo {
+                    let p = geom
+                        .get(m)
+                        .unwrap_or_else(|| panic!("missing placement for {:?} at {}x{}", m, sw, sh));
+                    let (_s, w, h) = app.measure_panel_size(m, p.scale);
+                    assert!(
+                        p.x >= 6 && p.y >= 6,
+                        "panel {:?} out of top/left bound at {}x{}: ({}, {})",
+                        m,
+                        sw,
+                        sh,
+                        p.x,
+                        p.y
+                    );
+                    assert!(
+                        p.x + w as i32 <= sw as i32 - 6 && p.y + h as i32 <= sh as i32 - 6,
+                        "panel {:?} exceeds bottom/right bound at {}x{}: rect=({}, {}, {}, {})",
+                        m,
+                        sw,
+                        sh,
+                        p.x,
+                        p.y,
+                        w,
+                        h
+                    );
+                    rects.push((m, (p.x, p.y, w, h)));
+                }
+
+                for i in 0..rects.len() {
+                    for j in (i + 1)..rects.len() {
+                        assert!(
+                            !rects_overlap(rects[i].1, rects[j].1),
+                            "panels {:?} {:?} and {:?} {:?} overlap at {}x{} in combo {:?}",
+                            rects[i].0,
+                            rects[i].1,
+                            rects[j].0,
+                            rects[j].1,
+                            sw,
+                            sh,
+                            combo
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn layout_picker_and_legacy_state_migration_preserve_independent_geometries() {
+        let mut state = PersistentState {
+            agent_x: Some(120),
+            agent_y: Some(240),
+            agent_scale: Some(1.15),
+            keyboard_x: Some(420),
+            keyboard_y: Some(680),
+            keyboard_scale: Some(0.95),
+            last_mode: Some(ModeId::Agent),
+            ..PersistentState::default()
+        };
+        state.migrate_legacy();
+
+        assert_eq!(state.last_layout.as_deref(), Some("agent"));
+        assert_eq!(state.last_panels, vec![ModeId::Agent]);
+        assert_eq!(
+            state.layouts.get("agent").and_then(|g| g.agent),
+            Some(PanelPlacement {
+                x: 120,
+                y: 240,
+                scale: 1.15,
+            })
+        );
+
+        // 为组合布局 "agent+keyboard" 保存独立几何后，不影响单面板 "agent" 的独立坐标记忆
+        let mut duo = SavedLayoutGeometry::default();
+        duo.set(
+            ModeId::Agent,
+            PanelPlacement {
+                x: 24,
+                y: 800,
+                scale: 0.92,
+            },
+        );
+        duo.set(
+            ModeId::Keyboard,
+            PanelPlacement {
+                x: 560,
+                y: 802,
+                scale: 0.92,
+            },
+        );
+        state.layouts.insert("agent+keyboard".into(), duo);
+        state.last_layout = Some("agent+keyboard".into());
+        state.last_panels = vec![ModeId::Agent, ModeId::Keyboard];
+
+        assert_eq!(
+            state.layouts.get("agent").and_then(|g| g.agent).map(|p| p.x),
+            Some(120)
+        );
+        assert_eq!(
+            state
+                .layouts
+                .get("agent+keyboard")
+                .and_then(|g| g.agent)
+                .map(|p| p.x),
+            Some(24)
+        );
+
+        let mut app = AppState::new(
+            AppConfig::default(),
+            false,
+            std::path::PathBuf::from("/tmp/gesturegear-test-config2.toml"),
+        );
+        app.persist = state;
+        assert_eq!(
+            app.resolve_saved_last_layout(),
+            Some((
+                "agent+keyboard".into(),
+                vec![ModeId::Agent, ModeId::Keyboard]
+            ))
+        );
+        let picker = app.build_layout_picker_items();
+        assert_eq!(picker.len(), 7);
+        assert!(picker.iter().any(|i| i.action == "layout:agent+keyboard"));
+        assert!(picker
+            .iter()
+            .any(|i| i.action == "layout:mouse+agent+keyboard"));
     }
 }

@@ -54,7 +54,7 @@ fn print_help() {
            gesturegear [选项]\n\n\
          选项:\n\
            -c, --config <PATH>   指定自定义配置文件路径 (默认: ~/.config/gesturegear/config.toml)\n\
-           --reset-pos           重置悬浮球、虚拟触控板、虚拟键盘与 Agent 面板的保存位置及缩放比例\n\
+           --reset-pos           重置悬浮球及所有已保存布局（单面板与多面板组合）的面板坐标和缩放比例\n\
            -h, --help            显示帮助信息"
     );
 }

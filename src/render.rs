@@ -546,12 +546,14 @@ pub fn copy_pixmap_to_argb8888(pixmap: &Pixmap, dst_bgra: &mut [u8]) {
     }
 }
 
-/// 渲染悬浮球表面
+/// 渲染悬浮球表面（支持收起态、单面板展开态与多面板同屏平铺态徽标）
+#[allow(clippy::too_many_arguments)]
 pub fn draw_ball(
     pixmap: &mut Pixmap,
     scale: f32,
     ball_diameter: f32,
     mode: ModeId,
+    multi_panel: bool,
     pressed: bool,
     drag_locked: bool,
     opacity: f32,
@@ -582,8 +584,8 @@ pub fn draw_ball(
     let base_bg = palette.bg.scale_alpha(opacity);
     fill_circle(pixmap, cx, cy, r, base_bg);
 
-    // 外圈边框（鼠标/键盘展开态或按住时使用高亮色）
-    let ring_color = if mode != ModeId::Ball || pressed {
+    // 外圈边框（任意面板展开态或按住时使用高亮色）
+    let ring_color = if multi_panel || mode != ModeId::Ball || pressed {
         palette.accent.scale_alpha(opacity)
     } else {
         palette.fg.with_alpha(130).scale_alpha(opacity)
@@ -596,6 +598,63 @@ pub fn draw_ball(
         2.2 * scale,
         ring_color,
     );
+
+    if multi_panel {
+        // 多面板同屏平铺专属分屏网格矢量徽标 (Bento Tiled Layout)
+        let accent_col = palette.accent.scale_alpha(opacity);
+        let fg_col = palette.fg.scale_alpha(opacity);
+        let cr = 2.4 * scale;
+
+        fill_rounded_rect(
+            pixmap,
+            cx - r * 0.56,
+            cy - r * 0.44,
+            r * 0.48,
+            r * 0.88,
+            cr,
+            palette.accent.with_alpha(52).scale_alpha(opacity),
+        );
+        stroke_rounded_rect(
+            pixmap,
+            cx - r * 0.56,
+            cy - r * 0.44,
+            r * 0.48,
+            r * 0.88,
+            cr,
+            1.85 * scale,
+            accent_col,
+        );
+        stroke_rounded_rect(
+            pixmap,
+            cx + r * 0.04,
+            cy - r * 0.44,
+            r * 0.52,
+            r * 0.39,
+            cr,
+            1.75 * scale,
+            fg_col,
+        );
+        stroke_rounded_rect(
+            pixmap,
+            cx + r * 0.04,
+            cy + r * 0.05,
+            r * 0.52,
+            r * 0.39,
+            cr,
+            1.75 * scale,
+            fg_col,
+        );
+        if drag_locked {
+            fill_circle(
+                pixmap,
+                cx + r * 0.52,
+                cy - r * 0.52,
+                4.2 * scale,
+                palette.accent,
+            );
+        }
+        return;
+    }
 
     match mode {
         ModeId::Ball => {
@@ -863,12 +922,14 @@ pub enum RadialHit {
     Outside,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_radial_menu(
     pixmap: &mut Pixmap,
     scale: f32,
     layout: &RadialLayout,
     items: &[RadialItemConfig],
     active_sector: Option<usize>,
+    checked_sector: Option<usize>,
     sticky_mode: bool,
     palette: &ResolvedPalette,
     font: &FontRenderer,
@@ -880,6 +941,7 @@ pub fn draw_radial_menu(
 
     for (idx, item) in items.iter().enumerate() {
         let is_active = active_sector == Some(idx);
+        let is_checked = checked_sector == Some(idx);
         let outer_r = if is_active {
             (layout.outer_r + 8.0) * scale
         } else {
@@ -898,8 +960,23 @@ pub fn draw_radial_menu(
             paint.anti_alias = true;
             pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
 
+            if !is_active && is_checked {
+                let mut check_paint = Paint::default();
+                check_paint.set_color(to_skia_color(palette.accent.with_alpha(52)));
+                check_paint.anti_alias = true;
+                pixmap.fill_path(
+                    &path,
+                    &check_paint,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
+
             let stroke_col = if is_active {
                 palette.fg.with_alpha(255)
+            } else if is_checked {
+                palette.accent.with_alpha(235)
             } else {
                 palette.accent.with_alpha(115)
             };
@@ -907,7 +984,13 @@ pub fn draw_radial_menu(
             spaint.set_color(to_skia_color(stroke_col));
             spaint.anti_alias = true;
             let stroke = Stroke {
-                width: if is_active { 2.2 * scale } else { 1.3 * scale },
+                width: if is_active {
+                    2.2 * scale
+                } else if is_checked {
+                    1.9 * scale
+                } else {
+                    1.3 * scale
+                },
                 line_join: LineJoin::Round,
                 ..Stroke::default()
             };
@@ -927,16 +1010,30 @@ pub fn draw_radial_menu(
         let ly = cy + label_r * mid_a.sin();
         let text_col = if is_active {
             palette.bg.with_alpha(255)
+        } else if is_checked {
+            palette.accent.with_alpha(255)
         } else {
             palette.fg.with_alpha(248)
         };
-        let base_font = if slice_span < 0.34 { 12.0 } else { 14.0 };
+        let base_font = if slice_span < 0.34 { 11.6 } else { 13.6 };
         let font_px = if is_active {
             (base_font + 1.5) * scale
         } else {
             base_font * scale
         };
-        font.draw_centered_text(&mut pixmap.as_mut(), &item.label, lx, ly, font_px, text_col);
+        let display_label = if is_checked {
+            format!("✓ {}", item.label)
+        } else {
+            item.label.clone()
+        };
+        font.draw_centered_text(
+            &mut pixmap.as_mut(),
+            &display_label,
+            lx,
+            ly,
+            font_px,
+            text_col,
+        );
     }
 
     // 中心圆盘（显示当前选中项或关闭提示）
@@ -1015,6 +1112,7 @@ pub struct TrackpadZones {
     pub zoom_reset_btn: (f64, f64, f64, f64),
     pub zoom_in_btn: (f64, f64, f64, f64),
     pub switch_keyboard_btn: Option<(f64, f64, f64, f64)>,
+    pub switch_agent_btn: Option<(f64, f64, f64, f64)>,
     pub settings_btn: (f64, f64, f64, f64),
     pub resize_handle: (f64, f64, f64, f64),
     pub pad_rect: (f64, f64, f64, f64),   // 主触控区
@@ -1032,6 +1130,7 @@ pub enum TrackpadHit {
     ZoomResetBtn,
     ZoomInBtn,
     SwitchKeyboardBtn,
+    SwitchAgentBtn,
     SettingsBtn,
     ResizeHandle,
     MainPad,
@@ -1045,13 +1144,14 @@ pub enum TrackpadHit {
 impl TrackpadZones {
     #[allow(dead_code)]
     pub fn compute(cfg: &TrackpadConfig, scale: f32) -> Self {
-        Self::compute_with_switches(cfg, scale, true)
+        Self::compute_with_switches(cfg, scale, true, true)
     }
 
     pub fn compute_with_switches(
         cfg: &TrackpadConfig,
         scale: f32,
         show_keyboard_switch: bool,
+        show_agent_switch: bool,
     ) -> Self {
         let s = scale.clamp(TRACKPAD_MIN_SCALE, TRACKPAD_MAX_SCALE) as f64;
         let w = (cfg.width as f64 * s).round().max(180.0);
@@ -1074,40 +1174,49 @@ impl TrackpadZones {
         let gap = (8.0 * s).max(4.0);
         let single_w = ((total_btn_w - gap * 2.0) / 3.0).max(24.0);
 
-        // 顶栏控制区（从右向左排布：× [+100%−] [Agent] [87键] 标题 抓手）
-        let hb_gap = (4.5 * s).max(2.0);
+        // 顶栏控制区（从右向左排布：× [+100%−] [87键] [Agent] [⚙] 标题 抓手）
+        let hb_gap = (3.6 * s).max(1.8);
         let hb_y = (3.0 * s).max(2.0);
         let hb_h = (header_h - hb_y * 2.0).max(14.0);
         let right = w - pad_margin;
 
-        let close_w = (34.0 * s).max(20.0);
+        let close_w = (31.0 * s).max(18.0);
         let close_x = right - close_w;
         let close_btn = (close_x, hb_y, close_w, hb_h);
 
-        let zin_w = (27.0 * s).max(16.0);
+        let zin_w = (25.0 * s).max(15.0);
         let zin_x = close_x - hb_gap - zin_w;
         let zoom_in_btn = (zin_x, hb_y, zin_w, hb_h);
 
-        let zrst_w = (44.0 * s).max(28.0);
+        let zrst_w = (41.0 * s).max(25.0);
         let zrst_x = zin_x - hb_gap - zrst_w;
         let zoom_reset_btn = (zrst_x, hb_y, zrst_w, hb_h);
 
-        let zout_w = (27.0 * s).max(16.0);
+        let zout_w = (25.0 * s).max(15.0);
         let zout_x = zrst_x - hb_gap - zout_w;
         let zoom_out_btn = (zout_x, hb_y, zout_w, hb_h);
 
         let mut anchor_x = zout_x;
         let switch_keyboard_btn = if show_keyboard_switch {
-            let kw = (48.0 * s).max(26.0);
-            let kx = anchor_x - hb_gap * 1.5 - kw;
+            let kw = (40.0 * s).max(23.0);
+            let kx = anchor_x - hb_gap * 1.3 - kw;
             anchor_x = kx;
             Some((kx, hb_y, kw, hb_h))
         } else {
             None
         };
+        let switch_agent_btn = if show_agent_switch {
+            let aw = (43.0 * s).max(25.0);
+            let gap_mult = if switch_keyboard_btn.is_some() { 1.0 } else { 1.3 };
+            let ax = anchor_x - hb_gap * gap_mult - aw;
+            anchor_x = ax;
+            Some((ax, hb_y, aw, hb_h))
+        } else {
+            None
+        };
         // 统一设置入口图标（放在顶栏最左侧按钮位）
-        let st_w = (32.0 * s).max(20.0);
-        let st_x = anchor_x - hb_gap * 1.5 - st_w;
+        let st_w = (29.0 * s).max(18.0);
+        let st_x = anchor_x - hb_gap * 1.2 - st_w;
         let settings_btn = (st_x, hb_y, st_w, hb_h);
 
         let grip_w = (32.0 * s).round().max(24.0);
@@ -1123,6 +1232,7 @@ impl TrackpadZones {
             zoom_reset_btn,
             zoom_in_btn,
             switch_keyboard_btn,
+            switch_agent_btn,
             settings_btn,
             resize_handle,
             pad_rect: (pad_margin, pad_y, main_pad_w, pad_h),
@@ -1143,7 +1253,7 @@ impl TrackpadZones {
         let avail_w = (screen_w.saturating_sub(12)).max(180) as f64;
         let avail_h = (screen_h.saturating_sub(12)).max(140) as f64;
         for _ in 0..4 {
-            let z = Self::compute_with_switches(cfg, s, true);
+            let z = Self::compute_with_switches(cfg, s, true, true);
             if z.width <= avail_w && z.height <= avail_h {
                 break;
             }
@@ -1184,6 +1294,11 @@ impl TrackpadZones {
         if let Some(r) = self.switch_keyboard_btn {
             if point_in_rect(lx, ly, r) {
                 return TrackpadHit::SwitchKeyboardBtn;
+            }
+        }
+        if let Some(r) = self.switch_agent_btn {
+            if point_in_rect(lx, ly, r) {
+                return TrackpadHit::SwitchAgentBtn;
             }
         }
         if point_in_rect(lx, ly, self.settings_btn) {
@@ -1241,7 +1356,8 @@ pub fn draw_trackpad(
     right_flash: bool,
     touch_indicator: Option<(f32, f32)>,
     resizing: bool,
-    switch_keyboard_is_agent: bool,
+    keyboard_active: bool,
+    agent_active: bool,
     palette: &ResolvedPalette,
     font: &FontRenderer,
 ) {
@@ -1280,8 +1396,8 @@ pub fn draw_trackpad(
 
     // 顶部拖动手柄条、标题与功能切换 / 缩放控制区
     let header_h = (zones.header_h as f32) * out_scale;
-    let grip_x = 12.0 * hs * out_scale;
-    let grip_w = 22.0 * hs * out_scale;
+    let grip_x = 11.0 * hs * out_scale;
+    let grip_w = 18.0 * hs * out_scale;
     fill_rounded_rect(
         pixmap,
         grip_x,
@@ -1293,42 +1409,51 @@ pub fn draw_trackpad(
     );
 
     let title = if drag_locked {
-        "触控板 · 拖选锁定"
+        "拖选锁定"
     } else {
-        "虚拟触控板"
+        "触控板"
     };
     let title_col = if drag_locked {
         palette.accent
     } else {
         palette.fg.with_alpha(230)
     };
-    let leftmost_controls_x = zones
-        .switch_keyboard_btn
-        .map(|r| r.0)
-        .unwrap_or(zones.settings_btn.0) as f32
-        * out_scale;
-    let title_left = grip_x + grip_w + 8.0 * out_scale;
-    let title_max_w = (leftmost_controls_x - 8.0 * out_scale - title_left).max(24.0);
+    let leftmost_controls_x = zones.settings_btn.0 as f32 * out_scale;
+    let title_left = grip_x + grip_w + 6.0 * out_scale;
+    let title_max_w = (leftmost_controls_x - 6.0 * out_scale - title_left).max(20.0);
     let title_cx = title_left + title_max_w * 0.5;
     font.draw_text_fitted(
         &mut pixmap.as_mut(),
         title,
         title_cx,
         header_h * 0.52,
-        12.2 * hs * out_scale,
+        12.0 * hs * out_scale,
         title_max_w,
         title_col,
     );
 
+    if let Some(r) = zones.switch_agent_btn {
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs * out_scale,
+            r,
+            "Agent",
+            10.4 * hs * out_scale,
+            agent_active,
+            palette,
+            font,
+        );
+    }
     if let Some(r) = zones.switch_keyboard_btn {
         draw_header_chip(
             pixmap,
             out_scale,
-            hs,
+            hs * out_scale,
             r,
-            if switch_keyboard_is_agent { "Agent" } else { "87键" },
-            10.6 * hs * out_scale,
-            false,
+            "87键",
+            10.4 * hs * out_scale,
+            keyboard_active,
             palette,
             font,
         );
@@ -1336,10 +1461,10 @@ pub fn draw_trackpad(
     draw_header_chip(
         pixmap,
         out_scale,
-        hs,
+        hs * out_scale,
         zones.settings_btn,
         "⚙",
-        13.5 * hs * out_scale,
+        13.2 * hs * out_scale,
         false,
         palette,
         font,
@@ -1347,10 +1472,10 @@ pub fn draw_trackpad(
     draw_header_chip(
         pixmap,
         out_scale,
-        hs,
+        hs * out_scale,
         zones.zoom_out_btn,
         "−",
-        15.0 * hs * out_scale,
+        14.8 * hs * out_scale,
         false,
         palette,
         font,
@@ -1359,10 +1484,10 @@ pub fn draw_trackpad(
     draw_header_chip(
         pixmap,
         out_scale,
-        hs,
+        hs * out_scale,
         zones.zoom_reset_btn,
         &pct_label,
-        11.0 * hs * out_scale,
+        10.8 * hs * out_scale,
         resizing,
         palette,
         font,
@@ -1370,10 +1495,10 @@ pub fn draw_trackpad(
     draw_header_chip(
         pixmap,
         out_scale,
-        hs,
+        hs * out_scale,
         zones.zoom_in_btn,
         "+",
-        15.0 * hs * out_scale,
+        14.8 * hs * out_scale,
         false,
         palette,
         font,
@@ -1381,10 +1506,10 @@ pub fn draw_trackpad(
     draw_header_chip(
         pixmap,
         out_scale,
-        hs,
+        hs * out_scale,
         zones.close_btn,
         "×",
-        16.5 * hs * out_scale,
+        16.0 * hs * out_scale,
         false,
         palette,
         font,
@@ -1580,6 +1705,8 @@ pub fn draw_keyboard(
     flashing_shortcut: Option<usize>,
     modifiers: &ModifierBank,
     resizing: bool,
+    mouse_active: bool,
+    agent_active: bool,
     palette: &ResolvedPalette,
     font: &FontRenderer,
 ) {
@@ -1670,7 +1797,7 @@ pub fn draw_keyboard(
             ag_rect,
             "Agent",
             11.0 * hs,
-            false,
+            agent_active,
             palette,
             font,
         );
@@ -1683,7 +1810,7 @@ pub fn draw_keyboard(
             sw_rect,
             "触控板",
             11.0 * hs,
-            false,
+            mouse_active,
             palette,
             font,
         );
@@ -2058,6 +2185,8 @@ pub fn draw_agent_pad(
     voice_flash: bool,
     scroll_indicator_y: Option<f32>,
     resizing: bool,
+    keyboard_active: bool,
+    mouse_active: bool,
     palette: &ResolvedPalette,
     font: &FontRenderer,
 ) {
@@ -2153,7 +2282,7 @@ pub fn draw_agent_pad(
             kb_rect,
             "87键",
             11.0 * hs,
-            false,
+            keyboard_active,
             palette,
             font,
         );
@@ -2166,7 +2295,7 @@ pub fn draw_agent_pad(
             ms_rect,
             "触控",
             11.0 * hs,
-            false,
+            mouse_active,
             palette,
             font,
         );
@@ -2667,6 +2796,8 @@ pub fn draw_agent_config(
     cfg: &crate::config::AgentConfig,
     state: &ConfigUiState,
     voice_flash: bool,
+    keyboard_active: bool,
+    mouse_active: bool,
     palette: &ResolvedPalette,
     font: &FontRenderer,
 ) {
@@ -2714,10 +2845,11 @@ pub fn draw_agent_config(
     );
     let title_left = grip_x + grip_w + 10.0 * out_scale;
     let controls_left = agent_layout
-        .switch_keyboard_btn
-        .or(agent_layout.switch_mouse_btn)
+        .settings_btn
         .or(agent_layout.voice_btn)
         .or(agent_layout.config_btn)
+        .or(agent_layout.switch_keyboard_btn)
+        .or(agent_layout.switch_mouse_btn)
         .unwrap_or(agent_layout.zoom_out_btn)
         .0 as f32
         * out_scale;
@@ -2741,11 +2873,34 @@ pub fn draw_agent_config(
         palette.accent,
     );
 
+    if let Some(r) = agent_layout.settings_btn {
+        draw_header_chip(pixmap, out_scale, hs, r, "⚙", 13.0 * hs, false, palette, font);
+    }
     if let Some(r) = agent_layout.switch_keyboard_btn {
-        draw_header_chip(pixmap, out_scale, hs, r, "87键", 11.0 * hs, false, palette, font);
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs,
+            r,
+            "87键",
+            11.0 * hs,
+            keyboard_active,
+            palette,
+            font,
+        );
     }
     if let Some(r) = agent_layout.switch_mouse_btn {
-        draw_header_chip(pixmap, out_scale, hs, r, "触控", 11.0 * hs, false, palette, font);
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs,
+            r,
+            "触控",
+            11.0 * hs,
+            mouse_active,
+            palette,
+            font,
+        );
     }
     if let Some(r) = agent_layout.voice_btn {
         draw_header_chip(pixmap, out_scale, hs, r, "🎤 语音", 11.0 * hs, voice_flash, palette, font);
@@ -3301,7 +3456,7 @@ fn draw_style_chip(
     );
 }
 
-pub const SETTINGS_BASE_W: f64 = 500.0;
+pub const SETTINGS_BASE_W: f64 = 536.0;
 pub const SETTINGS_BASE_H: f64 = 356.0;
 
 #[derive(Debug, Clone)]
@@ -3311,8 +3466,10 @@ pub struct SettingsUiLayout {
     pub height: f64,
     pub header_h: f64,
     pub close_btn: (f64, f64, f64, f64),
-    pub default_kb_87: (f64, f64, f64, f64),
-    pub default_kb_agent: (f64, f64, f64, f64),
+    pub toggle_mouse: (f64, f64, f64, f64),
+    pub toggle_kb: (f64, f64, f64, f64),
+    pub toggle_agent: (f64, f64, f64, f64),
+    pub retile_btn: (f64, f64, f64, f64),
     pub restore_on: (f64, f64, f64, f64),
     pub restore_off: (f64, f64, f64, f64),
     pub tap_last: (f64, f64, f64, f64),
@@ -3333,8 +3490,10 @@ pub struct SettingsUiLayout {
 pub enum SettingsHit {
     HeaderDrag,
     CloseBtn,
-    DefaultKeyboardKeyboard,
-    DefaultKeyboardAgent,
+    ToggleMousePanel,
+    ToggleKeyboardPanel,
+    ToggleAgentPanel,
+    RetileLayout,
     RestoreOn,
     RestoreOff,
     TapLast,
@@ -3351,7 +3510,7 @@ impl SettingsUiLayout {
             .min(1.0)
             .max(0.55);
         let s = scale;
-        let width = (SETTINGS_BASE_W * s).round().max(280.0);
+        let width = (SETTINGS_BASE_W * s).round().max(300.0);
         let height = (SETTINGS_BASE_H * s).round().max(200.0);
         let header_h = (40.0 * s).round().max(26.0);
         let pad = (16.0 * s).round().max(8.0);
@@ -3365,22 +3524,28 @@ impl SettingsUiLayout {
             (header_h - (6.0 * s).max(4.0)).max(14.0),
         );
 
-        let gap = (8.0 * s).max(4.0);
+        let gap = (6.0 * s).max(3.5);
         let row1_y = header_h + (10.0 * s).max(5.0);
         let btn_h = (34.0 * s).max(22.0);
-        let w96 = (96.0 * s).max(54.0);
-        let default_kb_agent = (right - w96, row1_y, w96, btn_h);
-        let default_kb_87 = (default_kb_agent.0 - gap - w96, row1_y, w96, btn_h);
+        let w_retile = (52.0 * s).max(32.0);
+        let w_agent = (60.0 * s).max(36.0);
+        let w_kb = (54.0 * s).max(32.0);
+        let w_mouse = (60.0 * s).max(36.0);
+        let retile_btn = (right - w_retile, row1_y, w_retile, btn_h);
+        let toggle_agent = (retile_btn.0 - gap - w_agent, row1_y, w_agent, btn_h);
+        let toggle_kb = (toggle_agent.0 - gap - w_kb, row1_y, w_kb, btn_h);
+        let toggle_mouse = (toggle_kb.0 - gap - w_mouse, row1_y, w_mouse, btn_h);
 
+        let gap_std = (8.0 * s).max(4.0);
         let row2_y = row1_y + (58.0 * s).max(36.0);
         let w72 = (72.0 * s).max(42.0);
         let restore_off = (right - w72, row2_y, w72, btn_h);
-        let restore_on = (restore_off.0 - gap - w72, row2_y, w72, btn_h);
+        let restore_on = (restore_off.0 - gap_std - w72, row2_y, w72, btn_h);
 
         let row3_y = row2_y + (58.0 * s).max(36.0);
         let w100 = (100.0 * s).max(58.0);
         let tap_cycle = (right - w100, row3_y, w100, btn_h);
-        let tap_last = (tap_cycle.0 - gap - w100, row3_y, w100, btn_h);
+        let tap_last = (tap_cycle.0 - gap_std - w100, row3_y, w100, btn_h);
 
         let row4_y = row3_y + (58.0 * s).max(36.0);
         let w130 = (130.0 * s).max(74.0);
@@ -3390,13 +3555,13 @@ impl SettingsUiLayout {
         let quit_btn = (right - w130, row5_y, w130, btn_h);
 
         let label_left = pad;
-        let leftmost_btn_x = default_kb_87
+        let leftmost_btn_x = toggle_mouse
             .0
             .min(restore_on.0)
             .min(tap_last.0)
             .min(agent_config_btn.0)
             .min(quit_btn.0);
-        let label_w = (leftmost_btn_x - pad - (12.0 * s)).max(60.0);
+        let label_w = (leftmost_btn_x - pad - (10.0 * s)).max(60.0);
         let note_y = row5_y + btn_h + (18.0 * s).max(10.0);
 
         Self {
@@ -3405,8 +3570,10 @@ impl SettingsUiLayout {
             height,
             header_h,
             close_btn,
-            default_kb_87,
-            default_kb_agent,
+            toggle_mouse,
+            toggle_kb,
+            toggle_agent,
+            retile_btn,
             restore_on,
             restore_off,
             tap_last,
@@ -3428,11 +3595,17 @@ impl SettingsUiLayout {
         if point_in_rect(lx, ly, self.close_btn) {
             return SettingsHit::CloseBtn;
         }
-        if point_in_rect(lx, ly, self.default_kb_87) {
-            return SettingsHit::DefaultKeyboardKeyboard;
+        if point_in_rect(lx, ly, self.toggle_mouse) {
+            return SettingsHit::ToggleMousePanel;
         }
-        if point_in_rect(lx, ly, self.default_kb_agent) {
-            return SettingsHit::DefaultKeyboardAgent;
+        if point_in_rect(lx, ly, self.toggle_kb) {
+            return SettingsHit::ToggleKeyboardPanel;
+        }
+        if point_in_rect(lx, ly, self.toggle_agent) {
+            return SettingsHit::ToggleAgentPanel;
+        }
+        if point_in_rect(lx, ly, self.retile_btn) {
+            return SettingsHit::RetileLayout;
         }
         if point_in_rect(lx, ly, self.restore_on) {
             return SettingsHit::RestoreOn;
@@ -3465,7 +3638,9 @@ pub fn draw_settings(
     pixmap: &mut Pixmap,
     out_scale: f32,
     layout: &SettingsUiLayout,
-    default_keyboard: &str,
+    mouse_open: bool,
+    keyboard_open: bool,
+    agent_open: bool,
     restore_last_mode: bool,
     ball_tap_mode: &str,
     palette: &ResolvedPalette,
@@ -3522,7 +3697,7 @@ pub fn draw_settings(
     draw_header_chip(
         pixmap,
         out_scale,
-        hs,
+        hs * out_scale,
         layout.close_btn,
         "×",
         16.0 * hs * out_scale,
@@ -3531,38 +3706,57 @@ pub fn draw_settings(
         font,
     );
 
-    let is_kb = default_keyboard.eq_ignore_ascii_case("keyboard");
-    let is_agent = !is_kb;
-
     draw_settings_row(
         pixmap,
         out_scale,
         layout,
         layout.row1_y,
-        "默认键盘",
-        "触控板上的键盘切换按钮默认打开哪块键盘",
+        "同屏平铺面板",
+        "点选可同时展开多个面板，点「重排」自动无重叠平铺",
         font,
         palette,
     );
     draw_header_chip(
         pixmap,
         out_scale,
-        hs,
-        layout.default_kb_87,
+        hs * out_scale,
+        layout.toggle_mouse,
+        "触控板",
+        10.8 * hs * out_scale,
+        mouse_open,
+        palette,
+        font,
+    );
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs * out_scale,
+        layout.toggle_kb,
         "87键",
-        11.2 * hs * out_scale,
-        is_kb,
+        10.8 * hs * out_scale,
+        keyboard_open,
         palette,
         font,
     );
     draw_header_chip(
         pixmap,
         out_scale,
-        hs,
-        layout.default_kb_agent,
+        hs * out_scale,
+        layout.toggle_agent,
         "Agent",
-        11.2 * hs * out_scale,
-        is_agent,
+        10.8 * hs * out_scale,
+        agent_open,
+        palette,
+        font,
+    );
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs * out_scale,
+        layout.retile_btn,
+        "重排",
+        10.8 * hs * out_scale,
+        false,
         palette,
         font,
     );
@@ -3572,15 +3766,15 @@ pub fn draw_settings(
         out_scale,
         layout,
         layout.row2_y,
-        "启动恢复上次模式",
-        "重启后自动回到上次打开的面板",
+        "启动恢复上次布局",
+        "重启后自动恢复上次展开的面板组合与位置",
         font,
         palette,
     );
     draw_header_chip(
         pixmap,
         out_scale,
-        hs,
+        hs * out_scale,
         layout.restore_on,
         "开启",
         11.2 * hs * out_scale,
@@ -3591,7 +3785,7 @@ pub fn draw_settings(
     draw_header_chip(
         pixmap,
         out_scale,
-        hs,
+        hs * out_scale,
         layout.restore_off,
         "关闭",
         11.2 * hs * out_scale,
@@ -3606,7 +3800,7 @@ pub fn draw_settings(
         layout,
         layout.row3_y,
         "单击悬浮球",
-        "直达上次面板或按顺序循环切换",
+        "整体收起/恢复上次布局，或按顺序循环切换布局",
         font,
         palette,
     );
@@ -3614,7 +3808,7 @@ pub fn draw_settings(
     draw_header_chip(
         pixmap,
         out_scale,
-        hs,
+        hs * out_scale,
         layout.tap_last,
         "直达上次",
         11.0 * hs * out_scale,
@@ -3625,7 +3819,7 @@ pub fn draw_settings(
     draw_header_chip(
         pixmap,
         out_scale,
-        hs,
+        hs * out_scale,
         layout.tap_cycle,
         "循环切换",
         11.0 * hs * out_scale,
@@ -3639,7 +3833,7 @@ pub fn draw_settings(
         out_scale,
         layout,
         layout.row4_y,
-        "Agent 键盘布局",
+        "Agent 键盘卡片",
         "自定义分区、卡片、预设与语音按键",
         font,
         palette,
@@ -3647,9 +3841,9 @@ pub fn draw_settings(
     draw_header_chip(
         pixmap,
         out_scale,
-        hs,
+        hs * out_scale,
         layout.agent_config_btn,
-        "打开布局配置",
+        "打开卡片配置",
         11.0 * hs * out_scale,
         true,
         palette,
@@ -3690,7 +3884,7 @@ pub fn draw_settings(
 
     font.draw_text_fitted(
         &mut pixmap.as_mut(),
-        "修改即时保存到 config.toml · 长按悬浮球的「设置」扇区也可随时打开",
+        "每套布局的位置与缩放自动独立记忆 · 长按悬浮球「布局」可一键切换预设组合",
         w * 0.5,
         (layout.note_y as f32) * out_scale,
         10.0 * hs * out_scale,
@@ -3811,6 +4005,8 @@ mod tests {
         let z = TrackpadZones::compute(&cfg, 1.0);
         let (kbx, kby, kbw, kbh) = z.switch_keyboard_btn.expect("keyboard switch");
         assert_eq!(z.hit_test(kbx + kbw * 0.5, kby + kbh * 0.5), TrackpadHit::SwitchKeyboardBtn);
+        let (agx, agy, agw, agh) = z.switch_agent_btn.expect("agent switch");
+        assert_eq!(z.hit_test(agx + agw * 0.5, agy + agh * 0.5), TrackpadHit::SwitchAgentBtn);
         let (sgx, sgy, sgw, sgh) = z.settings_btn;
         assert_eq!(z.hit_test(sgx + sgw * 0.5, sgy + sgh * 0.5), TrackpadHit::SettingsBtn);
         let (zix, ziy, ziw, zih) = z.zoom_in_btn;
@@ -3826,12 +4022,20 @@ mod tests {
         let l = SettingsUiLayout::compute(1696, 1200);
         assert_eq!(l.hit_test(l.close_btn.0 + 5.0, l.close_btn.1 + 5.0), SettingsHit::CloseBtn);
         assert_eq!(
-            l.hit_test(l.default_kb_87.0 + 5.0, l.default_kb_87.1 + 5.0),
-            SettingsHit::DefaultKeyboardKeyboard
+            l.hit_test(l.toggle_mouse.0 + 5.0, l.toggle_mouse.1 + 5.0),
+            SettingsHit::ToggleMousePanel
         );
         assert_eq!(
-            l.hit_test(l.default_kb_agent.0 + 5.0, l.default_kb_agent.1 + 5.0),
-            SettingsHit::DefaultKeyboardAgent
+            l.hit_test(l.toggle_kb.0 + 5.0, l.toggle_kb.1 + 5.0),
+            SettingsHit::ToggleKeyboardPanel
+        );
+        assert_eq!(
+            l.hit_test(l.toggle_agent.0 + 5.0, l.toggle_agent.1 + 5.0),
+            SettingsHit::ToggleAgentPanel
+        );
+        assert_eq!(
+            l.hit_test(l.retile_btn.0 + 5.0, l.retile_btn.1 + 5.0),
+            SettingsHit::RetileLayout
         );
         assert_eq!(
             l.hit_test(l.agent_config_btn.0 + 5.0, l.agent_config_btn.1 + 5.0),
@@ -3844,7 +4048,7 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_and_agent_headers_expose_settings_and_trackpad_has_one_keyboard_switch() {
+    fn keyboard_agent_and_trackpad_headers_expose_co_display_toggles_and_settings() {
         let cfg = crate::config::AppConfig::default();
         let kb = crate::keyboard::KeyboardLayout::compute(1.0, 10, true)
             .with_agent_switch(true)
@@ -3854,6 +4058,7 @@ mod tests {
         assert!(ag.settings_btn.is_some());
         let tp = TrackpadZones::compute(&cfg.trackpad, 1.0);
         assert!(tp.switch_keyboard_btn.is_some());
+        assert!(tp.switch_agent_btn.is_some());
         let (sx, sy, sw, sh) = tp.settings_btn;
         assert_eq!(tp.hit_test(sx + sw * 0.5, sy + sh * 0.5), TrackpadHit::SettingsBtn);
     }
@@ -3885,6 +4090,8 @@ mod tests {
             Some(0),
             &mods,
             true,
+            false,
+            true,
             &palette,
             &font,
         );
@@ -3894,7 +4101,7 @@ mod tests {
     }
 
     #[test]
-    fn draw_agent_pad_renders_custom_zones_and_sparkle_ball_without_panic() {
+    fn draw_agent_pad_renders_custom_zones_and_sparkle_and_multi_ball_without_panic() {
         use crate::config::AppConfig;
 
         let cfg = AppConfig::default();
@@ -3915,6 +4122,8 @@ mod tests {
             false,
             Some(160.0),
             false,
+            true,
+            false,
             &palette,
             &font,
         );
@@ -3928,11 +4137,27 @@ mod tests {
             ModeId::Agent,
             false,
             false,
+            false,
             1.0,
             &palette,
             &font,
         );
         assert!(ball_px.data().chunks_exact(4).any(|px| px[3] > 0));
+
+        let mut multi_ball_px = Pixmap::new(136, 136).unwrap();
+        draw_ball(
+            &mut multi_ball_px,
+            2.0,
+            54.0,
+            ModeId::Agent,
+            true,
+            false,
+            true,
+            1.0,
+            &palette,
+            &font,
+        );
+        assert!(multi_ball_px.data().chunks_exact(4).any(|px| px[3] > 0));
     }
 
     #[test]
@@ -3959,6 +4184,8 @@ mod tests {
             &cfg.agent,
             &state,
             true,
+            true,
+            false,
             &palette,
             &font,
         );
