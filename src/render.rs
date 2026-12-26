@@ -423,6 +423,11 @@ fn prefer_builtin_vector_icon(ch: char) -> bool {
             | '⋯'
             | '‹'
             | '›'
+            | '🗂'
+            | '🖍'
+            | '💧'
+            | '🔴'
+            | '↻'
     )
 }
 
@@ -910,6 +915,81 @@ fn draw_builtin_vector_icon(
                 pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
             }
         }
+        '🗂' => {
+            if let Some(back) =
+                build_rounded_rect_path(cx - r * 0.72, cy - r * 0.76, r * 1.56, r * 1.12, r * 0.18)
+            {
+                pixmap.stroke_path(&back, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+            if let Some(front) =
+                build_rounded_rect_path(cx - r * 0.88, cy - r * 0.34, r * 1.56, r * 1.12, r * 0.18)
+            {
+                pixmap.stroke_path(&front, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.56, cy + r * 0.08);
+            pb.line_to(cx + r * 0.34, cy + r * 0.08);
+            pb.move_to(cx - r * 0.56, cy + r * 0.42);
+            pb.line_to(cx + r * 0.14, cy + r * 0.42);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '🖍' => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.74, cy + r * 0.56);
+            pb.line_to(cx - r * 0.54, cy + r * 0.06);
+            pb.line_to(cx + r * 0.34, cy - r * 0.82);
+            pb.line_to(cx + r * 0.76, cy - r * 0.40);
+            pb.line_to(cx - r * 0.12, cy + r * 0.48);
+            pb.close();
+            pb.move_to(cx - r * 0.82, cy + r * 0.82);
+            pb.line_to(cx + r * 0.68, cy + r * 0.82);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '💧' => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx, cy - r * 0.88);
+            pb.quad_to(cx + r * 0.74, cy + r * 0.05, cx + r * 0.62, cy + r * 0.42);
+            pb.quad_to(cx + r * 0.46, cy + r * 0.88, cx, cy + r * 0.88);
+            pb.quad_to(cx - r * 0.46, cy + r * 0.88, cx - r * 0.62, cy + r * 0.42);
+            pb.quad_to(cx - r * 0.74, cy + r * 0.05, cx, cy - r * 0.88);
+            pb.close();
+            if let Some(p) = pb.finish() {
+                pixmap.fill_path(&p, &stroke_paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+        '🔴' => {
+            if let Some(c) = PathBuilder::from_circle(cx, cy, r * 0.68) {
+                pixmap.fill_path(&c, &stroke_paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+        '↻' => {
+            let rr = r * 0.68;
+            let mut pb = PathBuilder::new();
+            let steps = 14;
+            for i in 0..=steps {
+                let a = -PI * 0.75 + (i as f32 / steps as f32) * (PI * 1.55);
+                let px = cx + rr * a.cos();
+                let py = cy + rr * a.sin();
+                if i == 0 {
+                    pb.move_to(px, py);
+                } else {
+                    pb.line_to(px, py);
+                }
+            }
+            let tip_a = -PI * 0.75 + PI * 1.55;
+            let tx = cx + rr * tip_a.cos();
+            let ty = cy + rr * tip_a.sin();
+            pb.move_to(tx - r * 0.36, ty - r * 0.14);
+            pb.line_to(tx, ty);
+            pb.line_to(tx + r * 0.14, ty - r * 0.38);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
         _ => {}
     }
 }
@@ -943,7 +1023,7 @@ pub fn resolve_context_tint_color(tint: ContextThemeTint, palette: &ResolvedPale
     }
 }
 
-/// 计算悬浮球右下角感应角标的局部逻辑圆心与半径 `(cx, cy, r)`
+/// 计算悬浮球右下角信息徽章的局部逻辑圆心与半径 `(cx, cy, r)`
 pub fn ball_badge_geometry(ball_surf_size: u32, ball_diameter: u32) -> (f64, f64, f64) {
     let half = (ball_surf_size as f64) * 0.5;
     let r = (ball_diameter as f64) * 0.5;
@@ -951,15 +1031,6 @@ pub fn ball_badge_geometry(ball_surf_size: u32, ball_diameter: u32) -> (f64, f64
     let by = (half + r * 0.66).min(ball_surf_size as f64 - 11.0);
     let br = (r * 0.38).clamp(9.2, 13.0);
     (bx, by, br)
-}
-
-/// 检测点击局部坐标是否命中悬浮球右下角的感应角标热区
-pub fn hit_test_ball_badge(ball_surf_size: u32, ball_diameter: u32, lx: f64, ly: f64) -> bool {
-    let (bx, by, br) = ball_badge_geometry(ball_surf_size, ball_diameter);
-    let dx = lx - bx;
-    let dy = ly - by;
-    let hit_r = br + 4.0;
-    (dx * dx + dy * dy) <= hit_r * hit_r
 }
 
 /// 渲染悬浮球表面（支持收起态、单面板展开态、多面板同屏平铺态徽标与智能情境感应角标）
@@ -1080,17 +1151,18 @@ pub fn draw_ball(
         match mode {
             ModeId::Ball => {
                 if let Some(ch) = orb_visual.and_then(|o| o.center_icon) {
+                    let halo_alpha = if ch == '🖍' { 84 } else { 44 };
                     let halo = ctx_tint_col
                         .unwrap_or(palette.accent)
-                        .with_alpha(44)
+                        .with_alpha(halo_alpha)
                         .scale_alpha(opacity);
-                    fill_circle(pixmap, cx, cy, r * 0.66, halo);
+                    fill_circle(pixmap, cx, cy, r * 0.72, halo);
                     let glyph_col = if pressed {
                         palette.accent
                     } else {
                         ctx_tint_col
                             .unwrap_or(palette.fg)
-                            .with_alpha(246)
+                            .with_alpha(248)
                             .scale_alpha(opacity)
                     };
                     let s = ch.to_string();
@@ -1216,8 +1288,11 @@ pub fn draw_ball(
         }
     }
 
-    // 绘制右下角智能感应角标（如选项 1 待命态下的 `🪟`、多选计数徽章或折叠提示）
-    if let Some(badge_txt) = orb_visual.and_then(|o| o.badge_text.as_deref()) {
+    // 绘制右下角非点击态信息徽章（如 Finder 多选文件计数 `3`、撤销护盾 `↶`；可点击快捷入口由浮球下方独立大尺寸胶囊 BallPills 承载）
+    if let Some(badge_txt) = orb_visual
+        .filter(|o| !o.badge_clickable_to_expand)
+        .and_then(|o| o.badge_text.as_deref())
+    {
         if !badge_txt.is_empty() {
             let surf_logical = (w / scale.max(1.0)).round() as u32;
             let (bx_l, by_l, br_l) = ball_badge_geometry(surf_logical, ball_diameter.round() as u32);
@@ -3076,7 +3151,7 @@ pub fn draw_agent_pad(
             out_scale,
             hs,
             voice_rect,
-            "🎤 语音",
+            if voice_flash { "🔴 停止" } else { "🎤 语音" },
             11.0 * hs,
             voice_flash,
             palette,
@@ -3182,15 +3257,34 @@ pub fn draw_agent_pad(
     let item_r = (9.0 * layout.scale.clamp(0.72, 1.35)) * out_scale;
     for (idx, card) in layout.cards.iter().enumerate() {
         let (cx, cy, cw, ch) = scale_rect(card.rect, out_scale);
-        let active =
-            pressed_cards.get(idx).copied().unwrap_or(false) || flashing_card == Some(idx);
+        let is_voice_card = matches!(card.action.trim(), "voice" | "voice_input");
+        let voice_lit = is_voice_card && voice_flash;
+        let active = pressed_cards.get(idx).copied().unwrap_or(false)
+            || flashing_card == Some(idx)
+            || voice_lit;
+        let eff_style = if voice_lit {
+            AgentCardStyle::Danger
+        } else {
+            card.style
+        };
         let (fill_col, border_col, border_w, main_fg, sub_fg) =
-            resolve_agent_card_colors(card.style, active, out_scale, palette);
+            resolve_agent_card_colors(eff_style, active, out_scale, palette);
 
         fill_rounded_rect(pixmap, cx, cy, cw, ch, item_r, fill_col);
         stroke_rounded_rect(pixmap, cx, cy, cw, ch, item_r, border_w, border_col);
 
-        if card.sub.is_empty() {
+        let disp_label = if voice_lit {
+            "🔴 正在说话"
+        } else {
+            card.label.as_str()
+        };
+        let disp_sub = if voice_lit && !card.sub.is_empty() {
+            "再次点按或松开停止"
+        } else {
+            card.sub.as_str()
+        };
+
+        if disp_sub.is_empty() {
             let base_px = if ch > 54.0 * out_scale {
                 14.5 * ks
             } else {
@@ -3198,7 +3292,7 @@ pub fn draw_agent_pad(
             };
             font.draw_text_fitted(
                 &mut pixmap.as_mut(),
-                &card.label,
+                disp_label,
                 cx + cw * 0.5,
                 cy + ch * 0.51,
                 base_px,
@@ -3214,7 +3308,7 @@ pub fn draw_agent_pad(
             let sub_px = (9.8 * ks).max(8.0 * out_scale);
             font.draw_text_fitted(
                 &mut pixmap.as_mut(),
-                &card.label,
+                disp_label,
                 cx + cw * 0.5,
                 cy + ch * 0.38,
                 main_px,
@@ -3223,7 +3317,7 @@ pub fn draw_agent_pad(
             );
             font.draw_text_fitted(
                 &mut pixmap.as_mut(),
-                &card.sub,
+                disp_sub,
                 cx + cw * 0.5,
                 cy + ch * 0.72,
                 sub_px,
@@ -3675,7 +3769,7 @@ pub fn draw_agent_config(
     let chip_font = (10.0 * ss).clamp(6.5 * out_scale, 20.0 * out_scale);
     let label_font = (10.4 * ss).clamp(6.5 * out_scale, 20.0 * out_scale);
 
-    // 3. 语音快捷键行
+    // 3. 语音快捷键行（含「按住说 / 按一下」双模式切换）
     let (vlx, vly, vlw, vlh) = scale_rect(cfg_layout.voice_label_rect, out_scale);
     font.draw_text_fitted(
         &mut pixmap.as_mut(),
@@ -3685,6 +3779,18 @@ pub fn draw_agent_config(
         label_font,
         vlw - 2.0 * out_scale,
         palette.fg.with_alpha(225),
+    );
+    let voice_is_tap = cfg.voice_mode.eq_ignore_ascii_case("tap");
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        s,
+        cfg_layout.voice_mode_rect,
+        if voice_is_tap { "按一下" } else { "按住说" },
+        chip_font,
+        voice_is_tap,
+        palette,
+        font,
     );
     let current_voice = cfg.voice_key.trim().to_ascii_uppercase();
     for (i, r) in &cfg_layout.voice_buttons {
@@ -4276,6 +4382,10 @@ pub struct SettingsCenterViewState {
     pub selected_item_idx: usize,
     pub right_tab: SettingsRightTab,
     pub editing: Option<(SettingsEditField, String)>,
+    pub voice_key_short: String,
+    pub voice_mode_tap: bool,
+    pub capturing_voice_key: bool,
+    pub ball_hidden: bool,
 }
 
 impl Default for SettingsCenterViewState {
@@ -4289,6 +4399,14 @@ impl Default for SettingsCenterViewState {
             selected_item_idx: 0,
             right_tab: SettingsRightTab::Library,
             editing: None,
+            voice_key_short: if cfg!(target_os = "macos") {
+                "右Opt".into()
+            } else {
+                "右Alt".into()
+            },
+            voice_mode_tap: false,
+            capturing_voice_key: false,
+            ball_hidden: false,
         }
     }
 }
@@ -4410,6 +4528,7 @@ pub enum SettingsHit {
     RetileLayout,
     RestoreOn,
     RestoreOff,
+    TapRing,
     TapLast,
     TapCycle,
     ToggleSmartContext,
@@ -4418,7 +4537,12 @@ pub enum SettingsHit {
     ContextScaleOut,
     ContextScaleReset,
     ContextScaleIn,
+    VoiceModeHold,
+    VoiceModeTap,
+    VoiceCyclePreset,
+    VoiceToggleCapture,
     OpenAgentConfig,
+    ToggleHideBall,
     ResetAllPositions,
     QuitApp,
     // 版本与自动更新页
@@ -4484,6 +4608,7 @@ pub struct SettingsUiLayout {
     pub retile_btn: (f64, f64, f64, f64),
     pub restore_on: (f64, f64, f64, f64),
     pub restore_off: (f64, f64, f64, f64),
+    pub tap_ring: (f64, f64, f64, f64),
     pub tap_last: (f64, f64, f64, f64),
     pub tap_cycle: (f64, f64, f64, f64),
     pub smart_ctx_toggle: (f64, f64, f64, f64),
@@ -4492,12 +4617,17 @@ pub struct SettingsUiLayout {
     pub ctx_scale_out: (f64, f64, f64, f64),
     pub ctx_scale_reset: (f64, f64, f64, f64),
     pub ctx_scale_in: (f64, f64, f64, f64),
+    pub voice_mode_hold_btn: (f64, f64, f64, f64),
+    pub voice_mode_tap_btn: (f64, f64, f64, f64),
+    pub voice_preset_btn: (f64, f64, f64, f64),
+    pub voice_capture_btn: (f64, f64, f64, f64),
     pub agent_config_btn: (f64, f64, f64, f64),
+    pub hide_ball_btn: (f64, f64, f64, f64),
     pub reset_pos_btn: (f64, f64, f64, f64),
     pub quit_btn: (f64, f64, f64, f64),
     pub gen_label_x: f64,
     pub gen_label_w: f64,
-    pub gen_rows_y: [f64; 7],
+    pub gen_rows_y: [f64; 8],
     pub gen_note_y: f64,
     // 版本与自动更新页几何（Updates 视图）
     pub upd_auto_row_y: f64,
@@ -4643,12 +4773,12 @@ impl SettingsUiLayout {
         let gap = (6.0 * s).max(3.5);
         let gap_std = (8.0 * s).max(4.5);
 
-        // 2A. 通用与面板设置（7 行）
-        let gen_btn_h = (33.0 * s).max(20.0);
-        let gen_step = (60.0 * s).max(34.0);
-        let mut gen_rows_y = [0.0; 7];
+        // 2A. 通用与面板设置（8 行）
+        let gen_btn_h = (31.0 * s).max(19.0);
+        let gen_step = (53.0 * s).max(31.0);
+        let mut gen_rows_y = [0.0; 8];
         for (i, slot) in gen_rows_y.iter_mut().enumerate() {
-            *slot = body_y + (8.0 * s).max(4.0) + (i as f64) * gen_step;
+            *slot = body_y + (6.0 * s).max(3.5) + (i as f64) * gen_step;
         }
         let gen_right = right_edge - (10.0 * s).max(5.0);
 
@@ -4665,9 +4795,10 @@ impl SettingsUiLayout {
         let restore_off = (gen_right - w72, gen_rows_y[1], w72, gen_btn_h);
         let restore_on = (restore_off.0 - gap_std - w72, gen_rows_y[1], w72, gen_btn_h);
 
-        let w98 = (98.0 * s).max(56.0);
-        let tap_cycle = (gen_right - w98, gen_rows_y[2], w98, gen_btn_h);
-        let tap_last = (tap_cycle.0 - gap_std - w98, gen_rows_y[2], w98, gen_btn_h);
+        let w_tap = (74.0 * s).max(44.0);
+        let tap_cycle = (gen_right - w_tap, gen_rows_y[2], w_tap, gen_btn_h);
+        let tap_last = (tap_cycle.0 - gap - w_tap, gen_rows_y[2], w_tap, gen_btn_h);
+        let tap_ring = (tap_last.0 - gap - w_tap, gen_rows_y[2], w_tap, gen_btn_h);
 
         let w_pos = (68.0 * s).max(40.0);
         let w_sw = (66.0 * s).max(40.0);
@@ -4696,22 +4827,47 @@ impl SettingsUiLayout {
             gen_btn_h,
         );
 
-        let w158 = (158.0 * s).max(92.0);
-        let agent_config_btn = (gen_right - w158, gen_rows_y[5], w158, gen_btn_h);
+        let w_vcap = (76.0 * s).max(46.0);
+        let w_vkey = (86.0 * s).max(52.0);
+        let w_vmode = (56.0 * s).max(34.0);
+        let voice_capture_btn = (gen_right - w_vcap, gen_rows_y[5], w_vcap, gen_btn_h);
+        let voice_preset_btn = (
+            voice_capture_btn.0 - gap - w_vkey,
+            gen_rows_y[5],
+            w_vkey,
+            gen_btn_h,
+        );
+        let voice_mode_tap_btn = (
+            voice_preset_btn.0 - gap - w_vmode,
+            gen_rows_y[5],
+            w_vmode,
+            gen_btn_h,
+        );
+        let voice_mode_hold_btn = (
+            voice_mode_tap_btn.0 - gap - w_vmode,
+            gen_rows_y[5],
+            w_vmode,
+            gen_btn_h,
+        );
 
-        let w106 = (106.0 * s).max(62.0);
-        let quit_btn = (gen_right - w106, gen_rows_y[6], w106, gen_btn_h);
-        let reset_pos_btn = (quit_btn.0 - gap_std - w106, gen_rows_y[6], w106, gen_btn_h);
+        let w158 = (158.0 * s).max(92.0);
+        let agent_config_btn = (gen_right - w158, gen_rows_y[6], w158, gen_btn_h);
+
+        let w92 = (92.0 * s).max(54.0);
+        let quit_btn = (gen_right - w92, gen_rows_y[7], w92, gen_btn_h);
+        let reset_pos_btn = (quit_btn.0 - gap - w92, gen_rows_y[7], w92, gen_btn_h);
+        let hide_ball_btn = (reset_pos_btn.0 - gap - w92, gen_rows_y[7], w92, gen_btn_h);
 
         let gen_label_x = right_pane_x + (12.0 * s).max(6.0);
         let min_ctrl_x = toggle_mouse
             .0
             .min(restore_on.0)
-            .min(tap_last.0)
+            .min(tap_ring.0)
             .min(smart_ctx_toggle.0)
             .min(ctx_scale_out.0)
+            .min(voice_mode_hold_btn.0)
             .min(agent_config_btn.0)
-            .min(reset_pos_btn.0);
+            .min(hide_ball_btn.0);
         let gen_label_w = (min_ctrl_x - gen_label_x - (10.0 * s)).max(60.0);
         let gen_note_y = body_y + body_h - (12.0 * s).max(7.0);
 
@@ -5007,6 +5163,7 @@ impl SettingsUiLayout {
             retile_btn,
             restore_on,
             restore_off,
+            tap_ring,
             tap_last,
             tap_cycle,
             smart_ctx_toggle,
@@ -5015,7 +5172,12 @@ impl SettingsUiLayout {
             ctx_scale_out,
             ctx_scale_reset,
             ctx_scale_in,
+            voice_mode_hold_btn,
+            voice_mode_tap_btn,
+            voice_preset_btn,
+            voice_capture_btn,
             agent_config_btn,
+            hide_ball_btn,
             reset_pos_btn,
             quit_btn,
             gen_label_x,
@@ -5118,6 +5280,9 @@ impl SettingsUiLayout {
                 if point_in_rect(lx, ly, self.restore_off) {
                     return SettingsHit::RestoreOff;
                 }
+                if point_in_rect(lx, ly, self.tap_ring) {
+                    return SettingsHit::TapRing;
+                }
                 if point_in_rect(lx, ly, self.tap_last) {
                     return SettingsHit::TapLast;
                 }
@@ -5142,8 +5307,23 @@ impl SettingsUiLayout {
                 if point_in_rect(lx, ly, self.ctx_scale_in) {
                     return SettingsHit::ContextScaleIn;
                 }
+                if point_in_rect(lx, ly, self.voice_mode_hold_btn) {
+                    return SettingsHit::VoiceModeHold;
+                }
+                if point_in_rect(lx, ly, self.voice_mode_tap_btn) {
+                    return SettingsHit::VoiceModeTap;
+                }
+                if point_in_rect(lx, ly, self.voice_preset_btn) {
+                    return SettingsHit::VoiceCyclePreset;
+                }
+                if point_in_rect(lx, ly, self.voice_capture_btn) {
+                    return SettingsHit::VoiceToggleCapture;
+                }
                 if point_in_rect(lx, ly, self.agent_config_btn) {
                     return SettingsHit::OpenAgentConfig;
+                }
+                if point_in_rect(lx, ly, self.hide_ball_btn) {
+                    return SettingsHit::ToggleHideBall;
                 }
                 if point_in_rect(lx, ly, self.reset_pos_btn) {
                     return SettingsHit::ResetAllPositions;
@@ -5828,18 +6008,31 @@ pub fn draw_settings(
                 layout,
                 layout.gen_rows_y[2],
                 "单击悬浮球",
-                "整体收起/恢复上次布局，或按顺序循环切换布局",
+                "快捷圆环(双击秒开面板)，或单击直接开关/循环面板",
                 font,
                 palette,
             );
-            let tap_last_active = !ball_tap_mode.eq_ignore_ascii_case("cycle");
+            let tap_cycle_active = ball_tap_mode.eq_ignore_ascii_case("cycle");
+            let tap_last_active = ball_tap_mode.eq_ignore_ascii_case("last");
+            let tap_ring_active = !tap_cycle_active && !tap_last_active;
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.tap_ring,
+                "快捷圆环",
+                10.4 * hs * out_scale,
+                tap_ring_active,
+                palette,
+                font,
+            );
             draw_header_chip(
                 pixmap,
                 out_scale,
                 hs * out_scale,
                 layout.tap_last,
-                "直达上次",
-                10.8 * hs * out_scale,
+                "开关面板",
+                10.4 * hs * out_scale,
                 tap_last_active,
                 palette,
                 font,
@@ -5849,9 +6042,9 @@ pub fn draw_settings(
                 out_scale,
                 hs * out_scale,
                 layout.tap_cycle,
-                "循环切换",
-                10.8 * hs * out_scale,
-                !tap_last_active,
+                "循环布局",
+                10.4 * hs * out_scale,
+                tap_cycle_active,
                 palette,
                 font,
             );
@@ -5951,8 +6144,68 @@ pub fn draw_settings(
                 out_scale,
                 layout,
                 layout.gen_rows_y[5],
+                "语音按键与触发方式",
+                "支持按住说/按一下说，点「键」轮换预设或点「录制按键」捕获",
+                font,
+                palette,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.voice_mode_hold_btn,
+                "按住说",
+                10.2 * hs * out_scale,
+                !view.voice_mode_tap,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.voice_mode_tap_btn,
+                "按一下",
+                10.2 * hs * out_scale,
+                view.voice_mode_tap,
+                palette,
+                font,
+            );
+            let preset_lbl = format!("键: {}", view.voice_key_short);
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.voice_preset_btn,
+                &preset_lbl,
+                10.0 * hs * out_scale,
+                false,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.voice_capture_btn,
+                if view.capturing_voice_key {
+                    "🔴 请按键…"
+                } else {
+                    "录制按键"
+                },
+                10.0 * hs * out_scale,
+                view.capturing_voice_key,
+                palette,
+                font,
+            );
+
+            draw_settings_row(
+                pixmap,
+                out_scale,
+                layout,
+                layout.gen_rows_y[6],
                 "Agent 键盘卡片",
-                "自定义 AI Agent 分区、卡片、预设与语音按键",
+                "自定义 AI Agent 分区、卡片、预设与语音键高级编辑",
                 font,
                 palette,
             );
@@ -5972,9 +6225,9 @@ pub fn draw_settings(
                 pixmap,
                 out_scale,
                 layout,
-                layout.gen_rows_y[6],
-                "位置重置与程序退出",
-                "复位所有浮窗默认坐标，或安全退出 GestureGear",
+                layout.gen_rows_y[7],
+                "隐藏浮球、位置重置与退出",
+                "顶栏菜单也可随时开启/恢复悬浮球，或复位坐标与退出",
                 font,
                 palette,
             );
@@ -5982,9 +6235,24 @@ pub fn draw_settings(
                 pixmap,
                 out_scale,
                 hs * out_scale,
+                layout.hide_ball_btn,
+                if view.ball_hidden {
+                    "显示悬浮球"
+                } else {
+                    "隐藏悬浮球"
+                },
+                10.2 * hs * out_scale,
+                view.ball_hidden,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
                 layout.reset_pos_btn,
-                "重置所有位置",
-                10.4 * hs * out_scale,
+                "重置位置",
+                10.2 * hs * out_scale,
                 false,
                 palette,
                 font,
@@ -5995,7 +6263,7 @@ pub fn draw_settings(
                 hs,
                 layout.quit_btn,
                 "退出程序",
-                10.8 * hs * out_scale,
+                10.6 * hs * out_scale,
                 palette,
                 font,
             );
@@ -7259,13 +7527,13 @@ fn draw_settings_row(
     let hs = s.clamp(0.68, 1.26);
     let cx = (layout.gen_label_x + layout.gen_label_w * 0.5) as f32 * out_scale;
     let max_w = layout.gen_label_w as f32 * out_scale;
-    let y = (row_y + 16.5 * layout.scale) as f32 * out_scale;
+    let y = (row_y + 15.0 * layout.scale) as f32 * out_scale;
     font.draw_text_fitted(
         &mut pixmap.as_mut(),
         title,
         cx,
-        y - 6.0 * hs * out_scale,
-        11.8 * hs * out_scale,
+        y - 5.5 * hs * out_scale,
+        11.6 * hs * out_scale,
         max_w,
         palette.fg.with_alpha(238),
     );
@@ -7273,10 +7541,111 @@ fn draw_settings_row(
         &mut pixmap.as_mut(),
         sub,
         cx,
-        y + 8.5 * hs * out_scale,
-        9.4 * hs * out_scale,
+        y + 8.0 * hs * out_scale,
+        9.2 * hs * out_scale,
         max_w,
         palette.fg.with_alpha(138),
+    );
+}
+
+// ============================================================================
+// 手机式双水滴文本选区拖动手柄（Teardrop Selection Handles）
+// ============================================================================
+
+pub const SEL_HANDLE_W: u32 = 38;
+pub const SEL_HANDLE_H: u32 = 44;
+
+/// 计算水滴手柄浮窗左上角屏幕逻辑坐标（起点向左下垂挂、终点向右下垂挂，单字符选区也零重叠）
+pub fn selection_handle_window_origin(tip_x: f64, tip_y: f64, is_start: bool) -> (i32, i32) {
+    let tip_local_x = if is_start { 31.0 } else { 7.0 };
+    (
+        (tip_x - tip_local_x).round() as i32,
+        (tip_y + 1.0).round() as i32,
+    )
+}
+
+/// 由水滴手柄浮窗左上角屏幕逻辑坐标反推其顶部尖端屏幕逻辑坐标 `(tip_x, tip_y)`
+pub fn selection_handle_tip_from_window(win_x: f64, win_y: f64, is_start: bool) -> (f64, f64) {
+    let tip_local_x = if is_start { 31.0 } else { 7.0 };
+    (win_x + tip_local_x, win_y - 1.0)
+}
+
+/// 渲染手机式文本选区水滴拖动手柄（起点向左斜垂、终点向右斜垂，带高对比描边与中心触控握点）
+pub fn draw_selection_teardrop(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    is_start: bool,
+    active: bool,
+) {
+    pixmap.fill(Color::TRANSPARENT);
+    let s = out_scale.max(1.0);
+    let tx = (if is_start { 31.0 } else { 7.0 }) * s;
+    let ty = 2.2 * s;
+    let bcx = (if is_start { 16.5 } else { 21.5 }) * s;
+    let bcy = 27.0 * s;
+    let br = 12.6 * s;
+
+    let build_drop = |ox: f32, oy: f32, extra_r: f32| -> Option<tiny_skia::Path> {
+        let cx = bcx + ox;
+        let cy = bcy + oy;
+        let tip_x = tx + ox;
+        let tip_y = ty + oy;
+        let rad = (br + extra_r).max(2.0);
+        let dx = tip_x - cx;
+        let dy = tip_y - cy;
+        let dist = (dx * dx + dy * dy).sqrt().max(rad + 0.5);
+        let alpha = dy.atan2(dx);
+        let spread = (rad / dist).clamp(-0.98, 0.98).acos();
+        let a_start = alpha + spread;
+        let arc_span = TAU - 2.0 * spread;
+
+        let mut pb = PathBuilder::new();
+        pb.move_to(tip_x, tip_y);
+        let steps = 22usize;
+        for i in 0..=steps {
+            let a = a_start + arc_span * (i as f32 / steps as f32);
+            pb.line_to(cx + rad * a.cos(), cy + rad * a.sin());
+        }
+        pb.close();
+        pb.finish()
+    };
+
+    if let Some(shadow) = build_drop(0.0, 1.4 * s, 1.4 * s) {
+        let mut sp = Paint::default();
+        sp.set_color(Color::from_rgba8(0, 0, 0, if active { 115 } else { 88 }));
+        sp.anti_alias = true;
+        pixmap.fill_path(&shadow, &sp, FillRule::Winding, Transform::identity(), None);
+    }
+
+    if let Some(drop_path) = build_drop(0.0, 0.0, if active { 0.8 * s } else { 0.0 }) {
+        let fill_col = if active {
+            RgbaColor::new(56, 189, 248, 252)
+        } else {
+            RgbaColor::new(14, 165, 233, 238)
+        };
+        let mut fp = Paint::default();
+        fp.set_color(to_skia_color(fill_col));
+        fp.anti_alias = true;
+        pixmap.fill_path(&drop_path, &fp, FillRule::Winding, Transform::identity(), None);
+
+        let mut bp = Paint::default();
+        bp.set_color(Color::from_rgba8(255, 255, 255, 245));
+        bp.anti_alias = true;
+        let stroke = Stroke {
+            width: 1.75 * s,
+            line_join: LineJoin::Round,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&drop_path, &bp, &stroke, Transform::identity(), None);
+    }
+
+    fill_circle(
+        pixmap,
+        bcx,
+        bcy,
+        if active { 3.8 * s } else { 3.1 * s },
+        RgbaColor::new(255, 255, 255, 242),
     );
 }
 
@@ -7425,6 +7794,18 @@ mod tests {
             SettingsHit::RetileLayout
         );
         assert_eq!(
+            l.hit_test(l.tap_ring.0 + 5.0, l.tap_ring.1 + 5.0, &view, false, &upd),
+            SettingsHit::TapRing
+        );
+        assert_eq!(
+            l.hit_test(l.tap_last.0 + 5.0, l.tap_last.1 + 5.0, &view, false, &upd),
+            SettingsHit::TapLast
+        );
+        assert_eq!(
+            l.hit_test(l.tap_cycle.0 + 5.0, l.tap_cycle.1 + 5.0, &view, false, &upd),
+            SettingsHit::TapCycle
+        );
+        assert_eq!(
             l.hit_test(
                 l.smart_ctx_toggle.0 + 5.0,
                 l.smart_ctx_toggle.1 + 5.0,
@@ -7453,6 +7834,46 @@ mod tests {
                 &upd
             ),
             SettingsHit::SmartContextPosCursor
+        );
+        assert_eq!(
+            l.hit_test(
+                l.voice_mode_hold_btn.0 + 5.0,
+                l.voice_mode_hold_btn.1 + 5.0,
+                &view,
+                false,
+                &upd
+            ),
+            SettingsHit::VoiceModeHold
+        );
+        assert_eq!(
+            l.hit_test(
+                l.voice_mode_tap_btn.0 + 5.0,
+                l.voice_mode_tap_btn.1 + 5.0,
+                &view,
+                false,
+                &upd
+            ),
+            SettingsHit::VoiceModeTap
+        );
+        assert_eq!(
+            l.hit_test(
+                l.voice_capture_btn.0 + 5.0,
+                l.voice_capture_btn.1 + 5.0,
+                &view,
+                false,
+                &upd
+            ),
+            SettingsHit::VoiceToggleCapture
+        );
+        assert_eq!(
+            l.hit_test(
+                l.hide_ball_btn.0 + 5.0,
+                l.hide_ball_btn.1 + 5.0,
+                &view,
+                false,
+                &upd
+            ),
+            SettingsHit::ToggleHideBall
         );
         assert_eq!(
             l.hit_test(
@@ -7631,6 +8052,7 @@ mod tests {
             '✓', '⚡', '✕', '⏹', '↵', '⇄', '␣', '✦', '▲', '▼', '↑', '↓', '←', '→', '−', '×', '📋',
             '🎤', '⚙', '⌘', '确', '复', '🪟', '📄', '📁', '📦', '🗑', '👁', '✎', '☑', '☐', '↶',
             '↩', '⏏', '◧', '◨', '⬒', '⬓', '⛶', '❐', '⊡', '🔍', '⌨', '✂', '🧹', '↗', '⋯', '‹', '›',
+            '🗂', '🖍', '💧', '🔴', '↻',
         ];
         for ch in icons {
             let mut px = Pixmap::new(64, 64).unwrap();
@@ -7835,5 +8257,45 @@ mod tests {
             &font,
         );
         assert!(cpx.data().chunks_exact(4).any(|p| p[3] > 0));
+    }
+
+    #[test]
+    fn armed_touch_select_ball_and_teardrop_handles_render_cleanly() {
+        use crate::config::AppConfig;
+
+        let cfg = AppConfig::default();
+        let palette = cfg.resolve_palette();
+        let font = FontRenderer::load_system_cjk();
+
+        let armed_orb = BallOrbVisual {
+            center_icon: Some('🖍'),
+            tint: Some(ContextThemeTint::MultiSelect),
+            badge_text: None,
+            badge_clickable_to_expand: false,
+        };
+        let mut ball_px = Pixmap::new(68 * 2, 68 * 2).unwrap();
+        draw_ball(
+            &mut ball_px,
+            2.0,
+            54.0,
+            ModeId::Ball,
+            false,
+            false,
+            false,
+            1.0,
+            Some(&armed_orb),
+            &palette,
+            &font,
+        );
+        assert!(ball_px.data().chunks_exact(4).any(|p| p[3] > 0));
+
+        for is_start in [true, false] {
+            let (wx, wy) = selection_handle_window_origin(400.0, 320.0, is_start);
+            let (tx, ty) = selection_handle_tip_from_window(wx as f64, wy as f64, is_start);
+            assert!((tx - 400.0).abs() <= 1.0 && (ty - 320.0).abs() <= 1.0);
+            let mut h_px = Pixmap::new(SEL_HANDLE_W * 2, SEL_HANDLE_H * 2).unwrap();
+            draw_selection_teardrop(&mut h_px, 2.0, is_start, is_start);
+            assert!(h_px.data().chunks_exact(4).any(|p| p[3] > 0));
+        }
     }
 }

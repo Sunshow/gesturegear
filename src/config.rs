@@ -29,7 +29,8 @@ pub struct AppConfig {
     /// 启动与后台是否自动检查 GitHub Releases 新版本（默认 true：启动 8 秒后及每 6 小时静默检查）
     pub auto_check_updates: bool,
     /// 单击悬浮球的行为：
-    /// - "last"（默认）: 悬浮球态下单击直接打开上次使用的面板；面板态下单击收起回悬浮球
+    /// - "ring"（默认）: 仿 iOS 小白点，平时仅保留纯净悬浮球，单击展开按场景定制的大扇区快捷环（点完即收），双击秒开/秒关上次面板
+    /// - "last"        : 悬浮球态下单击直接打开上次使用的面板；面板态下单击收起回悬浮球
     /// - "cycle"       : 按 modes 顺序循环切换（旧行为）
     pub ball_tap_mode: String,
     /// 默认键盘形态（触控板上的单一键盘切换按钮指向它）："keyboard" = 87 键键盘，"agent" = Agent 键盘
@@ -135,7 +136,7 @@ pub struct SmartContextConfig {
     pub text_selection_enabled: bool,
     /// 是否启用全局可编辑输入框聚焦感应（粘贴/语音/按需开软键盘/清空）
     pub text_input_enabled: bool,
-    /// 是否启用窗口标题栏命中与浮球角标分屏/最大化控制
+    /// 是否启用窗口标题栏命中与浮球胶囊分屏/最大化控制
     pub window_control_enabled: bool,
     /// 智能感应环状轮盘缩放倍率 (0.75 ~ 1.50)
     pub scale: f32,
@@ -184,9 +185,13 @@ pub struct AgentConfig {
     pub scale_step: f32,
     /// 左侧控制区宽度占比 (0.18 ~ 0.65；若当前预设 left_zone.items 为空则自动隐藏左区并由主区域占满宽度)
     pub left_zone_ratio: f32,
-    /// 语音输入触发按键（例如 "RIGHTALT"、"RIGHTSUPER"、"LEFTALT"、"LEFTSUPER" 或任意 "key:" 风格组合键）
+    /// 语音输入触发按键（例如 "RIGHTALT"、"RIGHTSUPER"、"FN"、"FN*2"、"ALT+SPACE" 或任意组合键）
     /// Agent 键盘顶栏的语音按钮以及任意 action = "voice" 的卡片都会发送该按键（默认右 Alt，兼容 fcitx5 vinput）
     pub voice_key: String,
+    /// 语音触发交互方式：
+    /// - "hold"（默认）：按住开始说话，松开结束录音
+    /// - "tap"        ：按一下开始说话（按钮高亮录音态），再按一下结束录音
+    pub voice_mode: String,
     /// 长按支持连发的卡片（如上下方向键）的首次连发延迟毫秒数
     pub repeat_delay_ms: u64,
     /// 连发触发间隔毫秒数
@@ -510,7 +515,7 @@ impl Default for AppConfig {
             ],
             restore_last_mode: true,
             auto_check_updates: true,
-            ball_tap_mode: "last".into(),
+            ball_tap_mode: "ring".into(),
             default_keyboard: "agent".into(),
             trackpad: TrackpadConfig::default(),
             keyboard: KeyboardConfig::default(),
@@ -958,6 +963,7 @@ impl Default for AgentConfig {
             scale_step: 0.10,
             left_zone_ratio: 0.30,
             voice_key: "RIGHTALT".into(),
+            voice_mode: "hold".into(),
             repeat_delay_ms: 380,
             repeat_interval_ms: 65,
             scroll_strip: AgentScrollStripConfig::default(),
@@ -1005,6 +1011,10 @@ impl Default for RadialConfig {
                     action: "layouts".into(),
                 },
                 RadialItemConfig {
+                    label: "调度中心".into(),
+                    action: "mission_control".into(),
+                },
+                RadialItemConfig {
                     label: "设置".into(),
                     action: "settings".into(),
                 },
@@ -1044,7 +1054,8 @@ impl AppConfig {
     pub fn load_or_create(custom: Option<&str>) -> Self {
         const CONFIG_HEADER: &str = "# GestureGear 配置文件\n\
             # modes 可选: \"ball\", \"mouse\", \"keyboard\", \"agent\"\n\
-            # 动作支持: submit:<文本>(注入并回车), draft:<文本>(仅注入不回车), voice(语音输入), seq:<动作1>;<动作2>, layouts(二级布局菜单), layout:<mouse|keyboard|agent|agent+keyboard|all>, settings(统一设置), copy, paste, cut, select_all, right_click, middle_click, undo, redo, save, find, new_tab, close_tab, close_window, key:CTRL+C, exec:命令\n\n";
+            # 单击模式 ball_tap_mode 可选: \"ring\"(默认:展开快捷圆环,双击开关面板), \"last\"(单击开关上次面板), \"cycle\"(循环切换面板)\n\
+            # 动作支持: submit:<文本>(注入并回车), draft:<文本>(仅注入不回车), voice(语音输入), seq:<动作1>;<动作2>, layouts(二级布局菜单), layout:<mouse|keyboard|agent|agent+keyboard|all>, mission_control(系统调度中心多窗口), settings(统一设置), copy, paste, cut, select_all, right_click, middle_click, undo, redo, save, find, new_tab, close_tab, close_window, key:CTRL+C, exec:命令\n\n";
 
         let path = Self::config_path(custom);
         if path.exists() {
@@ -1062,6 +1073,13 @@ impl AppConfig {
                             if !cfg.modes.contains(&ModeId::Agent) {
                                 cfg.modes.push(ModeId::Agent);
                             }
+                            migrated = true;
+                        }
+                        // 旧版默认 ball_tap_mode = "last" 平滑升级一次为 "ring"（纯净单球 + 单击展开快捷圆环 + 双击开关面板；用户可在设置中心随时切回 "last"）
+                        if !raw.contains("\"ring\"(默认")
+                            && cfg.ball_tap_mode.eq_ignore_ascii_case("last")
+                        {
+                            cfg.ball_tap_mode = "ring".into();
                             migrated = true;
                         }
                         // 旧版本配置（尚无 voice_key 字段）：自动在确认卡片下方插入醒目的语音按住说话卡片
@@ -1226,7 +1244,8 @@ impl AppConfig {
     pub fn save_to_path(&self, path: &std::path::Path) -> std::io::Result<()> {
         const CONFIG_HEADER: &str = "# GestureGear 配置文件\n\
             # modes 可选: \"ball\", \"mouse\", \"keyboard\", \"agent\"\n\
-            # 动作支持: submit:<文本>(注入并回车), draft:<文本>(仅注入不回车), voice(语音输入), seq:<动作1>;<动作2>, layouts(二级布局菜单), layout:<mouse|keyboard|agent|agent+keyboard|all>, settings(统一设置), copy, paste, cut, select_all, right_click, middle_click, undo, redo, save, find, new_tab, close_tab, close_window, key:CTRL+C, exec:命令\n\n";
+            # 单击模式 ball_tap_mode 可选: \"ring\"(默认:展开快捷圆环,双击开关面板), \"last\"(单击开关上次面板), \"cycle\"(循环切换面板)\n\
+            # 动作支持: submit:<文本>(注入并回车), draft:<文本>(仅注入不回车), voice(语音输入), seq:<动作1>;<动作2>, layouts(二级布局菜单), layout:<mouse|keyboard|agent|agent+keyboard|all>, mission_control(系统调度中心多窗口), settings(统一设置), copy, paste, cut, select_all, right_click, middle_click, undo, redo, save, find, new_tab, close_tab, close_window, key:CTRL+C, exec:命令\n\n";
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }

@@ -365,6 +365,23 @@ impl AgentPadLayout {
             }
         }
 
+        let is_tap_mode = cfg.voice_mode.eq_ignore_ascii_case("tap");
+        let short_key = crate::action::format_voice_key_short(&cfg.voice_key);
+        for c in &mut cards {
+            if matches!(c.action.trim(), "voice" | "voice_input") {
+                if is_tap_mode && c.label == "🎤 按住说话" {
+                    c.label = "🎤 点击说话".to_string();
+                }
+                if c.sub == "松开即上屏" || c.sub == "voice" {
+                    c.sub = if is_tap_mode {
+                        format!("再点结束 · {}", short_key)
+                    } else {
+                        format!("松开上屏 · {}", short_key)
+                    };
+                }
+            }
+        }
+
         Self {
             scale: sc,
             width: (total_w_f as u32).max(280),

@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use crate::action::parse_key_chord;
+use crate::action::{is_valid_voice_key_spec, parse_key_chord};
 use crate::agent_pad::{zone_row_groups, AgentPadLayout};
 use crate::config::{AgentCardConfig, AgentConfig, AgentProfileConfig, AgentZoneConfig};
 
@@ -8,8 +8,8 @@ use crate::config::{AgentCardConfig, AgentConfig, AgentProfileConfig, AgentZoneC
 pub const VOICE_KEY_PRESETS: [(&str, &str); 4] = [
     ("RIGHTALT", "右Opt"),
     ("RIGHTSUPER", "右Cmd"),
-    ("LEFTALT", "左Opt"),
-    ("LEFTSUPER", "左Cmd"),
+    ("FN", "Fn"),
+    ("FN*2", "双击Fn"),
 ];
 
 #[cfg(not(target_os = "macos"))]
@@ -17,7 +17,7 @@ pub const VOICE_KEY_PRESETS: [(&str, &str); 4] = [
     ("RIGHTALT", "右Alt"),
     ("RIGHTSUPER", "右Super"),
     ("LEFTALT", "左Alt"),
-    ("LEFTSUPER", "左Super"),
+    ("F5", "F5"),
 ];
 
 pub const CARD_STYLES: [(&str, &str); 6] = [
@@ -90,6 +90,7 @@ pub struct ConfigUiState {
 pub enum ConfigHit {
     VoicePreset(usize),
     VoiceCustom,
+    VoiceModeToggle,
     PrevProfile,
     NextProfile,
     ProfileName,
@@ -130,6 +131,7 @@ pub struct ConfigUiLayout {
     pub voice_row_y: f64,
     pub voice_row_h: f64,
     pub voice_label_rect: (f64, f64, f64, f64),
+    pub voice_mode_rect: (f64, f64, f64, f64),
     pub voice_buttons: Vec<(usize, (f64, f64, f64, f64))>,
     pub voice_custom_rect: (f64, f64, f64, f64),
     pub main_y: f64,
@@ -283,10 +285,11 @@ impl ConfigUiState {
         let val = ed.buffer.trim_end().to_string();
         match ed.field {
             ConfigField::VoiceKey => {
-                if !val.trim().is_empty() && parse_key_chord(&val).is_some() {
+                if !val.trim().is_empty() && is_valid_voice_key_spec(&val) {
                     cfg.voice_key = val.trim().to_string();
                     return true;
                 }
+                let _ = parse_key_chord;
                 false
             }
             ConfigField::ProfileName => {
@@ -602,24 +605,25 @@ impl ConfigUiLayout {
 
         let gap = (5.0 * s).clamp(3.0, 8.0);
 
-        // 1. 语音快捷键行
+        // 1. 语音快捷键与触发模式行
         let voice_row_y = content_y;
         let voice_row_h = (30.0 * s).clamp(22.0, 44.0);
-        let voice_label_w = (54.0 * s).clamp(40.0, 84.0);
+        let voice_label_w = (44.0 * s).clamp(34.0, 72.0);
         let voice_label_rect = (content_x, voice_row_y, voice_label_w, voice_row_h);
         let btns_x = content_x + voice_label_w + gap;
         let btns_w = (content_x + content_w - btns_x).max(80.0);
-        let count = VOICE_KEY_PRESETS.len() + 1;
+        let count = VOICE_KEY_PRESETS.len() + 2;
         let btn_gap = (3.0 * s).clamp(2.0, 5.0);
-        let btn_w = ((btns_w - btn_gap * ((count - 1) as f64)) / (count as f64)).max(18.0);
+        let btn_w = ((btns_w - btn_gap * ((count - 1) as f64)) / (count as f64)).max(16.0);
         let btn_h = (voice_row_h - 4.0).max(14.0);
         let btn_y = voice_row_y + 2.0;
+        let voice_mode_rect = (btns_x, btn_y, btn_w, btn_h);
         let mut voice_buttons = Vec::new();
         for i in 0..VOICE_KEY_PRESETS.len() {
-            let bx = btns_x + (i as f64) * (btn_w + btn_gap);
+            let bx = btns_x + ((i + 1) as f64) * (btn_w + btn_gap);
             voice_buttons.push((i, (bx, btn_y, btn_w, btn_h)));
         }
-        let custom_x = btns_x + (VOICE_KEY_PRESETS.len() as f64) * (btn_w + btn_gap);
+        let custom_x = btns_x + ((VOICE_KEY_PRESETS.len() + 1) as f64) * (btn_w + btn_gap);
         let voice_custom_rect = (custom_x, btn_y, btn_w, btn_h);
 
         // 2. 主内容分栏
@@ -803,6 +807,7 @@ impl ConfigUiLayout {
             voice_row_y,
             voice_row_h,
             voice_label_rect,
+            voice_mode_rect,
             voice_buttons,
             voice_custom_rect,
             main_y,
@@ -844,6 +849,9 @@ impl ConfigUiLayout {
     }
 
     pub fn hit_test(&self, lx: f64, ly: f64) -> ConfigHit {
+        if rect_contains(lx, ly, self.voice_mode_rect) {
+            return ConfigHit::VoiceModeToggle;
+        }
         for (i, r) in &self.voice_buttons {
             if rect_contains(lx, ly, *r) {
                 return ConfigHit::VoicePreset(*i);
@@ -989,6 +997,15 @@ pub fn apply_config_hit(
         }
         ConfigHit::VoiceCustom => {
             res.start_edit = Some(ConfigField::VoiceKey);
+        }
+        ConfigHit::VoiceModeToggle => {
+            res.changed |= state.commit_edit(cfg);
+            cfg.voice_mode = if cfg.voice_mode.eq_ignore_ascii_case("tap") {
+                "hold".into()
+            } else {
+                "tap".into()
+            };
+            res.changed = true;
         }
         ConfigHit::PrevProfile => {
             res.changed |= state.commit_edit(cfg);

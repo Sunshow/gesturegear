@@ -45,7 +45,10 @@ type RenderShm = wl_shm::WlShm;
 #[allow(dead_code)]
 type RenderShm = ();
 
-use crate::action::{execute_action, press_voice_key, release_voice_key};
+use crate::action::{
+    evdev_to_voice_key_spec, execute_action, format_voice_key_short, press_voice_key,
+    release_voice_key, tap_voice_key,
+};
 use crate::agent_pad::{AgentHit, AgentPadLayout, ScrollStripMode, AGENT_MIN_SCALE};
 use crate::config::{
     AppConfig, ContextActionItemConfig, CustomAppSceneConfig, PanelPlacement, PersistentState,
@@ -53,12 +56,13 @@ use crate::config::{
 };
 use crate::config_ui::{
     apply_config_hit, ConfigHit, ConfigUiLayout, ConfigUiState, TextOp, SAVED_FLASH,
+    VOICE_KEY_PRESETS,
 };
 use crate::context::{
     is_builtin_scene_enabled, match_custom_app_scene, poll_platform_context,
     resolve_finder_target_dir, resolved_builtin_scene_items, set_builtin_scene_enabled,
-    spawn_compress_paths_to_zip, spawn_terminal_at_dir, spawn_web_search_or_open, ContextEngine,
-    ContextRingModel, ContextSceneId, ALL_CONTEXT_SCENES,
+    spawn_compress_paths_to_zip, spawn_terminal_at_dir, spawn_web_search_or_open, BallOrbVisual,
+    ContextEngine, ContextRingModel, ContextSceneId, ContextThemeTint, ALL_CONTEXT_SCENES,
 };
 use crate::input::{
     hypr_ensure_noanim_layer_rule, VirtualInputEngine, BTN_LEFT, BTN_RIGHT, KEY_BACKSPACE,
@@ -73,11 +77,13 @@ use crate::modes::{
 use crate::render::copy_pixmap_to_argb8888;
 use crate::render::{
     draw_agent_config, draw_agent_pad, draw_ball, draw_context_ring, draw_keyboard,
-    draw_radial_menu, draw_settings, draw_trackpad, hit_test_ball_badge,
+    draw_radial_menu, draw_selection_teardrop, draw_settings, draw_trackpad,
+    selection_handle_tip_from_window, selection_handle_window_origin,
     settings_active_items_for_nav, settings_library_for_nav, ContextRingLayout, FontRenderer,
     RadialHit, RadialLayout, SettingsCenterViewState, SettingsEditField, SettingsHit,
     SettingsNavTarget, SettingsRightTab, SettingsUiLayout, TrackpadHit, TrackpadZones,
-    SETTINGS_ACTION_TEMPLATES, SETTINGS_ITEM_STYLES, TRACKPAD_MIN_SCALE,
+    SEL_HANDLE_H, SEL_HANDLE_W, SETTINGS_ACTION_TEMPLATES, SETTINGS_ITEM_STYLES,
+    TRACKPAD_MIN_SCALE,
 };
 use crate::updater::UpdaterHandle;
 
@@ -90,6 +96,8 @@ pub enum SurfaceRole {
     Agent = 4,
     Settings = 5,
     ContextBar = 6,
+    SelHandleStart = 8,
+    SelHandleEnd = 9,
 }
 
 impl SurfaceRole {
@@ -103,6 +111,8 @@ impl SurfaceRole {
             4 => Some(Self::Agent),
             5 => Some(Self::Settings),
             6 => Some(Self::ContextBar),
+            8 => Some(Self::SelHandleStart),
+            9 => Some(Self::SelHandleEnd),
             _ => None,
         }
     }
@@ -655,6 +665,11 @@ enum MacPointerGrab {
         return_cursor: (f64, f64),
         warped: bool,
     },
+    SelectionHandle {
+        is_start: bool,
+        grab_offset_x: f64,
+        grab_offset_y: f64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -834,6 +849,13 @@ struct ContextBarState {
     voice_touch_id: Option<i32>,
 }
 
+struct SelectionHandlesState {
+    start_win: LayerWindow,
+    end_win: LayerWindow,
+    bounds: crate::context::SelectionBounds,
+    dragging_start: Option<bool>,
+}
+
 pub struct AppState {
     pub running: bool,
     pub config: AppConfig,
@@ -883,6 +905,7 @@ pub struct AppState {
 
     // 窗口与手势状态
     pub ball_win: Option<LayerWindow>,
+    pub ball_hidden: bool,
     ball_gesture: BallGesture,
     radial_state: Option<RadialMenuState>,
     trackpad_state: Option<TrackpadState>,
@@ -892,6 +915,11 @@ pub struct AppState {
     last_settings_nav: SettingsNavTarget,
     context_engine: ContextEngine,
     context_bar_state: Option<ContextBarState>,
+    quick_ring_open: bool,
+    last_ball_tap_at: Option<Instant>,
+    selection_handles_state: Option<SelectionHandlesState>,
+    pub voice_tap_recording: bool,
+    pub capturing_voice_key: bool,
     pending_context_refresh_at: Option<Instant>,
     context_ui_dirty: bool,
     ball_press_from_ring_hub: bool,
@@ -974,6 +1002,7 @@ impl AppState {
             screen_w: 1696,
             screen_h: 1200,
             ball_win: None,
+            ball_hidden: false,
             ball_gesture: BallGesture::Idle,
             radial_state: None,
             trackpad_state: None,
@@ -983,6 +1012,11 @@ impl AppState {
             last_settings_nav: SettingsNavTarget::General,
             context_engine: ContextEngine::new(),
             context_bar_state: None,
+            quick_ring_open: false,
+            last_ball_tap_at: None,
+            selection_handles_state: None,
+            voice_tap_recording: false,
+            capturing_voice_key: false,
             pending_context_refresh_at: None,
             context_ui_dirty: false,
             ball_press_from_ring_hub: false,
@@ -1192,6 +1226,10 @@ impl AppState {
         if let Some(cb) = &mut self.context_bar_state {
             cb.window.needs_redraw = true;
         }
+        if let Some(sh) = &mut self.selection_handles_state {
+            sh.start_win.needs_redraw = true;
+            sh.end_win.needs_redraw = true;
+        }
     }
 
     fn clamp_ball_pos(&self, x: i32, y: i32) -> (i32, i32) {
@@ -1340,11 +1378,12 @@ impl AppState {
             min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
         }
 
-        // 6. 悬浮球闲置半透明定时器（仅在全部面板收起态且未打开轮盘/胶囊时变淡）
+        // 6. 悬浮球闲置半透明定时器（仅在全部面板收起态且未打开轮盘/划词待命时变淡）
         if !self.is_idle_dimmed
             && !self.has_any_open_panel()
             && self.radial_state.is_none()
             && self.context_bar_state.is_none()
+            && !self.context_engine.last_snapshot.touch_select_armed
             && matches!(self.ball_gesture, BallGesture::Idle)
         {
             let target = self.last_activity + Duration::from_millis(self.config.idle_timeout_ms);
@@ -1526,6 +1565,7 @@ impl AppState {
             && !self.has_any_open_panel()
             && self.radial_state.is_none()
             && self.context_bar_state.is_none()
+            && !self.context_engine.last_snapshot.touch_select_armed
             && matches!(self.ball_gesture, BallGesture::Idle)
             && now.duration_since(self.last_activity)
                 >= Duration::from_millis(self.config.idle_timeout_ms)
@@ -1554,6 +1594,10 @@ impl AppState {
         if let Some(st) = &mut self.settings_state {
             st.window.commit_pending_move();
         }
+        if let Some(sh) = &mut self.selection_handles_state {
+            sh.start_win.commit_pending_move();
+            sh.end_win.commit_pending_move();
+        }
         self.render_dirty_surfaces(qh);
         let _ = conn.flush();
     }
@@ -1575,14 +1619,20 @@ impl AppState {
             if bw.needs_redraw && bw.configured {
                 let pressed = !matches!(self.ball_gesture, BallGesture::Idle)
                     || self.radial_state.is_some();
-                let opacity = if self.is_idle_dimmed && !pressed && open_list.is_empty() {
+                let select_armed = self.context_engine.last_snapshot.touch_select_armed;
+                let opacity = if self.is_idle_dimmed
+                    && !pressed
+                    && !select_armed
+                    && !self.quick_ring_open
+                    && open_list.is_empty()
+                {
                     self.config.idle_opacity.clamp(0.15, 1.0)
                 } else {
                     1.0
                 };
                 let diameter = self.config.ball_diameter as f32;
-                let multi_panel = open_list.len() >= 2;
-                let mode = if open_list.len() == 1 {
+                let multi_panel = !select_armed && open_list.len() >= 2;
+                let mode = if !select_armed && open_list.len() == 1 {
                     open_list[0]
                 } else {
                     ModeId::Ball
@@ -1595,7 +1645,16 @@ impl AppState {
                             .map(|kb| kb.modifiers.has_any_active())
                             .unwrap_or(false));
                 let palette = self.palette;
-                let orb_vis = self.context_engine.orb_visual.clone();
+                let orb_vis = if self.quick_ring_open && self.context_engine.ring.is_none() {
+                    BallOrbVisual {
+                        center_icon: Some('✦'),
+                        tint: Some(ContextThemeTint::Content),
+                        badge_text: None,
+                        badge_clickable_to_expand: false,
+                    }
+                } else {
+                    self.context_engine.orb_visual.clone()
+                };
                 let font = &self.font;
                 bw.render_with(&shm, qh, scale, |pixmap, s| {
                     draw_ball(
@@ -1622,7 +1681,7 @@ impl AppState {
                 let hovered_idx = cb.hovered_idx;
                 let pressed_idx = cb.pressed_idx;
                 let flashing_idx = cb.flash.map(|(idx, _)| idx);
-                let voice_active = cb.voice_touch_id.is_some();
+                let voice_active = self.voice_tap_recording || cb.voice_touch_id.is_some();
                 let palette = self.palette;
                 let font = &self.font;
                 cb.window.render_with(&shm, qh, scale, |pixmap, s| {
@@ -1728,7 +1787,8 @@ impl AppState {
             if ag.window.needs_redraw && ag.window.configured && !ag.window.configure_inflight {
                 let layout = ag.layout.clone();
                 let flashing = ag.card_flash.map(|(idx, _)| idx);
-                let voice_flash = ag.voice_flash.is_some() || ag.voice_touch_id.is_some();
+                let voice_flash =
+                    self.voice_tap_recording || ag.voice_flash.is_some() || ag.voice_touch_id.is_some();
                 let scroll_ind = ag.scroll_indicator_y;
                 let resizing = ag.resize_grab.is_some();
                 let palette = self.palette;
@@ -1821,6 +1881,22 @@ impl AppState {
                 });
             }
         }
+
+        if let Some(sh) = &mut self.selection_handles_state {
+            let drag_state = sh.dragging_start;
+            if sh.start_win.needs_redraw && sh.start_win.configured {
+                let active = drag_state == Some(true);
+                sh.start_win.render_with(&shm, qh, scale, |pixmap, s| {
+                    draw_selection_teardrop(pixmap, s, true, active);
+                });
+            }
+            if sh.end_win.needs_redraw && sh.end_win.configured {
+                let active = drag_state == Some(false);
+                sh.end_win.render_with(&shm, qh, scale, |pixmap, s| {
+                    draw_selection_teardrop(pixmap, s, false, active);
+                });
+            }
+        }
     }
 
     fn open_radial_menu(&mut self, qh: &QueueHandle<Self>, sticky: bool) {
@@ -1840,7 +1916,9 @@ impl AppState {
             self.close_radial_menu();
             return;
         }
-        // 全局快捷轮盘展开期间临时收起智能感应环，彻底杜绝双环重叠
+        // 全局快捷轮盘展开期间临时收起智能感应环/快捷圆环，彻底杜绝双环重叠
+        self.quick_ring_open = false;
+        self.last_ball_tap_at = None;
         if let Some(cb) = &mut self.context_bar_state {
             if cb.voice_touch_id.take().is_some() {
                 release_voice_key(&mut self.input_engine, None);
@@ -2026,6 +2104,23 @@ impl AppState {
             "settings" | "setting" | "preferences" | "config"
         ) {
             self.open_settings_window(qh);
+            return;
+        }
+        if matches!(
+            act.to_ascii_lowercase().as_str(),
+            "mission_control" | "window_switcher" | "windows" | "window_list"
+        ) {
+            self.trigger_mission_control();
+            return;
+        }
+        if matches!(act.to_ascii_lowercase().as_str(), "app_expose") {
+            self.trigger_app_expose();
+            return;
+        }
+        if matches!(act.to_ascii_lowercase().as_str(), "voice" | "voice_input")
+            && self.is_voice_tap_mode()
+        {
+            let _ = self.trigger_voice_down(conn, qh);
             return;
         }
         if act.starts_with("ctx:") {
@@ -2960,12 +3055,8 @@ impl AppState {
 
     /// 单击悬浮球：
     /// - "last" 模式：任意面板展开时一键收起全部面板回悬浮球；悬浮球态下一键恢复上次整套多面板平铺布局
-    /// - "cycle" 模式：在预设布局列表与悬浮球收起态之间顺序循环
-    fn handle_ball_tap(&mut self, qh: &QueueHandle<Self>) {
-        if self.config.ball_tap_mode.eq_ignore_ascii_case("cycle") {
-            self.cycle_next_layout(qh);
-            return;
-        }
+    /// 展开或收起上次记忆的面板布局（供「开关面板」单击模式、双击悬浮球、顶栏菜单与快捷环扇区复用）
+    fn toggle_last_panel_layout(&mut self, qh: &QueueHandle<Self>) {
         if self.has_any_open_panel() {
             self.collapse_all_panels();
             return;
@@ -2974,6 +3065,33 @@ impl AppState {
             self.apply_layout(&key, &panels, qh);
         } else if let Some(first) = self.modes.first_panel() {
             self.apply_layout(first.config_key(), &[first], qh);
+        }
+    }
+
+    /// 单击悬浮球主动作：
+    /// - "ring"（默认）：仿 iOS 小白点展开智能快捷圆环（若已有被手动收拢的内容环则优先恢复展开），点完即收；双击秒开/秒关上次面板
+    /// - "last"        ：直接展开/收起上次使用的面板布局
+    /// - "cycle"       ：在预设布局列表与悬浮球收起态之间顺序循环
+    fn handle_ball_tap(&mut self, qh: &QueueHandle<Self>) {
+        if self.config.ball_tap_mode.eq_ignore_ascii_case("cycle") {
+            self.quick_ring_open = false;
+            self.cycle_next_layout(qh);
+            return;
+        }
+        if self.config.ball_tap_mode.eq_ignore_ascii_case("last") {
+            self.quick_ring_open = false;
+            self.toggle_last_panel_layout(qh);
+            return;
+        }
+
+        self.last_ball_tap_at = Some(Instant::now());
+        if self.config.smart_context.enabled && self.context_engine.manual_collapsed {
+            self.context_engine.manual_collapsed = false;
+            self.quick_ring_open = false;
+            self.reevaluate_cached_context(qh);
+        } else {
+            self.quick_ring_open = !self.quick_ring_open;
+            self.sync_context_ui(qh);
         }
     }
 
@@ -3256,6 +3374,168 @@ impl AppState {
         self.persist.save();
     }
 
+    fn is_voice_tap_mode(&self) -> bool {
+        self.config
+            .agent
+            .voice_mode
+            .trim()
+            .eq_ignore_ascii_case("tap")
+    }
+
+    /// 触发语音键按下：
+    /// - `"tap"` 模式：点按一次语音键并切换持续录音高亮态，返回 `false`（松手时不释放）
+    /// - `"hold"` 模式：按住语音键，返回 `true`（松手时释放）
+    fn trigger_voice_down(&mut self, conn: &Connection, qh: &QueueHandle<Self>) -> bool {
+        let voice_key = self.config.agent.voice_key.clone();
+        if self.is_voice_tap_mode() {
+            if tap_voice_key(&mut self.input_engine, conn, &voice_key) {
+                self.voice_tap_recording = !self.voice_tap_recording;
+                self.context_engine.voice_recording_active = self.voice_tap_recording;
+                if let Some(ag) = &mut self.agent_state {
+                    ag.window.needs_redraw = true;
+                }
+                self.reevaluate_cached_context(qh);
+            }
+            false
+        } else {
+            if self.voice_tap_recording {
+                self.voice_tap_recording = false;
+                self.context_engine.voice_recording_active = false;
+            }
+            press_voice_key(&mut self.input_engine, conn, &voice_key)
+        }
+    }
+
+    fn cancel_voice_tap_recording_if_active(&mut self, conn: Option<&Connection>) {
+        if self.voice_tap_recording {
+            self.voice_tap_recording = false;
+            self.context_engine.voice_recording_active = false;
+            if let Some(c) = conn {
+                let voice_key = self.config.agent.voice_key.clone();
+                let _ = tap_voice_key(&mut self.input_engine, c, &voice_key);
+            }
+            if let Some(ag) = &mut self.agent_state {
+                ag.window.needs_redraw = true;
+            }
+        }
+    }
+
+    fn set_voice_key_capture(&mut self, active: bool) {
+        if self.capturing_voice_key == active {
+            return;
+        }
+        self.capturing_voice_key = active;
+        #[cfg(target_os = "macos")]
+        unsafe {
+            crate::macos::gg_macos_set_key_capture_active(active);
+        }
+        self.sync_settings_view_meta();
+    }
+
+    fn apply_captured_voice_key(&mut self, spec: String) {
+        self.set_voice_key_capture(false);
+        if self.config.agent.voice_key != spec {
+            self.config.agent.voice_key = spec;
+            self.save_config_file();
+        }
+        self.refresh_agent_layout();
+        self.sync_settings_view_meta();
+        self.flash_settings_saved();
+    }
+
+    fn sync_settings_view_meta(&mut self) {
+        let short_key = format_voice_key_short(&self.config.agent.voice_key);
+        let mode_tap = self.is_voice_tap_mode();
+        let capturing = self.capturing_voice_key;
+        let hidden = self.ball_hidden;
+        if let Some(st) = &mut self.settings_state {
+            st.view.voice_key_short = short_key;
+            st.view.voice_mode_tap = mode_tap;
+            st.view.capturing_voice_key = capturing;
+            st.view.ball_hidden = hidden;
+            st.window.needs_redraw = true;
+        }
+    }
+
+    pub fn set_ball_hidden(
+        &mut self,
+        hidden: bool,
+        conn: Option<&Connection>,
+        qh: &QueueHandle<Self>,
+    ) {
+        if self.ball_hidden == hidden {
+            return;
+        }
+        self.ball_hidden = hidden;
+        #[cfg(target_os = "macos")]
+        unsafe {
+            crate::macos::gg_macos_set_tray_ball_hidden(hidden);
+        }
+
+        if hidden {
+            self.ball_gesture = BallGesture::Idle;
+            self.ball_press_from_ring_hub = false;
+            self.quick_ring_open = false;
+            self.last_ball_tap_at = None;
+            self.close_radial_menu();
+            self.selection_handles_state = None;
+            self.context_bar_state = None;
+            self.disarm_touch_select();
+            self.cancel_voice_tap_recording_if_active(conn);
+            self.collapse_all_panels();
+            #[cfg(target_os = "macos")]
+            if let Some(bw) = &self.ball_win {
+                unsafe {
+                    crate::macos::gg_macos_window_set_visible(bw.handle, false);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                self.ball_win = None;
+            }
+        } else {
+            #[cfg(target_os = "macos")]
+            if let Some(bw) = &mut self.ball_win {
+                unsafe {
+                    crate::macos::gg_macos_window_set_visible(bw.handle, true);
+                }
+                bw.needs_redraw = true;
+            }
+            #[cfg(target_os = "linux")]
+            if self.ball_win.is_none() {
+                let bsize = self.ball_surface_size();
+                let default_x = (self.screen_w as i32 - bsize as i32 - 200).max(8);
+                let default_y = ((self.screen_h as i32) * 2 / 5)
+                    .clamp(40, (self.screen_h as i32 - bsize as i32 - 12).max(40));
+                let (bx, by) = self.clamp_ball_pos(
+                    self.persist.ball_x.unwrap_or(default_x),
+                    self.persist.ball_y.unwrap_or(default_y),
+                );
+                self.ball_win = self.create_overlay_window(
+                    SurfaceRole::Ball,
+                    "gesturegear-ball",
+                    qh,
+                    bx,
+                    by,
+                    bsize,
+                    bsize,
+                );
+            }
+            self.refresh_platform_context(qh);
+        }
+        self.sync_settings_view_meta();
+    }
+
+    fn disarm_touch_select(&mut self) {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            if crate::macos::gg_macos_get_touch_select_armed() {
+                crate::macos::gg_macos_set_touch_select_armed(false);
+            }
+        }
+        self.context_engine.last_snapshot.touch_select_armed = false;
+    }
+
     fn release_agent_voice(&mut self, conn: Option<&Connection>) {
         let was_active = if let Some(ag) = &mut self.agent_state {
             ag.voice_touch_id.take().is_some()
@@ -3482,6 +3762,13 @@ impl AppState {
         let need_close = res.close;
         if res.changed {
             self.save_config_file();
+            if matches!(
+                hit,
+                ConfigHit::VoiceModeToggle | ConfigHit::VoicePreset(_) | ConfigHit::VoiceCustom
+            ) {
+                self.refresh_agent_layout();
+                self.sync_settings_view_meta();
+            }
         }
         if need_open_kb {
             self.open_config_text_keyboard(qh);
@@ -3721,11 +4008,16 @@ impl AppState {
                 );
             }
             st.window.needs_redraw = true;
+            self.sync_settings_view_meta();
             return;
         }
 
         let mut view = SettingsCenterViewState {
             nav: desired_nav,
+            voice_key_short: format_voice_key_short(&self.config.agent.voice_key),
+            voice_mode_tap: self.is_voice_tap_mode(),
+            capturing_voice_key: self.capturing_voice_key,
+            ball_hidden: self.ball_hidden,
             ..SettingsCenterViewState::default()
         };
         view.clamp_for_config(&self.config.smart_context);
@@ -3765,6 +4057,9 @@ impl AppState {
     }
 
     fn close_settings_window(&mut self) {
+        if self.capturing_voice_key {
+            self.set_voice_key_capture(false);
+        }
         let was_editing = self.is_settings_editing();
         if let Some(st) = &self.settings_state {
             self.last_settings_nav = st.view.nav;
@@ -3776,7 +4071,15 @@ impl AppState {
     }
 
     fn recompute_settings_layout(&mut self) {
+        let short_key = format_voice_key_short(&self.config.agent.voice_key);
+        let mode_tap = self.is_voice_tap_mode();
+        let capturing = self.capturing_voice_key;
+        let hidden = self.ball_hidden;
         if let Some(st) = &mut self.settings_state {
+            st.view.voice_key_short = short_key;
+            st.view.voice_mode_tap = mode_tap;
+            st.view.capturing_voice_key = capturing;
+            st.view.ball_hidden = hidden;
             st.view.clamp_for_config(&self.config.smart_context);
             self.last_settings_nav = st.view.nav;
             st.layout = SettingsUiLayout::compute(
@@ -4290,15 +4593,25 @@ impl AppState {
                         config_changed = true;
                     }
                 }
+                SettingsHit::TapRing => {
+                    if !self.config.ball_tap_mode.eq_ignore_ascii_case("ring") {
+                        self.config.ball_tap_mode = "ring".into();
+                        config_changed = true;
+                    }
+                }
                 SettingsHit::TapLast => {
-                    if self.config.ball_tap_mode != "last" {
+                    if !self.config.ball_tap_mode.eq_ignore_ascii_case("last") {
                         self.config.ball_tap_mode = "last".into();
+                        self.quick_ring_open = false;
+                        self.sync_context_ui(qh);
                         config_changed = true;
                     }
                 }
                 SettingsHit::TapCycle => {
-                    if self.config.ball_tap_mode != "cycle" {
+                    if !self.config.ball_tap_mode.eq_ignore_ascii_case("cycle") {
                         self.config.ball_tap_mode = "cycle".into();
+                        self.quick_ring_open = false;
+                        self.sync_context_ui(qh);
                         config_changed = true;
                     }
                 }
@@ -4359,6 +4672,43 @@ impl AppState {
                         config_changed = true;
                         self.sync_context_ui(qh);
                     }
+                }
+                SettingsHit::VoiceModeHold => {
+                    if self.is_voice_tap_mode() {
+                        self.cancel_voice_tap_recording_if_active(Some(conn));
+                        self.config.agent.voice_mode = "hold".into();
+                        self.refresh_agent_layout();
+                        config_changed = true;
+                        context_changed = true;
+                    }
+                }
+                SettingsHit::VoiceModeTap => {
+                    if !self.is_voice_tap_mode() {
+                        self.config.agent.voice_mode = "tap".into();
+                        self.refresh_agent_layout();
+                        config_changed = true;
+                        context_changed = true;
+                    }
+                }
+                SettingsHit::VoiceCyclePreset => {
+                    self.set_voice_key_capture(false);
+                    let cur = self.config.agent.voice_key.trim().to_ascii_uppercase();
+                    let next_idx = VOICE_KEY_PRESETS
+                        .iter()
+                        .position(|(k, _)| cur == *k)
+                        .map(|i| (i + 1) % VOICE_KEY_PRESETS.len())
+                        .unwrap_or(0);
+                    self.config.agent.voice_key = VOICE_KEY_PRESETS[next_idx].0.to_string();
+                    self.refresh_agent_layout();
+                    config_changed = true;
+                }
+                SettingsHit::VoiceToggleCapture => {
+                    let next = !self.capturing_voice_key;
+                    self.set_voice_key_capture(next);
+                }
+                SettingsHit::ToggleHideBall => {
+                    let next = !self.ball_hidden;
+                    self.set_ball_hidden(next, Some(conn), qh);
                 }
                 SettingsHit::ResetAllPositions => {
                     self.reset_all_positions(conn, qh);
@@ -4879,38 +5229,47 @@ impl AppState {
         match self.ball_gesture.clone() {
             BallGesture::Pressed {
                 touch_id: active_tid,
-                grab_offset_x,
-                grab_offset_y,
                 ..
             } if active_tid == touch_id => {
-                // 短按：若从智能感应环中心圆盘点按，则收起感应环；若命中右下角感应角标，则展开感应环；否则执行原有的展开/收起上次面板布局
+                // 短按：
+                // 1) 若当前处于 `🖍 划词` 绿圈就绪态，单击悬浮球直接取消划词并恢复纯净单球；
+                // 2) 若从快捷圆环/感应环中心点按，320ms 内快速连点第 2 下直接开关上次面板（双击手势），否则收起圆环；
+                // 3) 待命单球态下按 ball_tap_mode 执行（默认展开智能快捷圆环，点完即收）。
                 let from_ring_hub =
                     std::mem::replace(&mut self.ball_press_from_ring_hub, false);
                 self.ball_gesture = BallGesture::Idle;
                 if let Some(bw) = &mut self.ball_win {
                     bw.needs_redraw = true;
                 }
-                if from_ring_hub {
-                    self.context_engine.collapse_ring();
+                if self.context_engine.last_snapshot.touch_select_armed {
+                    self.quick_ring_open = false;
+                    self.last_ball_tap_at = None;
+                    self.disarm_touch_select();
                     self.reevaluate_cached_context(qh);
                     return;
                 }
-                if self.context_engine.orb_visual.badge_clickable_to_expand
-                    && hit_test_ball_badge(
-                        self.ball_surface_size(),
-                        self.config.ball_diameter,
-                        grab_offset_x,
-                        grab_offset_y,
-                    )
-                    && self
-                        .context_engine
-                        .on_ball_badge_tap(&self.config.smart_context)
-                {
-                    self.reevaluate_cached_context(qh);
+                if from_ring_hub {
+                    let is_double_tap = self
+                        .last_ball_tap_at
+                        .map(|t| Instant::now().duration_since(t) <= Duration::from_millis(320))
+                        .unwrap_or(false);
+                    self.last_ball_tap_at = None;
+                    if is_double_tap {
+                        self.quick_ring_open = false;
+                        self.toggle_last_panel_layout(qh);
+                        self.reevaluate_cached_context(qh);
+                        return;
+                    }
+                    if self.quick_ring_open {
+                        self.quick_ring_open = false;
+                        self.sync_context_ui(qh);
+                    } else {
+                        self.context_engine.collapse_ring();
+                        self.reevaluate_cached_context(qh);
+                    }
                     return;
                 }
                 self.handle_ball_tap(qh);
-                self.reevaluate_cached_context(qh);
             }
             BallGesture::Dragging {
                 touch_id: active_tid,
@@ -5433,6 +5792,28 @@ impl AppState {
         let mut text_op: Option<TextOp> = None;
         let mut redraw_ball = false;
         let repeat_delay = Duration::from_millis(self.config.keyboard.repeat_delay_ms.max(120));
+
+        let mut captured_spec_from_vk: Option<String> = None;
+        if let Some(kb) = &mut self.keyboard_state {
+            if self.capturing_voice_key {
+                if let KeyboardHit::Key(k_idx) = kb.layout.hit_test(lx, ly) {
+                    if let Some(spec) = KEYS_87.get(k_idx).copied() {
+                        if !matches!(spec.kind, KeyKind::CapsLock) {
+                            let dep = match spec.kind {
+                                KeyKind::Modifier(_) => 0,
+                                _ => kb.modifiers.effective_depressed_mask(),
+                            };
+                            captured_spec_from_vk = evdev_to_voice_key_spec(spec.keycode, dep);
+                            kb.modifiers.consume_after_normal_key();
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(spec) = captured_spec_from_vk {
+            self.apply_captured_voice_key(spec);
+            return;
+        }
 
         if let Some(kb) = &mut self.keyboard_state {
             let hit = kb.layout.hit_test(lx, ly);
@@ -6046,8 +6427,8 @@ impl AppState {
             self.handle_agent_config_hit(ch, qh);
         }
         if voice_down {
-            let voice_key = self.config.agent.voice_key.clone();
-            if !press_voice_key(&mut self.input_engine, conn, &voice_key) {
+            let hold_active = self.trigger_voice_down(conn, qh);
+            if !hold_active {
                 if let Some(ag) = &mut self.agent_state {
                     ag.voice_touch_id = None;
                     ag.window.needs_redraw = true;
@@ -6400,6 +6781,9 @@ impl AppState {
         let kb_open = self.is_panel_open(ModeId::Keyboard);
         self.context_engine
             .evaluate(snap, &self.config.smart_context, kb_open, Instant::now());
+        if self.context_engine.ring.is_some() {
+            self.quick_ring_open = false;
+        }
         self.sync_context_ui(qh);
     }
 
@@ -6408,19 +6792,28 @@ impl AppState {
         let kb_open = self.is_panel_open(ModeId::Keyboard);
         self.context_engine
             .evaluate(snap, &self.config.smart_context, kb_open, Instant::now());
+        if self.context_engine.ring.is_some() {
+            self.quick_ring_open = false;
+        }
         self.sync_context_ui(qh);
     }
 
     fn reposition_context_bar_for_ball(&mut self, ball_x: i32, ball_y: i32, _qh: &QueueHandle<Self>) {
-        if self
-            .config
-            .smart_context
-            .position_mode
-            .eq_ignore_ascii_case("cursor")
+        if !self.quick_ring_open
+            && self
+                .config
+                .smart_context
+                .position_mode
+                .eq_ignore_ascii_case("cursor")
         {
             return;
         }
         let bsize = self.ball_surface_size();
+        let pos_mode = if self.quick_ring_open {
+            "ball"
+        } else {
+            self.config.smart_context.position_mode.as_str()
+        };
         if let Some(cb) = &mut self.context_bar_state {
             let layout = ContextRingLayout::compute(
                 &cb.model,
@@ -6428,7 +6821,7 @@ impl AppState {
                 self.screen_w,
                 self.screen_h,
                 (ball_x, ball_y, bsize),
-                &self.config.smart_context.position_mode,
+                pos_mode,
             );
             let shape_changed = (cb.layout.radial.start_angle - layout.radial.start_angle).abs()
                 > 0.001
@@ -6452,6 +6845,19 @@ impl AppState {
         if let Some(bw) = &mut self.ball_win {
             bw.needs_redraw = true;
         }
+        if self.ball_hidden {
+            if let Some(cb) = &mut self.context_bar_state {
+                if cb.voice_touch_id.take().is_some() {
+                    release_voice_key(&mut self.input_engine, None);
+                }
+            }
+            self.context_bar_state = None;
+            self.selection_handles_state = None;
+            return;
+        }
+
+        self.sync_selection_handles(qh);
+
         // 当长按/右键全局快捷轮盘处于展开态时，隐藏智能感应环以避免任何界面重叠
         if self.radial_state.is_some() {
             if let Some(cb) = &mut self.context_bar_state {
@@ -6462,74 +6868,87 @@ impl AppState {
             self.context_bar_state = None;
             return;
         }
-        let Some(model) = self.context_engine.ring.clone() else {
+
+        let active_ring = if let Some(model) = self.context_engine.ring.clone() {
+            self.quick_ring_open = false;
+            Some((model, self.config.smart_context.position_mode.as_str()))
+        } else if self.quick_ring_open {
+            let panels_open = self.has_any_open_panel();
+            Some((
+                self.context_engine
+                    .build_quick_ring_model(&self.config.smart_context, panels_open),
+                "ball",
+            ))
+        } else {
+            None
+        };
+
+        if let Some((model, pos_mode)) = active_ring {
+            let ball_rect = self.current_ball_rect();
+            let layout = ContextRingLayout::compute(
+                &model,
+                self.config.smart_context.scale,
+                self.screen_w,
+                self.screen_h,
+                ball_rect,
+                pos_mode,
+            );
+
+            if let Some(cb) = &mut self.context_bar_state {
+                let model_changed = cb.model != model;
+                let geom_changed = cb.layout.radial.surf_w != layout.radial.surf_w
+                    || cb.layout.radial.surf_h != layout.radial.surf_h
+                    || cb.window.pos.target_x != layout.radial.surf_x
+                    || cb.window.pos.target_y != layout.radial.surf_y;
+                let shape_changed = (cb.layout.radial.start_angle - layout.radial.start_angle).abs()
+                    > 0.001
+                    || (cb.layout.radial.sweep_angle - layout.radial.sweep_angle).abs() > 0.001
+                    || (cb.layout.radial.center_local_x - layout.radial.center_local_x).abs()
+                        > 0.25
+                    || (cb.layout.radial.center_local_y - layout.radial.center_local_y).abs()
+                        > 0.25;
+                cb.model = model;
+                if geom_changed {
+                    cb.window.request_resize_and_move(
+                        layout.radial.surf_w,
+                        layout.radial.surf_h,
+                        layout.radial.surf_x,
+                        layout.radial.surf_y,
+                    );
+                }
+                cb.layout = layout;
+                if model_changed || geom_changed || shape_changed {
+                    cb.pressed_idx = None;
+                    cb.hovered_idx = None;
+                    cb.window.needs_redraw = true;
+                }
+            } else if let Some(win) = self.create_overlay_window(
+                SurfaceRole::ContextBar,
+                "gesturegear-context-ring",
+                qh,
+                layout.radial.surf_x,
+                layout.radial.surf_y,
+                layout.radial.surf_w,
+                layout.radial.surf_h,
+            ) {
+                self.context_bar_state = Some(ContextBarState {
+                    window: win,
+                    layout,
+                    model,
+                    touches: HashMap::new(),
+                    hovered_idx: None,
+                    pressed_idx: None,
+                    flash: None,
+                    voice_touch_id: None,
+                });
+            }
+        } else {
             if let Some(cb) = &mut self.context_bar_state {
                 if cb.voice_touch_id.take().is_some() {
                     release_voice_key(&mut self.input_engine, None);
                 }
             }
             self.context_bar_state = None;
-            return;
-        };
-
-        let ball_rect = self.current_ball_rect();
-        let layout = ContextRingLayout::compute(
-            &model,
-            self.config.smart_context.scale,
-            self.screen_w,
-            self.screen_h,
-            ball_rect,
-            &self.config.smart_context.position_mode,
-        );
-
-        if let Some(cb) = &mut self.context_bar_state {
-            let model_changed = cb.model != model;
-            let geom_changed = cb.layout.radial.surf_w != layout.radial.surf_w
-                || cb.layout.radial.surf_h != layout.radial.surf_h
-                || cb.window.pos.target_x != layout.radial.surf_x
-                || cb.window.pos.target_y != layout.radial.surf_y;
-            let shape_changed = (cb.layout.radial.start_angle - layout.radial.start_angle).abs()
-                > 0.001
-                || (cb.layout.radial.sweep_angle - layout.radial.sweep_angle).abs() > 0.001
-                || (cb.layout.radial.center_local_x - layout.radial.center_local_x).abs() > 0.25
-                || (cb.layout.radial.center_local_y - layout.radial.center_local_y).abs() > 0.25;
-            cb.model = model;
-            if geom_changed {
-                cb.window.request_resize_and_move(
-                    layout.radial.surf_w,
-                    layout.radial.surf_h,
-                    layout.radial.surf_x,
-                    layout.radial.surf_y,
-                );
-            }
-            cb.layout = layout;
-            if model_changed || geom_changed || shape_changed {
-                cb.pressed_idx = None;
-                cb.hovered_idx = None;
-                cb.window.needs_redraw = true;
-            }
-            return;
-        }
-
-        if let Some(win) = self.create_overlay_window(
-            SurfaceRole::ContextBar,
-            "gesturegear-context-ring",
-            qh,
-            layout.radial.surf_x,
-            layout.radial.surf_y,
-            layout.radial.surf_w,
-            layout.radial.surf_h,
-        ) {
-            self.context_bar_state = Some(ContextBarState {
-                window: win,
-                layout,
-                model,
-                touches: HashMap::new(),
-                hovered_idx: None,
-                pressed_idx: None,
-                flash: None,
-                voice_touch_id: None,
-            });
         }
     }
 
@@ -6539,6 +6958,7 @@ impl AppState {
         lx: f64,
         ly: f64,
         conn: &Connection,
+        qh: &QueueHandle<Self>,
     ) {
         self.touch_activity();
         if self.radial_state.is_some() {
@@ -6568,8 +6988,8 @@ impl AppState {
             );
         }
         if voice_down {
-            let voice_key = self.config.agent.voice_key.clone();
-            if !press_voice_key(&mut self.input_engine, conn, &voice_key) {
+            let hold_active = self.trigger_voice_down(conn, qh);
+            if !hold_active {
                 if let Some(cb) = &mut self.context_bar_state {
                     cb.voice_touch_id = None;
                     cb.window.needs_redraw = true;
@@ -6640,8 +7060,22 @@ impl AppState {
             release_voice_key(&mut self.input_engine, Some(conn));
         }
         if collapse_ring {
-            self.context_engine.collapse_ring();
-            self.reevaluate_cached_context(qh);
+            let is_double_tap = self
+                .last_ball_tap_at
+                .map(|t| Instant::now().duration_since(t) <= Duration::from_millis(320))
+                .unwrap_or(false);
+            self.last_ball_tap_at = None;
+            if is_double_tap {
+                self.quick_ring_open = false;
+                self.toggle_last_panel_layout(qh);
+                self.reevaluate_cached_context(qh);
+            } else if self.quick_ring_open {
+                self.quick_ring_open = false;
+                self.sync_context_ui(qh);
+            } else {
+                self.context_engine.collapse_ring();
+                self.reevaluate_cached_context(qh);
+            }
         } else if let Some(act) = trigger_action {
             self.execute_context_action(&act, conn, qh);
         }
@@ -6679,9 +7113,58 @@ impl AppState {
         qh: &QueueHandle<Self>,
     ) {
         let act = action.trim();
+        let was_quick_ring = std::mem::replace(&mut self.quick_ring_open, false);
+        self.last_ball_tap_at = None;
+        if act != "ctx:touch_select" && self.context_engine.last_snapshot.touch_select_armed {
+            #[cfg(target_os = "macos")]
+            unsafe {
+                crate::macos::gg_macos_set_touch_select_armed(false);
+            }
+            self.context_engine.last_snapshot.touch_select_armed = false;
+        }
         match act {
             "ctx:collapse" => {
+                self.disarm_touch_select();
                 self.context_engine.collapse_ring();
+                self.reevaluate_cached_context(qh);
+            }
+            "ctx:toggle_last_panel" => {
+                self.toggle_last_panel_layout(qh);
+                self.reevaluate_cached_context(qh);
+            }
+            "ctx:expand_desktop" => {
+                self.context_engine.desktop_expanded = true;
+                self.context_engine.manual_collapsed = false;
+                self.reevaluate_cached_context(qh);
+            }
+            "layouts" | "layout_picker" => {
+                self.sync_context_ui(qh);
+                self.open_layout_picker(qh);
+            }
+            "settings" | "setting" | "preferences" | "config" => {
+                self.sync_context_ui(qh);
+                self.open_settings_window(qh);
+            }
+            "mission_control"
+            | "window_switcher"
+            | "ctx:window_switcher"
+            | "ctx:window_list" => {
+                self.context_engine.window_mode_latched = false;
+                self.reevaluate_cached_context(qh);
+                self.trigger_mission_control();
+            }
+            "app_expose" | "ctx:app_expose" => {
+                self.context_engine.window_mode_latched = false;
+                self.reevaluate_cached_context(qh);
+                self.trigger_app_expose();
+            }
+            "ctx:touch_select" => {
+                let next_armed = !self.context_engine.last_snapshot.touch_select_armed;
+                #[cfg(target_os = "macos")]
+                unsafe {
+                    crate::macos::gg_macos_set_touch_select_armed(next_armed);
+                }
+                self.context_engine.last_snapshot.touch_select_armed = next_armed;
                 self.reevaluate_cached_context(qh);
             }
             "ctx:open_ax_settings" => {
@@ -6835,14 +7318,173 @@ impl AppState {
                     Some(Instant::now() + Duration::from_millis(90));
             }
             other => {
+                if was_quick_ring {
+                    self.sync_context_ui(qh);
+                }
                 if matches!(other, "key:CMD+O" | "key:CTRL+CMD+N") {
                     self.disable_finder_multiselect_if_active();
                 }
                 let voice_key = self.config.agent.voice_key.clone();
                 execute_action(other, &mut self.input_engine, conn, &voice_key);
+                if matches!(other, "copy" | "cut") {
+                    #[cfg(target_os = "macos")]
+                    unsafe {
+                        crate::macos::gg_macos_clear_touch_select_range();
+                    }
+                }
                 self.pending_context_refresh_at =
                     Some(Instant::now() + Duration::from_millis(85));
             }
+        }
+    }
+
+    // ====================== 手机式双水滴选区手柄与活动窗口切换浮窗 ======================
+
+    fn clamp_handle_origin(&self, wx: i32, wy: i32) -> (i32, i32) {
+        let max_x = (self.screen_w as i32 - SEL_HANDLE_W as i32).max(0);
+        let max_y = (self.screen_h as i32 - SEL_HANDLE_H as i32).max(20);
+        (wx.clamp(0, max_x), wy.clamp(20, max_y))
+    }
+
+    fn sync_selection_handles(&mut self, qh: &QueueHandle<Self>) {
+        let snap = &self.context_engine.last_snapshot;
+        let allow_handles = !self.ball_hidden
+            && self.radial_state.is_none()
+            && self.config.smart_context.enabled
+            && self.config.smart_context.text_selection_enabled
+            && snap.has_selected_text
+            && !snap.is_finder;
+
+        let actively_dragging = self
+            .selection_handles_state
+            .as_ref()
+            .and_then(|s| s.dragging_start);
+
+        if let Some(dragging_is_start) = actively_dragging {
+            if let (Some(sh), Some(b)) = (&mut self.selection_handles_state, snap.selection_bounds)
+            {
+                sh.bounds = b;
+                if dragging_is_start {
+                    let (ex, ey) = selection_handle_window_origin(b.end_x, b.end_y, false);
+                    let max_x = (self.screen_w as i32 - SEL_HANDLE_W as i32).max(0);
+                    let max_y = (self.screen_h as i32 - SEL_HANDLE_H as i32).max(20);
+                    sh.end_win.request_resize_and_move(
+                        SEL_HANDLE_W,
+                        SEL_HANDLE_H,
+                        ex.clamp(0, max_x),
+                        ey.clamp(20, max_y),
+                    );
+                } else {
+                    let (sx, sy) = selection_handle_window_origin(b.start_x, b.start_y, true);
+                    let max_x = (self.screen_w as i32 - SEL_HANDLE_W as i32).max(0);
+                    let max_y = (self.screen_h as i32 - SEL_HANDLE_H as i32).max(20);
+                    sh.start_win.request_resize_and_move(
+                        SEL_HANDLE_W,
+                        SEL_HANDLE_H,
+                        sx.clamp(0, max_x),
+                        sy.clamp(20, max_y),
+                    );
+                }
+            }
+            return;
+        }
+
+        if !allow_handles {
+            self.selection_handles_state = None;
+            return;
+        }
+
+        let Some(b) = snap.selection_bounds else {
+            self.selection_handles_state = None;
+            return;
+        };
+
+        let sw_f = self.screen_w as f64;
+        let sh_f = self.screen_h as f64;
+        let valid_coords = b.start_x >= -60.0
+            && b.start_x <= sw_f + 60.0
+            && b.start_y >= 0.0
+            && b.start_y <= sh_f + 60.0
+            && b.end_x >= -60.0
+            && b.end_x <= sw_f + 60.0
+            && b.end_y >= 0.0
+            && b.end_y <= sh_f + 60.0;
+        if !valid_coords {
+            self.selection_handles_state = None;
+            return;
+        }
+
+        let (raw_sx, raw_sy) = selection_handle_window_origin(b.start_x, b.start_y, true);
+        let (raw_ex, raw_ey) = selection_handle_window_origin(b.end_x, b.end_y, false);
+        let (sx, sy) = self.clamp_handle_origin(raw_sx, raw_sy);
+        let (ex, ey) = self.clamp_handle_origin(raw_ex, raw_ey);
+
+        if let Some(sh) = &mut self.selection_handles_state {
+            sh.bounds = b;
+            sh.start_win
+                .request_resize_and_move(SEL_HANDLE_W, SEL_HANDLE_H, sx, sy);
+            sh.end_win
+                .request_resize_and_move(SEL_HANDLE_W, SEL_HANDLE_H, ex, ey);
+            return;
+        }
+
+        let Some(start_win) = self.create_overlay_window(
+            SurfaceRole::SelHandleStart,
+            "gesturegear-sel-start",
+            qh,
+            sx,
+            sy,
+            SEL_HANDLE_W,
+            SEL_HANDLE_H,
+        ) else {
+            return;
+        };
+        let Some(end_win) = self.create_overlay_window(
+            SurfaceRole::SelHandleEnd,
+            "gesturegear-sel-end",
+            qh,
+            ex,
+            ey,
+            SEL_HANDLE_W,
+            SEL_HANDLE_H,
+        ) else {
+            return;
+        };
+        self.selection_handles_state = Some(SelectionHandlesState {
+            start_win,
+            end_win,
+            bounds: b,
+            dragging_start: None,
+        });
+    }
+
+    pub fn trigger_mission_control(&mut self) {
+        self.quick_ring_open = false;
+        self.last_ball_tap_at = None;
+        self.close_radial_menu();
+        self.disarm_touch_select();
+        #[cfg(target_os = "macos")]
+        unsafe {
+            crate::macos::gg_macos_open_mission_control();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = crate::input::hypr_request("dispatch overview:toggle");
+        }
+    }
+
+    pub fn trigger_app_expose(&mut self) {
+        self.quick_ring_open = false;
+        self.last_ball_tap_at = None;
+        self.close_radial_menu();
+        self.disarm_touch_select();
+        #[cfg(target_os = "macos")]
+        unsafe {
+            crate::macos::gg_macos_open_app_expose();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = crate::input::hypr_request("dispatch overview:toggle");
         }
     }
 }
@@ -6860,6 +7502,8 @@ impl AppState {
             SurfaceRole::Agent => &self.agent_state.as_ref()?.window,
             SurfaceRole::Settings => &self.settings_state.as_ref()?.window,
             SurfaceRole::ContextBar => &self.context_bar_state.as_ref()?.window,
+            SurfaceRole::SelHandleStart => &self.selection_handles_state.as_ref()?.start_win,
+            SurfaceRole::SelHandleEnd => &self.selection_handles_state.as_ref()?.end_win,
         };
         if win.win_id == win_id {
             Some((win.pos.active_x, win.pos.active_y))
@@ -6875,17 +7519,51 @@ impl AppState {
         qh: &QueueHandle<Self>,
     ) {
         use crate::macos::{
-            GG_EV_CONTEXT_CHANGED, GG_EV_EXTERNAL_MOUSE_DOWN, GG_EV_MOUSE_DOWN,
-            GG_EV_MOUSE_DRAGGED, GG_EV_MOUSE_MOVED, GG_EV_MOUSE_UP, GG_EV_RIGHT_MOUSE_DOWN,
-            GG_EV_SCREEN_CHANGED, GG_EV_SCROLL_WHEEL, GG_EV_TRAY_CHECK_UPDATE,
+            GG_EV_CONTEXT_CHANGED, GG_EV_EXTERNAL_MOUSE_DOWN, GG_EV_KEY_CAPTURED,
+            GG_EV_MOUSE_DOWN, GG_EV_MOUSE_DRAGGED, GG_EV_MOUSE_MOVED, GG_EV_MOUSE_UP,
+            GG_EV_RIGHT_MOUSE_DOWN, GG_EV_SCREEN_CHANGED, GG_EV_SCROLL_WHEEL,
+            GG_EV_TOUCH_SELECT_FINISHED, GG_EV_TRAY_CHECK_UPDATE, GG_EV_TRAY_MISSION_CONTROL,
             GG_EV_TRAY_OPEN_AGENT_CONFIG, GG_EV_TRAY_OPEN_CONTEXT_CONFIG,
-            GG_EV_TRAY_OPEN_SETTINGS, GG_EV_TRAY_RESET_POS, GG_EV_TRAY_TOGGLE_PANEL,
+            GG_EV_TRAY_OPEN_SETTINGS, GG_EV_TRAY_RESET_POS, GG_EV_TRAY_TOGGLE_HIDE_BALL,
+            GG_EV_TRAY_TOGGLE_PANEL,
         };
 
         match ev.kind {
             GG_EV_TRAY_TOGGLE_PANEL => {
+                if self.ball_hidden {
+                    self.set_ball_hidden(false, Some(conn), qh);
+                }
+                self.quick_ring_open = false;
                 self.close_radial_menu();
-                self.handle_ball_tap(qh);
+                self.toggle_last_panel_layout(qh);
+                self.reevaluate_cached_context(qh);
+            }
+            GG_EV_TRAY_TOGGLE_HIDE_BALL => {
+                let next = !self.ball_hidden;
+                self.set_ball_hidden(next, Some(conn), qh);
+            }
+            GG_EV_TRAY_MISSION_CONTROL => {
+                self.trigger_mission_control();
+            }
+            GG_EV_KEY_CAPTURED => {
+                let cg_keycode = ev.width as u16;
+                let mod_bits = ev.flags;
+                // 裸按 Esc 取消录制而不覆盖原语音键
+                if cg_keycode == 0x35 && mod_bits == 0 {
+                    self.set_voice_key_capture(false);
+                } else if let Some(spec) =
+                    crate::action::macos_cg_to_voice_key_spec(cg_keycode, mod_bits)
+                {
+                    self.apply_captured_voice_key(spec);
+                } else {
+                    self.set_voice_key_capture(false);
+                }
+            }
+            GG_EV_TOUCH_SELECT_FINISHED => {
+                self.context_engine.last_snapshot.touch_select_armed = false;
+                self.refresh_platform_context(qh);
+                self.pending_context_refresh_at =
+                    Some(Instant::now() + Duration::from_millis(90));
             }
             GG_EV_TRAY_OPEN_SETTINGS => {
                 self.close_radial_menu();
@@ -6915,6 +7593,11 @@ impl AppState {
                 }
                 if self.radial_state.as_ref().map(|r| r.sticky).unwrap_or(false) {
                     self.close_radial_menu();
+                }
+                if self.quick_ring_open {
+                    self.quick_ring_open = false;
+                    self.last_ball_tap_at = None;
+                    self.sync_context_ui(qh);
                 }
             }
             GG_EV_CONTEXT_CHANGED => {
@@ -7049,9 +7732,11 @@ impl AppState {
                             }
                         }
                     }
-                } else if let Some(cb) = &mut self.context_bar_state {
-                    if cb.hovered_idx.take().is_some() {
-                        cb.window.needs_redraw = true;
+                } else {
+                    if let Some(cb) = &mut self.context_bar_state {
+                        if cb.hovered_idx.take().is_some() {
+                            cb.window.needs_redraw = true;
+                        }
                     }
                 }
             }
@@ -7333,11 +8018,12 @@ impl AppState {
                             .context_bar_state
                             .as_ref()
                             .map(|cb| cb.layout.hit_test(lx, ly));
-                        let in_ball_mode = !self
-                            .config
-                            .smart_context
-                            .position_mode
-                            .eq_ignore_ascii_case("cursor");
+                        let in_ball_mode = self.quick_ring_open
+                            || !self
+                                .config
+                                .smart_context
+                                .position_mode
+                                .eq_ignore_ascii_case("cursor");
                         if hit == Some(RadialHit::Center) && in_ball_mode {
                             if let Some((bwid, bx, by)) = self
                                 .ball_win
@@ -7357,7 +8043,49 @@ impl AppState {
                                 role,
                                 win_id: ev.win_id,
                             });
-                            self.on_context_bar_touch_down(-100, lx, ly, conn);
+                            self.on_context_bar_touch_down(-100, lx, ly, conn, qh);
+                        }
+                    }
+                    SurfaceRole::SelHandleStart | SurfaceRole::SelHandleEnd => {
+                        let is_start = role == SurfaceRole::SelHandleStart;
+                        self.touch_activity();
+                        if let Some(sh) = &mut self.selection_handles_state {
+                            sh.dragging_start = Some(is_start);
+                            if is_start {
+                                sh.start_win.needs_redraw = true;
+                            } else {
+                                sh.end_win.needs_redraw = true;
+                            }
+                            let b = sh.bounds;
+                            let (anchor_x, anchor_y, target_x, target_y) = if is_start {
+                                (
+                                    (b.end_x - 2.0).max(2.0),
+                                    b.end_mid_y,
+                                    b.start_x,
+                                    b.start_mid_y,
+                                )
+                            } else {
+                                (
+                                    b.start_x + 2.0,
+                                    b.start_mid_y,
+                                    b.end_x,
+                                    b.end_mid_y,
+                                )
+                            };
+                            unsafe {
+                                crate::macos::gg_macos_selection_drag_begin(
+                                    anchor_x,
+                                    anchor_y,
+                                    target_x,
+                                    target_y,
+                                    is_start,
+                                );
+                            }
+                            self.mac_pointer_grab = Some(MacPointerGrab::SelectionHandle {
+                                is_start,
+                                grab_offset_x: lx,
+                                grab_offset_y: ly,
+                            });
                         }
                     }
                 }
@@ -7388,7 +8116,9 @@ impl AppState {
                             SurfaceRole::ContextBar => {
                                 self.on_context_bar_touch_motion(-100, lx, ly)
                             }
-                            SurfaceRole::Radial => {}
+                            SurfaceRole::Radial
+                            | SurfaceRole::SelHandleStart
+                            | SurfaceRole::SelHandleEnd => {}
                         }
                     }
                     Some(MacPointerGrab::TrackpadMainPad {
@@ -7475,6 +8205,28 @@ impl AppState {
                             _ => {}
                         }
                     }
+                    Some(MacPointerGrab::SelectionHandle {
+                        is_start,
+                        grab_offset_x,
+                        grab_offset_y,
+                    }) => {
+                        let raw_wx = (ev.global_x - grab_offset_x).round() as i32;
+                        let raw_wy = (ev.global_y - grab_offset_y).round() as i32;
+                        let (cx, cy) = self.clamp_handle_origin(raw_wx, raw_wy);
+                        if let Some(sh) = &mut self.selection_handles_state {
+                            if is_start {
+                                sh.start_win.request_move(cx, cy, conn, qh);
+                            } else {
+                                sh.end_win.request_move(cx, cy, conn, qh);
+                            }
+                        }
+                        let (tip_x, tip_y) =
+                            selection_handle_tip_from_window(cx as f64, cy as f64, is_start);
+                        let text_y = (tip_y - 9.0).max(4.0);
+                        unsafe {
+                            crate::macos::gg_macos_selection_drag_move(tip_x, text_y, is_start);
+                        }
+                    }
                     None => {}
                 }
             }
@@ -7489,7 +8241,9 @@ impl AppState {
                         SurfaceRole::Agent => self.on_agent_touch_up(-100, conn, qh),
                         SurfaceRole::Settings => self.on_settings_touch_up(-100, conn, qh),
                         SurfaceRole::ContextBar => self.on_context_bar_touch_up(-100, conn, qh),
-                        SurfaceRole::Radial => {}
+                        SurfaceRole::Radial
+                        | SurfaceRole::SelHandleStart
+                        | SurfaceRole::SelHandleEnd => {}
                     },
                     Some(MacPointerGrab::TrackpadMainPad { .. }) => {
                         self.on_trackpad_touch_up(-100, qh);
@@ -7508,6 +8262,36 @@ impl AppState {
                         if warped {
                             self.input_engine.warp_to(return_cursor.0, return_cursor.1);
                         }
+                    }
+                    Some(MacPointerGrab::SelectionHandle { is_start, .. }) => {
+                        let mut final_tip = None;
+                        if let Some(sh) = &mut self.selection_handles_state {
+                            sh.dragging_start = None;
+                            let win = if is_start {
+                                sh.start_win.needs_redraw = true;
+                                &sh.start_win
+                            } else {
+                                sh.end_win.needs_redraw = true;
+                                &sh.end_win
+                            };
+                            final_tip = Some(selection_handle_tip_from_window(
+                                win.pos.target_x as f64,
+                                win.pos.target_y as f64,
+                                is_start,
+                            ));
+                        }
+                        if let Some((tip_x, tip_y)) = final_tip {
+                            unsafe {
+                                crate::macos::gg_macos_selection_drag_end(
+                                    tip_x,
+                                    (tip_y - 9.0).max(4.0),
+                                    is_start,
+                                );
+                            }
+                        }
+                        self.refresh_platform_context(qh);
+                        self.pending_context_refresh_at =
+                            Some(Instant::now() + Duration::from_millis(85));
                     }
                     None => {}
                 }
@@ -7663,6 +8447,10 @@ impl Dispatch<wl_output::WlOutput, ()> for AppState {
                     }
                     if let Some(cb) = &mut state.context_bar_state {
                         cb.window.needs_redraw = true;
+                    }
+                    if let Some(sh) = &mut state.selection_handles_state {
+                        sh.start_win.needs_redraw = true;
+                        sh.end_win.needs_redraw = true;
                     }
                 }
             }
@@ -7842,6 +8630,36 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceRole> for AppState {
                             }
                         }
                     }
+                    SurfaceRole::SelHandleStart => {
+                        if let Some(sh) = &mut state.selection_handles_state {
+                            if sh.start_win.layer_surface.id() == layer_surface.id() {
+                                sh.start_win.configure_inflight = false;
+                                if width > 0 {
+                                    sh.start_win.logical_w = width;
+                                }
+                                if height > 0 {
+                                    sh.start_win.logical_h = height;
+                                }
+                                sh.start_win.configured = true;
+                                sh.start_win.needs_redraw = true;
+                            }
+                        }
+                    }
+                    SurfaceRole::SelHandleEnd => {
+                        if let Some(sh) = &mut state.selection_handles_state {
+                            if sh.end_win.layer_surface.id() == layer_surface.id() {
+                                sh.end_win.configure_inflight = false;
+                                if width > 0 {
+                                    sh.end_win.logical_w = width;
+                                }
+                                if height > 0 {
+                                    sh.end_win.logical_h = height;
+                                }
+                                sh.end_win.configured = true;
+                                sh.end_win.needs_redraw = true;
+                            }
+                        }
+                    }
                 }
                 state.render_dirty_surfaces(qh);
                 if *role == SurfaceRole::Trackpad {
@@ -7902,6 +8720,12 @@ impl Dispatch<wl_callback::WlCallback, CallbackData> for AppState {
                         SurfaceRole::ContextBar => {
                             state.context_bar_state.as_mut().map(|cb| &mut cb.window)
                         }
+                        SurfaceRole::SelHandleStart => {
+                            state.selection_handles_state.as_mut().map(|sh| &mut sh.start_win)
+                        }
+                        SurfaceRole::SelHandleEnd => {
+                            state.selection_handles_state.as_mut().map(|sh| &mut sh.end_win)
+                        }
                     };
                     let _ = (conn, qh);
                     if let Some(win) = target_win {
@@ -7961,6 +8785,16 @@ impl Dispatch<wl_buffer::WlBuffer, (SurfaceRole, usize)> for AppState {
                         cb.window.mark_buffer_released(*slot_id);
                     }
                 }
+                SurfaceRole::SelHandleStart => {
+                    if let Some(sh) = &mut state.selection_handles_state {
+                        sh.start_win.mark_buffer_released(*slot_id);
+                    }
+                }
+                SurfaceRole::SelHandleEnd => {
+                    if let Some(sh) = &mut state.selection_handles_state {
+                        sh.end_win.mark_buffer_released(*slot_id);
+                    }
+                }
             }
         }
     }
@@ -7996,9 +8830,9 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                         state.on_settings_touch_down(id, x, y)
                     }
                     Some(SurfaceRole::ContextBar) => {
-                        state.on_context_bar_touch_down(id, x, y, conn)
+                        state.on_context_bar_touch_down(id, x, y, conn, qh)
                     }
-                    None => {}
+                    Some(SurfaceRole::SelHandleStart | SurfaceRole::SelHandleEnd) | None => {}
                 }
             }
             wl_touch::Event::Motion { id, x, y, .. } => {
@@ -8227,9 +9061,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                                     state.on_settings_touch_down(-100, lx, ly);
                                 }
                                 Some(SurfaceRole::ContextBar) => {
-                                    state.on_context_bar_touch_down(-100, lx, ly, conn);
+                                    state.on_context_bar_touch_down(-100, lx, ly, conn, qh);
                                 }
-                                None => {}
+                                Some(SurfaceRole::SelHandleStart | SurfaceRole::SelHandleEnd)
+                                | None => {}
                             }
                         }
                         wl_pointer::ButtonState::Released => {

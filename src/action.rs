@@ -8,18 +8,37 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 use crate::input::hypr_request;
 use crate::input::{
-    active_window_is_terminal, PlatformConn, VirtualInputEngine, BTN_MIDDLE, BTN_RIGHT, KEY_A,
-    KEY_APOSTROPHE, KEY_BACKSLASH, KEY_BACKSPACE, KEY_C, KEY_COMMA, KEY_DELETE, KEY_DOT, KEY_DOWN,
+    active_window_is_terminal, PlatformConn, VirtualInputEngine, BTN_MIDDLE, BTN_RIGHT, KEY_0,
+    KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9, KEY_A, KEY_APOSTROPHE, KEY_B,
+    KEY_BACKSLASH, KEY_BACKSPACE, KEY_C, KEY_COMMA, KEY_D, KEY_DELETE, KEY_DOT, KEY_DOWN, KEY_E,
     KEY_END, KEY_ENTER, KEY_EQUAL, KEY_ESC, KEY_F, KEY_F1, KEY_F10, KEY_F11, KEY_F12, KEY_F2,
-    KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_FN, KEY_GRAVE, KEY_HOME,
-    KEY_INSERT, KEY_K, KEY_LEFT, KEY_LEFTALT, KEY_LEFTBRACE, KEY_LEFTCTRL, KEY_LEFTMETA,
-    KEY_LEFTSHIFT, KEY_MINUS, KEY_PAGEDOWN, KEY_PAGEUP, KEY_PAUSE, KEY_RIGHT, KEY_RIGHTALT,
-    KEY_RIGHTBRACE, KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT, KEY_S, KEY_SCROLLLOCK,
-    KEY_SEMICOLON, KEY_SLASH, KEY_SPACE, KEY_SYSRQ, KEY_T, KEY_TAB, KEY_U, KEY_UP, KEY_V, KEY_W,
-    KEY_X, KEY_Z, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER,
+    KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_FN, KEY_G, KEY_GRAVE, KEY_H,
+    KEY_HOME, KEY_I, KEY_INSERT, KEY_J, KEY_K, KEY_L, KEY_LEFT, KEY_LEFTALT, KEY_LEFTBRACE,
+    KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_M, KEY_MINUS, KEY_N, KEY_O, KEY_P, KEY_PAGEDOWN,
+    KEY_PAGEUP, KEY_PAUSE, KEY_Q, KEY_R, KEY_RIGHT, KEY_RIGHTALT, KEY_RIGHTBRACE, KEY_RIGHTCTRL,
+    KEY_RIGHTMETA, KEY_RIGHTSHIFT, KEY_S, KEY_SCROLLLOCK, KEY_SEMICOLON, KEY_SLASH, KEY_SPACE,
+    KEY_SYSRQ, KEY_T, KEY_TAB, KEY_U, KEY_UP, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z, MOD_ALT, MOD_CTRL,
+    MOD_SHIFT, MOD_SUPER,
 };
-#[cfg(not(target_os = "macos"))]
-use crate::input::KEY_Y;
+
+fn split_double_tap_spec(spec: &str) -> (&str, bool) {
+    let trimmed = spec.trim();
+    if let Some(base) = trimmed.strip_suffix("*2") {
+        (base.trim(), true)
+    } else if trimmed.eq_ignore_ascii_case("DOUBLE_FN") || trimmed.eq_ignore_ascii_case("FN_FN") {
+        ("FN", true)
+    } else if trimmed.eq_ignore_ascii_case("DOUBLE_RIGHTSUPER")
+        || trimmed.eq_ignore_ascii_case("DOUBLE_RIGHTCMD")
+    {
+        ("RIGHTSUPER", true)
+    } else if trimmed.eq_ignore_ascii_case("DOUBLE_RIGHTALT")
+        || trimmed.eq_ignore_ascii_case("DOUBLE_RIGHTOPT")
+    {
+        ("RIGHTALT", true)
+    } else {
+        (trimmed, false)
+    }
+}
 
 /// 按下语音触发键并保持按住（用于物理按键同款的按住说话、松开停止）
 pub fn press_voice_key(
@@ -27,8 +46,32 @@ pub fn press_voice_key(
     conn: &PlatformConn,
     voice_key: &str,
 ) -> bool {
-    if let Some((mods, key)) = parse_key_chord(voice_key) {
+    let (base, is_double) = split_double_tap_spec(voice_key);
+    if is_double {
+        return tap_voice_key(engine, conn, voice_key);
+    }
+    if let Some((mods, key)) = parse_key_chord(base) {
         engine.hold_chord_down(conn, mods, key);
+        true
+    } else {
+        eprintln!("[gesturegear] 无法解析语音输入快捷键: {}", voice_key);
+        false
+    }
+}
+
+/// 单次点按触发语音快捷键（用于「按一下说话、再按一下停止」开关式听写工具及双击 Fn 系统听写）
+pub fn tap_voice_key(
+    engine: &mut VirtualInputEngine,
+    conn: &PlatformConn,
+    voice_key: &str,
+) -> bool {
+    let (base, is_double) = split_double_tap_spec(voice_key);
+    if let Some((mods, key)) = parse_key_chord(base) {
+        engine.send_key_chord(conn, mods, key);
+        if is_double {
+            std::thread::sleep(Duration::from_millis(55));
+            engine.send_key_chord(conn, mods, key);
+        }
         true
     } else {
         eprintln!("[gesturegear] 无法解析语音输入快捷键: {}", voice_key);
@@ -39,6 +82,48 @@ pub fn press_voice_key(
 /// 松开当前按住的语音触发键
 pub fn release_voice_key(engine: &mut VirtualInputEngine, conn: Option<&PlatformConn>) {
     engine.hold_chord_up(conn);
+}
+
+pub fn is_valid_voice_key_spec(spec: &str) -> bool {
+    let (base, _) = split_double_tap_spec(spec);
+    !base.is_empty() && parse_key_chord(base).is_some()
+}
+
+pub fn format_voice_key_short(spec: &str) -> String {
+    let (base, is_double) = split_double_tap_spec(spec);
+    let upper = base.trim().to_ascii_uppercase();
+    let base_disp = if cfg!(target_os = "macos") {
+        match upper.as_str() {
+            "RIGHTALT" | "RIGHTOPT" | "ALT_R" => "右Opt".to_string(),
+            "LEFTALT" | "LEFTOPT" | "ALT_L" => "左Opt".to_string(),
+            "RIGHTSUPER" | "RIGHTCMD" | "RIGHTMETA" => "右Cmd".to_string(),
+            "LEFTSUPER" | "LEFTCMD" | "LEFTMETA" => "左Cmd".to_string(),
+            "RIGHTCTRL" => "右Ctrl".to_string(),
+            "LEFTCTRL" => "左Ctrl".to_string(),
+            "RIGHTSHIFT" => "右Shift".to_string(),
+            "LEFTSHIFT" => "左Shift".to_string(),
+            "FN" | "GLOBE" => "Fn".to_string(),
+            other => other
+                .replace("SUPER", "Cmd")
+                .replace("CMD", "Cmd")
+                .replace("ALT", "Opt")
+                .replace("OPT", "Opt"),
+        }
+    } else {
+        match upper.as_str() {
+            "RIGHTALT" | "RIGHTOPT" | "ALT_R" => "右Alt".to_string(),
+            "LEFTALT" | "LEFTOPT" | "ALT_L" => "左Alt".to_string(),
+            "RIGHTSUPER" | "RIGHTCMD" | "RIGHTMETA" => "右Super".to_string(),
+            "LEFTSUPER" | "LEFTCMD" | "LEFTMETA" => "左Super".to_string(),
+            "FN" => "Fn".to_string(),
+            other => other.to_string(),
+        }
+    };
+    if is_double {
+        format!("双击{}", base_disp)
+    } else {
+        base_disp
+    }
 }
 
 /// 执行环形轮盘菜单或虚拟键盘快捷键栏配置的动作
@@ -158,11 +243,7 @@ pub fn execute_action(
             engine.click_button(BTN_MIDDLE);
         }
         "voice" | "voice_input" => {
-            if let Some((mods, key)) = parse_key_chord(voice_key) {
-                engine.send_key_chord(conn, mods, key);
-            } else {
-                eprintln!("[gesturegear] 无法解析语音输入快捷键: {}", voice_key);
-            }
+            let _ = tap_voice_key(engine, conn, voice_key);
         }
         "clear_input" | "clear_line" | "delete_line" | "clear_agent_input" => {
             #[cfg(target_os = "macos")]
@@ -366,10 +447,11 @@ fn set_wayland_clipboard(mime: &str, bytes: &[u8]) -> bool {
 }
 
 pub fn parse_key_chord(spec: &str) -> Option<(u32, u32)> {
+    let (clean_spec, _) = split_double_tap_spec(spec);
     let mut mods = 0u32;
     let mut key: Option<u32> = None;
 
-    for part in spec.split('+') {
+    for part in clean_spec.split('+') {
         let token = part.trim().to_ascii_uppercase();
         match token.as_str() {
             "CTRL" | "CONTROL" => mods |= MOD_CTRL,
@@ -477,6 +559,228 @@ fn single_letter_keycode(ch: u8) -> Option<u32> {
         _ => return None,
     };
     Some(code)
+}
+
+pub fn evdev_to_voice_key_spec(keycode: u32, mods: u32) -> Option<String> {
+    let standalone_mod = match keycode {
+        KEY_RIGHTALT => Some("RIGHTALT"),
+        KEY_LEFTALT => Some("LEFTALT"),
+        KEY_RIGHTMETA => Some("RIGHTSUPER"),
+        KEY_LEFTMETA => Some("LEFTSUPER"),
+        KEY_RIGHTCTRL => Some("RIGHTCTRL"),
+        KEY_LEFTCTRL => Some("LEFTCTRL"),
+        KEY_RIGHTSHIFT => Some("RIGHTSHIFT"),
+        KEY_LEFTSHIFT => Some("LEFTSHIFT"),
+        KEY_FN => Some("FN"),
+        _ => None,
+    };
+    if let Some(m) = standalone_mod {
+        return Some(m.to_string());
+    }
+
+    let key_tok = match keycode {
+        KEY_A => "A",
+        KEY_B => "B",
+        KEY_C => "C",
+        KEY_D => "D",
+        KEY_E => "E",
+        KEY_F => "F",
+        KEY_G => "G",
+        KEY_H => "H",
+        KEY_I => "I",
+        KEY_J => "J",
+        KEY_K => "K",
+        KEY_L => "L",
+        KEY_M => "M",
+        KEY_N => "N",
+        KEY_O => "O",
+        KEY_P => "P",
+        KEY_Q => "Q",
+        KEY_R => "R",
+        KEY_S => "S",
+        KEY_T => "T",
+        KEY_U => "U",
+        KEY_V => "V",
+        KEY_W => "W",
+        KEY_X => "X",
+        KEY_Y => "Y",
+        KEY_Z => "Z",
+        KEY_0 => "0",
+        KEY_1 => "1",
+        KEY_2 => "2",
+        KEY_3 => "3",
+        KEY_4 => "4",
+        KEY_5 => "5",
+        KEY_6 => "6",
+        KEY_7 => "7",
+        KEY_8 => "8",
+        KEY_9 => "9",
+        KEY_F1 => "F1",
+        KEY_F2 => "F2",
+        KEY_F3 => "F3",
+        KEY_F4 => "F4",
+        KEY_F5 => "F5",
+        KEY_F6 => "F6",
+        KEY_F7 => "F7",
+        KEY_F8 => "F8",
+        KEY_F9 => "F9",
+        KEY_F10 => "F10",
+        KEY_F11 => "F11",
+        KEY_F12 => "F12",
+        KEY_SPACE => "SPACE",
+        KEY_TAB => "TAB",
+        KEY_ENTER => "ENTER",
+        KEY_ESC => "ESC",
+        KEY_BACKSPACE => "BACKSPACE",
+        KEY_DELETE => "DELETE",
+        KEY_INSERT => "INSERT",
+        KEY_HOME => "HOME",
+        KEY_END => "END",
+        KEY_PAGEUP => "PAGEUP",
+        KEY_PAGEDOWN => "PAGEDOWN",
+        KEY_UP => "UP",
+        KEY_DOWN => "DOWN",
+        KEY_LEFT => "LEFT",
+        KEY_RIGHT => "RIGHT",
+        KEY_GRAVE => "`",
+        KEY_MINUS => "-",
+        KEY_EQUAL => "=",
+        KEY_LEFTBRACE => "[",
+        KEY_RIGHTBRACE => "]",
+        KEY_BACKSLASH => "\\",
+        KEY_SEMICOLON => ";",
+        KEY_APOSTROPHE => "'",
+        KEY_COMMA => ",",
+        KEY_DOT => ".",
+        KEY_SLASH => "/",
+        KEY_SYSRQ => "PRTSC",
+        KEY_SCROLLLOCK => "SCRLK",
+        KEY_PAUSE => "PAUSE",
+        _ => return None,
+    };
+
+    let mut parts: Vec<&str> = Vec::new();
+    if (mods & MOD_CTRL) != 0 {
+        parts.push("CTRL");
+    }
+    if (mods & MOD_SHIFT) != 0 {
+        parts.push("SHIFT");
+    }
+    if (mods & MOD_ALT) != 0 {
+        parts.push(if cfg!(target_os = "macos") { "OPT" } else { "ALT" });
+    }
+    if (mods & MOD_SUPER) != 0 {
+        parts.push(if cfg!(target_os = "macos") { "CMD" } else { "SUPER" });
+    }
+    parts.push(key_tok);
+    Some(parts.join("+"))
+}
+
+#[allow(dead_code)]
+pub fn macos_cg_to_voice_key_spec(cg_keycode: u16, mod_bits: u8) -> Option<String> {
+    let evdev = match cg_keycode {
+        0x00 => KEY_A,
+        0x01 => KEY_S,
+        0x02 => KEY_D,
+        0x03 => KEY_F,
+        0x04 => KEY_H,
+        0x05 => KEY_G,
+        0x06 => KEY_Z,
+        0x07 => KEY_X,
+        0x08 => KEY_C,
+        0x09 => KEY_V,
+        0x0B => KEY_B,
+        0x0C => KEY_Q,
+        0x0D => KEY_W,
+        0x0E => KEY_E,
+        0x0F => KEY_R,
+        0x10 => KEY_Y,
+        0x11 => KEY_T,
+        0x12 => KEY_1,
+        0x13 => KEY_2,
+        0x14 => KEY_3,
+        0x15 => KEY_4,
+        0x16 => KEY_6,
+        0x17 => KEY_5,
+        0x18 => KEY_EQUAL,
+        0x19 => KEY_9,
+        0x1A => KEY_7,
+        0x1B => KEY_MINUS,
+        0x1C => KEY_8,
+        0x1D => KEY_0,
+        0x1E => KEY_RIGHTBRACE,
+        0x1F => KEY_O,
+        0x20 => KEY_U,
+        0x21 => KEY_LEFTBRACE,
+        0x22 => KEY_I,
+        0x23 => KEY_P,
+        0x24 => KEY_ENTER,
+        0x25 => KEY_L,
+        0x26 => KEY_J,
+        0x27 => KEY_APOSTROPHE,
+        0x28 => KEY_K,
+        0x29 => KEY_SEMICOLON,
+        0x2A => KEY_BACKSLASH,
+        0x2B => KEY_COMMA,
+        0x2C => KEY_SLASH,
+        0x2D => KEY_N,
+        0x2E => KEY_M,
+        0x2F => KEY_DOT,
+        0x30 => KEY_TAB,
+        0x31 => KEY_SPACE,
+        0x32 => KEY_GRAVE,
+        0x33 => KEY_BACKSPACE,
+        0x35 => KEY_ESC,
+        0x36 => KEY_RIGHTMETA,
+        0x37 => KEY_LEFTMETA,
+        0x38 => KEY_LEFTSHIFT,
+        0x3A => KEY_LEFTALT,
+        0x3B => KEY_LEFTCTRL,
+        0x3C => KEY_RIGHTSHIFT,
+        0x3D => KEY_RIGHTALT,
+        0x3E => KEY_RIGHTCTRL,
+        0x3F => KEY_FN,
+        0x60 => KEY_F5,
+        0x61 => KEY_F6,
+        0x62 => KEY_F7,
+        0x63 => KEY_F3,
+        0x64 => KEY_F8,
+        0x65 => KEY_F9,
+        0x67 => KEY_F11,
+        0x69 => KEY_SYSRQ,
+        0x6B => KEY_SCROLLLOCK,
+        0x6D => KEY_F10,
+        0x6F => KEY_F12,
+        0x71 => KEY_PAUSE,
+        0x72 => KEY_INSERT,
+        0x73 => KEY_HOME,
+        0x74 => KEY_PAGEUP,
+        0x75 => KEY_DELETE,
+        0x76 => KEY_F4,
+        0x77 => KEY_END,
+        0x78 => KEY_F2,
+        0x79 => KEY_PAGEDOWN,
+        0x7A => KEY_F1,
+        0x7B => KEY_LEFT,
+        0x7C => KEY_RIGHT,
+        0x7D => KEY_DOWN,
+        0x7E => KEY_UP,
+        _ => return None,
+    };
+    let mut mods = 0u32;
+    if (mod_bits & 1) != 0 {
+        mods |= MOD_CTRL;
+    }
+    if (mod_bits & 2) != 0 {
+        mods |= MOD_SHIFT;
+    }
+    if (mod_bits & 4) != 0 {
+        mods |= MOD_ALT;
+    }
+    if (mod_bits & 8) != 0 {
+        mods |= MOD_SUPER;
+    }
+    evdev_to_voice_key_spec(evdev, mods)
 }
 
 #[cfg(test)]

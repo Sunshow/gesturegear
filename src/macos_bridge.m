@@ -5,6 +5,7 @@
 #import <IOKit/hidsystem/IOLLEvent.h>
 #import <QuartzCore/QuartzCore.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -41,6 +42,10 @@ enum {
     GG_EV_CONTEXT_CHANGED = 13,
     GG_EV_TRAY_OPEN_CONTEXT_CONFIG = 14,
     GG_EV_TRAY_CHECK_UPDATE = 15,
+    GG_EV_TRAY_TOGGLE_HIDE_BALL = 16,
+    GG_EV_TRAY_MISSION_CONTROL = 17,
+    GG_EV_KEY_CAPTURED = 18,
+    GG_EV_TOUCH_SELECT_FINISHED = 19,
 };
 
 enum {
@@ -77,6 +82,14 @@ typedef struct {
     uint32_t selected_file_count;
     double last_click_x;
     double last_click_y;
+    uint32_t touch_select_armed;
+    uint32_t sel_bounds_valid;
+    double sel_start_x;
+    double sel_start_y;
+    double sel_start_mid_y;
+    double sel_end_x;
+    double sel_end_y;
+    double sel_end_mid_y;
 } GgMacContextRaw;
 
 extern void gg_rust_push_macos_event(GgMacRawEvent ev);
@@ -261,6 +274,7 @@ static dispatch_source_t g_sigterm_source = nil;
 static CGEventSourceRef g_event_source = NULL;
 static NSStatusItem *g_status_item = nil;
 static NSMenuItem *g_update_menu_item = nil;
+static NSMenuItem *g_hide_ball_menu_item = nil;
 
 // 智能上下文感知与触屏多选全局状态（均在主线程 RunLoop 访问）
 static NSHashTable<NSWindow *> *g_live_panels = nil;
@@ -281,7 +295,26 @@ static CFMachPortRef g_multiselect_tap = NULL;
 static CFRunLoopSourceRef g_multiselect_tap_source = NULL;
 static NSMutableDictionary<NSString *, NSValue *> *g_saved_window_frames = nil;
 
+// 语音快捷键物理录制与网页触屏划词/双水滴手柄拖拽全局状态
+static bool g_key_capture_active = false;
+static uint16_t g_pending_capture_mod_kc = 0xFFFF;
+static CFMachPortRef g_key_capture_tap = NULL;
+static CFRunLoopSourceRef g_key_capture_tap_source = NULL;
+
+static bool g_touch_select_armed = false;
+static bool g_touch_select_stroking = false;
+static bool g_touch_select_has_active_range = false;
+static bool g_sel_handle_dragging = false;
+static bool g_sel_anchors_valid = false;
+static pid_t g_sel_anchors_pid = 0;
+static CGPoint g_sel_anchor_start = {0.0, 0.0};
+static CGPoint g_sel_anchor_end = {0.0, 0.0};
+static double g_touch_select_max_dist = 0.0;
+static CFMachPortRef g_touch_select_tap = NULL;
+static CFRunLoopSourceRef g_touch_select_tap_source = NULL;
+
 void gg_macos_set_finder_multiselect(bool enabled);
+void gg_macos_set_touch_select_armed(bool armed);
 
 static void gg_push_context_changed_now(void) {
     GgMacRawEvent ev = {0};
@@ -495,6 +528,8 @@ static CGEventRef gg_multiselect_tap_cb(CGEventTapProxy proxy, CGEventType type,
 
 @interface GGTrayTarget : NSObject
 - (void)onTogglePanel:(id)sender;
+- (void)onOpenMissionControl:(id)sender;
+- (void)onToggleHideBall:(id)sender;
 - (void)onOpenSettings:(id)sender;
 - (void)onOpenContextConfig:(id)sender;
 - (void)onOpenAgentConfig:(id)sender;
@@ -508,6 +543,20 @@ static CGEventRef gg_multiselect_tap_cb(CGEventTapProxy proxy, CGEventType type,
     (void)sender;
     GgMacRawEvent ev = {0};
     ev.kind = GG_EV_TRAY_TOGGLE_PANEL;
+    gg_rust_push_macos_event(ev);
+    gg_post_wakeup_event();
+}
+- (void)onOpenMissionControl:(id)sender {
+    (void)sender;
+    GgMacRawEvent ev = {0};
+    ev.kind = GG_EV_TRAY_MISSION_CONTROL;
+    gg_rust_push_macos_event(ev);
+    gg_post_wakeup_event();
+}
+- (void)onToggleHideBall:(id)sender {
+    (void)sender;
+    GgMacRawEvent ev = {0};
+    ev.kind = GG_EV_TRAY_TOGGLE_HIDE_BALL;
     gg_rust_push_macos_event(ev);
     gg_post_wakeup_event();
 }
@@ -595,6 +644,20 @@ static void gg_setup_status_bar_item(void) {
                                                  keyEquivalent:@""];
     toggleItem.target = g_tray_target;
     [menu addItem:toggleItem];
+
+    NSMenuItem *mcItem = [[NSMenuItem alloc] initWithTitle:@"调度中心 (多窗口切换)"
+                                                    action:@selector(onOpenMissionControl:)
+                                             keyEquivalent:@""];
+    mcItem.target = g_tray_target;
+    [menu addItem:mcItem];
+
+    g_hide_ball_menu_item = [[NSMenuItem alloc] initWithTitle:@"隐藏悬浮球"
+                                                       action:@selector(onToggleHideBall:)
+                                                keyEquivalent:@""];
+    g_hide_ball_menu_item.target = g_tray_target;
+    [menu addItem:g_hide_ball_menu_item];
+
+    [menu addItem:[NSMenuItem separatorItem]];
 
     NSMenuItem *settingsItem = [[NSMenuItem alloc] initWithTitle:@"统一设置…"
                                                           action:@selector(onOpenSettings:)
@@ -713,11 +776,32 @@ void gg_macos_init(void) {
         g_global_mouse_monitor = [NSEvent
             addGlobalMonitorForEventsMatchingMask:extMask
                                           handler:^(NSEvent *event) {
+                                              if (g_sel_handle_dragging) {
+                                                  return;
+                                              }
                                               NSPoint loc = [NSEvent mouseLocation];
                                               double h0 = gg_primary_screen_height();
                                               double gx = loc.x;
                                               double gy = h0 - loc.y;
                                               NSEventType et = event.type;
+
+                                              if ((et == NSEventTypeLeftMouseDown ||
+                                                   et == NSEventTypeRightMouseDown) &&
+                                                  !g_touch_select_armed &&
+                                                  !g_touch_select_stroking) {
+                                                  g_touch_select_has_active_range = false;
+                                                  g_sel_anchors_valid = true;
+                                                  NSRunningApplication *fApp =
+                                                      [[NSWorkspace sharedWorkspace] frontmostApplication];
+                                                  g_sel_anchors_pid =
+                                                      fApp ? fApp.processIdentifier : 0;
+                                                  g_sel_anchor_start = CGPointMake(gx, gy);
+                                                  g_sel_anchor_end = CGPointMake(gx, gy);
+                                              } else if (et == NSEventTypeLeftMouseUp &&
+                                                         !g_touch_select_stroking &&
+                                                         g_sel_anchors_valid) {
+                                                  g_sel_anchor_end = CGPointMake(gx, gy);
+                                              }
 
                                               g_last_ext_click_x = gx;
                                               g_last_ext_click_y = gy;
@@ -761,6 +845,11 @@ void gg_macos_init(void) {
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification *note) {
                         (void)note;
+                        g_touch_select_has_active_range = false;
+                        g_sel_anchors_valid = false;
+                        if (g_touch_select_armed) {
+                            gg_macos_set_touch_select_armed(false);
+                        }
                         gg_rebind_ax_observer_for_frontmost();
                         gg_schedule_context_notify(30);
                     }];
@@ -846,7 +935,7 @@ void *gg_macos_window_create(uint32_t role, uint64_t win_id, int32_t x, int32_t 
         [panel setOpaque:NO];
         [panel setBackgroundColor:[NSColor clearColor]];
         [panel setHasShadow:NO];
-        NSInteger winLevel = (role == 1 || role == 5 || role == 7)
+        NSInteger winLevel = (role == 1 || role == 5 || role == 8 || role == 9)
                                  ? (NSPopUpMenuWindowLevel + 1)
                                  : NSPopUpMenuWindowLevel;
         [panel setLevel:winLevel];
@@ -895,6 +984,20 @@ void gg_macos_window_set_ignores_mouse(void *handle, bool ignores) {
     @autoreleasepool {
         GGPanel *panel = (__bridge GGPanel *)handle;
         [panel setIgnoresMouseEvents:ignores ? YES : NO];
+    }
+}
+
+void gg_macos_window_set_visible(void *handle, bool visible) {
+    if (!handle) return;
+    @autoreleasepool {
+        GGPanel *panel = (__bridge GGPanel *)handle;
+        if (visible) {
+            [panel setIgnoresMouseEvents:NO];
+            [panel orderFrontRegardless];
+        } else {
+            [panel setIgnoresMouseEvents:YES];
+            [panel orderOut:nil];
+        }
     }
 }
 
@@ -1767,6 +1870,203 @@ static NSString *gg_sanitize_no_nul(NSString *s) {
     return [s stringByReplacingOccurrencesOfString:@"\0" withString:@" "];
 }
 
+static bool gg_ax_bounds_for_marker_range(AXUIElementRef el, CFTypeRef markerRange, CGRect *outRect) {
+    if (el == NULL || markerRange == NULL || outRect == NULL) return false;
+    CFTypeRef boundsVal = NULL;
+    if (AXUIElementCopyParameterizedAttributeValue(
+            el, CFSTR("AXBoundsForTextMarkerRange"), markerRange, &boundsVal) == kAXErrorSuccess &&
+        boundsVal != NULL) {
+        CGRect r = CGRectZero;
+        bool ok = (CFGetTypeID(boundsVal) == AXValueGetTypeID()) &&
+                  AXValueGetValue((AXValueRef)boundsVal, kAXValueCGRectType, &r) &&
+                  r.size.height > 1.0 && (r.size.width >= 0.0) &&
+                  isfinite(r.origin.x) && isfinite(r.origin.y);
+        CFRelease(boundsVal);
+        if (ok && (fabs(r.origin.x) > 0.5 || fabs(r.origin.y) > 0.5)) {
+            *outRect = r;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool gg_ax_single_char_marker_bounds(AXUIElementRef el, CFTypeRef marker, bool forward,
+                                            CGRect *outRect) {
+    if (el == NULL || marker == NULL || outRect == NULL) return false;
+    CFStringRef stepAttr =
+        forward ? CFSTR("AXNextTextMarkerForTextMarker") : CFSTR("AXPreviousTextMarkerForTextMarker");
+    CFTypeRef adjMarker = NULL;
+    if (AXUIElementCopyParameterizedAttributeValue(el, stepAttr, marker, &adjMarker) !=
+            kAXErrorSuccess ||
+        adjMarker == NULL) {
+        return false;
+    }
+    NSArray *pair = @[ (__bridge id)marker, (__bridge id)adjMarker ];
+    CFTypeRef subRange = NULL;
+    bool ok = false;
+    if (AXUIElementCopyParameterizedAttributeValue(
+            el, CFSTR("AXTextMarkerRangeForUnorderedTextMarkers"), (__bridge CFTypeRef)pair,
+            &subRange) == kAXErrorSuccess &&
+        subRange != NULL) {
+        ok = gg_ax_bounds_for_marker_range(el, subRange, outRect);
+        CFRelease(subRange);
+    }
+    CFRelease(adjMarker);
+    return ok;
+}
+
+static void gg_ax_extract_selection_on_element(AXUIElementRef startEl, NSString **inoutText,
+                                               bool *outHasBounds, CGRect *outStartRect,
+                                               CGRect *outEndRect) {
+    if (startEl == NULL) return;
+    AXUIElementRef cur = (AXUIElementRef)CFRetain(startEl);
+    for (int depth = 0; depth < 4 && cur != NULL; depth++) {
+        // 1. 标准 Cocoa / Chromium kAXSelectedTextAttribute + kAXSelectedTextRangeAttribute
+        if (*inoutText == nil || (*inoutText).length == 0) {
+            NSString *raw = gg_ax_copy_string_attr(cur, kAXSelectedTextAttribute);
+            if (raw != nil) {
+                NSString *tr = [raw
+                    stringByTrimmingCharactersInSet:[NSCharacterSet
+                                                        whitespaceAndNewlineCharacterSet]];
+                if (tr.length > 0) {
+                    *inoutText = tr.length > 240 ? [tr substringToIndex:240] : tr;
+                }
+            }
+        }
+        if (!(*outHasBounds)) {
+            CFTypeRef rngVal = NULL;
+            if (AXUIElementCopyAttributeValue(cur, kAXSelectedTextRangeAttribute, &rngVal) ==
+                    kAXErrorSuccess &&
+                rngVal != NULL) {
+                CFRange rng = CFRangeMake(0, 0);
+                if (CFGetTypeID(rngVal) == AXValueGetTypeID() &&
+                    AXValueGetValue((AXValueRef)rngVal, kAXValueCFRangeType, &rng) &&
+                    rng.length > 0 && rng.location >= 0) {
+                    CFRange r0 = CFRangeMake(rng.location, 1);
+                    CFRange r1 = CFRangeMake(rng.location + rng.length - 1, 1);
+                    AXValueRef v0 = AXValueCreate(kAXValueCFRangeType, &r0);
+                    AXValueRef v1 = AXValueCreate(kAXValueCFRangeType, &r1);
+                    CFTypeRef b0 = NULL, b1 = NULL;
+                    CGRect rect0 = CGRectZero, rect1 = CGRectZero;
+                    bool ok0 = false, ok1 = false;
+                    if (v0 != NULL) {
+                        if (AXUIElementCopyParameterizedAttributeValue(
+                                cur, kAXBoundsForRangeParameterizedAttribute, v0, &b0) ==
+                                kAXErrorSuccess &&
+                            b0 != NULL) {
+                            ok0 = (CFGetTypeID(b0) == AXValueGetTypeID()) &&
+                                  AXValueGetValue((AXValueRef)b0, kAXValueCGRectType, &rect0) &&
+                                  rect0.size.height > 1.0 &&
+                                  (fabs(rect0.origin.x) > 0.5 || fabs(rect0.origin.y) > 0.5);
+                            CFRelease(b0);
+                        }
+                        CFRelease(v0);
+                    }
+                    if (v1 != NULL) {
+                        if (AXUIElementCopyParameterizedAttributeValue(
+                                cur, kAXBoundsForRangeParameterizedAttribute, v1, &b1) ==
+                                kAXErrorSuccess &&
+                            b1 != NULL) {
+                            ok1 = (CFGetTypeID(b1) == AXValueGetTypeID()) &&
+                                  AXValueGetValue((AXValueRef)b1, kAXValueCGRectType, &rect1) &&
+                                  rect1.size.height > 1.0 &&
+                                  (fabs(rect1.origin.x) > 0.5 || fabs(rect1.origin.y) > 0.5);
+                            CFRelease(b1);
+                        }
+                        CFRelease(v1);
+                    }
+                    if (ok0 && ok1) {
+                        *outStartRect = rect0;
+                        *outEndRect = rect1;
+                        *outHasBounds = true;
+                    }
+                }
+                CFRelease(rngVal);
+            }
+        }
+
+        // 2. WebKit / Safari / Chromium AXSelectedTextMarkerRange (覆盖网页正文选区与首尾精确字符坐标)
+        if ((*inoutText == nil || (*inoutText).length == 0) || !(*outHasBounds)) {
+            CFTypeRef markerRange = NULL;
+            if (AXUIElementCopyAttributeValue(cur, CFSTR("AXSelectedTextMarkerRange"),
+                                              &markerRange) == kAXErrorSuccess &&
+                markerRange != NULL) {
+                if (*inoutText == nil || (*inoutText).length == 0) {
+                    CFTypeRef strVal = NULL;
+                    if (AXUIElementCopyParameterizedAttributeValue(
+                            cur, CFSTR("AXStringForTextMarkerRange"), markerRange, &strVal) ==
+                            kAXErrorSuccess &&
+                        strVal != NULL) {
+                        if (CFGetTypeID(strVal) == CFStringGetTypeID()) {
+                            NSString *tr = [(__bridge NSString *)strVal
+                                stringByTrimmingCharactersInSet:
+                                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                            if (tr.length > 0) {
+                                *inoutText = tr.length > 240 ? [tr substringToIndex:240] : tr;
+                            }
+                        }
+                        CFRelease(strVal);
+                    }
+                }
+                if (!(*outHasBounds) && (*inoutText != nil && (*inoutText).length > 0)) {
+                    CFTypeRef mStart = NULL, mEnd = NULL;
+                    CGRect rs = CGRectZero, re = CGRectZero;
+                    bool gotS = false, gotE = false;
+                    if (AXUIElementCopyParameterizedAttributeValue(
+                            cur, CFSTR("AXStartTextMarkerForTextMarkerRange"), markerRange,
+                            &mStart) == kAXErrorSuccess &&
+                        mStart != NULL) {
+                        gotS = gg_ax_single_char_marker_bounds(cur, mStart, true, &rs);
+                        CFRelease(mStart);
+                    }
+                    if (AXUIElementCopyParameterizedAttributeValue(
+                            cur, CFSTR("AXEndTextMarkerForTextMarkerRange"), markerRange,
+                            &mEnd) == kAXErrorSuccess &&
+                        mEnd != NULL) {
+                        gotE = gg_ax_single_char_marker_bounds(cur, mEnd, false, &re);
+                        CFRelease(mEnd);
+                    }
+                    if (gotS && gotE) {
+                        *outStartRect = rs;
+                        *outEndRect = re;
+                        *outHasBounds = true;
+                    } else {
+                        CGRect fullR = CGRectZero;
+                        if (gg_ax_bounds_for_marker_range(cur, markerRange, &fullR)) {
+                            CGFloat lh = fmin(fmax(fullR.size.height, 14.0), 24.0);
+                            *outStartRect = CGRectMake(CGRectGetMinX(fullR), CGRectGetMinY(fullR),
+                                                       4.0, lh);
+                            *outEndRect = CGRectMake(fmax(CGRectGetMaxX(fullR) - 4.0, CGRectGetMinX(fullR)),
+                                                     CGRectGetMaxY(fullR) - lh, 4.0, lh);
+                            *outHasBounds = true;
+                        }
+                    }
+                }
+                CFRelease(markerRange);
+            }
+        }
+
+        if ((*inoutText != nil && (*inoutText).length > 0) && *outHasBounds) {
+            break;
+        }
+        NSString *cRole = gg_ax_copy_string_attr(cur, kAXRoleAttribute) ?: @"";
+        if ([cRole isEqualToString:@"AXWindow"]) {
+            break;
+        }
+        CFTypeRef pVal = NULL;
+        if (AXUIElementCopyAttributeValue(cur, kAXParentAttribute, &pVal) == kAXErrorSuccess &&
+            pVal != NULL) {
+            CFRelease(cur);
+            cur = (AXUIElementRef)pVal;
+        } else {
+            break;
+        }
+    }
+    if (cur != NULL) {
+        CFRelease(cur);
+    }
+}
+
 size_t gg_macos_query_context(GgMacContextRaw *out_raw, uint8_t *utf8_buf, size_t utf8_cap) {
     if (!out_raw) return 0;
     memset(out_raw, 0, sizeof(GgMacContextRaw));
@@ -1779,6 +2079,7 @@ size_t gg_macos_query_context(GgMacContextRaw *out_raw, uint8_t *utf8_buf, size_
         out_raw->last_click_y = g_last_ext_click_y;
         out_raw->last_click_is_touch = g_last_ext_click_is_touch;
         out_raw->multiselect_active = g_finder_multiselect_enabled ? 1 : 0;
+        out_raw->touch_select_armed = g_touch_select_armed ? 1 : 0;
 
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         if (pb != nil) {
@@ -1929,20 +2230,60 @@ size_t gg_macos_query_context(GgMacContextRaw *out_raw, uint8_t *utf8_buf, size_
                         }
                     }
 
-                    NSString *selTxt =
-                        gg_ax_copy_string_attr(axFocused, kAXSelectedTextAttribute);
-                    if (selTxt != nil) {
-                        NSString *trimmed = [selTxt
-                            stringByTrimmingCharactersInSet:[NSCharacterSet
-                                                                whitespaceAndNewlineCharacterSet]];
-                        if (trimmed.length > 0) {
-                            out_raw->has_selected_text = 1;
-                            if (trimmed.length > 240) {
-                                selectedText = [trimmed substringToIndex:240];
-                            } else {
-                                selectedText = trimmed;
-                            }
+                    NSString *foundSelTxt = nil;
+                    bool gotAxSelBounds = false;
+                    CGRect axStartRect = CGRectZero;
+                    CGRect axEndRect = CGRectZero;
+                    gg_ax_extract_selection_on_element(axFocused, &foundSelTxt, &gotAxSelBounds,
+                                                       &axStartRect, &axEndRect);
+                    if (foundSelTxt != nil && foundSelTxt.length > 0) {
+                        out_raw->has_selected_text = 1;
+                        selectedText = foundSelTxt;
+                    }
+                    if (gotAxSelBounds) {
+                        out_raw->sel_bounds_valid = 1;
+                        out_raw->sel_start_x = CGRectGetMinX(axStartRect);
+                        out_raw->sel_start_y = CGRectGetMaxY(axStartRect);
+                        out_raw->sel_start_mid_y = CGRectGetMidY(axStartRect);
+                        out_raw->sel_end_x = CGRectGetMaxX(axEndRect);
+                        out_raw->sel_end_y = CGRectGetMaxY(axEndRect);
+                        out_raw->sel_end_mid_y = CGRectGetMidY(axEndRect);
+                        g_sel_anchors_valid = true;
+                        g_sel_anchors_pid = pid;
+                        g_sel_anchor_start =
+                            CGPointMake(out_raw->sel_start_x + 2.0, out_raw->sel_start_mid_y);
+                        g_sel_anchor_end =
+                            CGPointMake(fmax(out_raw->sel_end_x - 2.0, out_raw->sel_start_x),
+                                        out_raw->sel_end_mid_y);
+                    }
+                }
+
+                // 若刚刚通过「触屏划词」选中了终端/画布文字，或该应用未暴露 AXBoundsForRange，则回退使用划词起止坐标
+                if (g_touch_select_has_active_range && g_sel_anchors_valid &&
+                    g_sel_anchors_pid == pid) {
+                    out_raw->has_selected_text = 1;
+                }
+                if (out_raw->has_selected_text && !out_raw->sel_bounds_valid &&
+                    g_sel_anchors_valid && g_sel_anchors_pid == pid) {
+                    double dx = g_sel_anchor_end.x - g_sel_anchor_start.x;
+                    double dy = g_sel_anchor_end.y - g_sel_anchor_start.y;
+                    if ((dx * dx + dy * dy) >= 16.0 || g_touch_select_has_active_range) {
+                        CGPoint p0 = g_sel_anchor_start;
+                        CGPoint p1 = g_sel_anchor_end;
+                        bool swapPts = (p1.y < p0.y - 10.0) ||
+                                       (fabs(p1.y - p0.y) <= 10.0 && p1.x < p0.x);
+                        if (swapPts) {
+                            CGPoint tmp = p0;
+                            p0 = p1;
+                            p1 = tmp;
                         }
+                        out_raw->sel_bounds_valid = 1;
+                        out_raw->sel_start_x = p0.x;
+                        out_raw->sel_start_y = p0.y + 11.0;
+                        out_raw->sel_start_mid_y = p0.y;
+                        out_raw->sel_end_x = p1.x;
+                        out_raw->sel_end_y = p1.y + 11.0;
+                        out_raw->sel_end_mid_y = p1.y;
                     }
                 }
 
@@ -2228,4 +2569,372 @@ void gg_macos_set_tray_update_label(const uint8_t *utf8_ptr, size_t utf8_len) {
             }
         });
     }
+}
+
+void gg_macos_set_tray_ball_hidden(bool hidden) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_hide_ball_menu_item != nil) {
+            g_hide_ball_menu_item.state =
+                hidden ? NSControlStateValueOn : NSControlStateValueOff;
+        }
+    });
+}
+
+static bool gg_send_core_dock_expose_notification(CFStringRef name) {
+    typedef void (*CoreDockSendNotificationFn)(CFStringRef, void *);
+    static CoreDockSendNotificationFn s_send = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_send = (CoreDockSendNotificationFn)dlsym(RTLD_DEFAULT, "CoreDockSendNotification");
+    });
+    if (s_send != NULL) {
+        s_send(name, NULL);
+        return true;
+    }
+    return false;
+}
+
+void gg_macos_open_mission_control(void) {
+    @autoreleasepool {
+        if (gg_send_core_dock_expose_notification(CFSTR("com.apple.expose.awake"))) {
+            return;
+        }
+        NSURL *mcURL = [NSURL fileURLWithPath:@"/System/Applications/Mission Control.app"];
+        [[NSWorkspace sharedWorkspace] openApplicationAtURL:mcURL
+                                              configuration:[NSWorkspaceOpenConfiguration configuration]
+                                          completionHandler:nil];
+    }
+}
+
+void gg_macos_open_app_expose(void) {
+    @autoreleasepool {
+        if (gg_send_core_dock_expose_notification(CFSTR("com.apple.expose.front.awake"))) {
+            return;
+        }
+        gg_macos_open_mission_control();
+    }
+}
+
+// ====================== 物理按键录制与网页触屏单次划词拦截 ======================
+
+static uint8_t gg_cg_flags_to_mod_bits(CGEventFlags flags) {
+    uint8_t bits = 0;
+    if (flags & kCGEventFlagMaskControl) bits |= 1;
+    if (flags & kCGEventFlagMaskShift) bits |= 2;
+    if (flags & kCGEventFlagMaskAlternate) bits |= 4;
+    if (flags & kCGEventFlagMaskCommand) bits |= 8;
+    return bits;
+}
+
+static bool gg_is_standalone_mod_cg_keycode(uint16_t kc) {
+    return (kc == 54 || kc == 55 || kc == 56 || kc == 58 || kc == 59 || kc == 60 || kc == 61 ||
+            kc == 62 || kc == 63);
+}
+
+static bool gg_mod_keycode_is_pressed(uint16_t kc, CGEventFlags flags) {
+    switch (kc) {
+        case 54:
+        case 55:
+            return (flags & kCGEventFlagMaskCommand) != 0;
+        case 56:
+        case 60:
+            return (flags & kCGEventFlagMaskShift) != 0;
+        case 58:
+        case 61:
+            return (flags & kCGEventFlagMaskAlternate) != 0;
+        case 59:
+        case 62:
+            return (flags & kCGEventFlagMaskControl) != 0;
+        case 63:
+            return (flags & kCGEventFlagMaskSecondaryFn) != 0;
+        default:
+            return false;
+    }
+}
+
+static CGEventRef gg_key_capture_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef event,
+                                        void *refcon) {
+    (void)proxy;
+    (void)refcon;
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (g_key_capture_active && g_key_capture_tap != NULL) {
+            CGEventTapEnable(g_key_capture_tap, true);
+        }
+        return event;
+    }
+    if (!g_key_capture_active || event == NULL) {
+        return event;
+    }
+
+    uint16_t kc = (uint16_t)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+    CGEventFlags flags = CGEventGetFlags(event);
+
+    if (type == kCGEventKeyDown) {
+        g_key_capture_active = false;
+        g_pending_capture_mod_kc = 0xFFFF;
+        if (g_key_capture_tap != NULL) {
+            CGEventTapEnable(g_key_capture_tap, false);
+        }
+        GgMacRawEvent ev = {0};
+        ev.kind = GG_EV_KEY_CAPTURED;
+        ev.width = (uint32_t)kc;
+        ev.flags = gg_cg_flags_to_mod_bits(flags);
+        gg_rust_push_macos_event(ev);
+        gg_post_wakeup_event();
+        return NULL;
+    }
+
+    if (type == kCGEventFlagsChanged && gg_is_standalone_mod_cg_keycode(kc)) {
+        if (gg_mod_keycode_is_pressed(kc, flags)) {
+            g_pending_capture_mod_kc = kc;
+        } else if (g_pending_capture_mod_kc == kc) {
+            g_key_capture_active = false;
+            g_pending_capture_mod_kc = 0xFFFF;
+            if (g_key_capture_tap != NULL) {
+                CGEventTapEnable(g_key_capture_tap, false);
+            }
+            GgMacRawEvent ev = {0};
+            ev.kind = GG_EV_KEY_CAPTURED;
+            ev.width = (uint32_t)kc;
+            ev.flags = 0;
+            gg_rust_push_macos_event(ev);
+            gg_post_wakeup_event();
+            return NULL;
+        }
+    }
+    return event;
+}
+
+void gg_macos_set_key_capture_active(bool active) {
+    @autoreleasepool {
+        if (active && !AXIsProcessTrusted()) {
+            return;
+        }
+        g_pending_capture_mod_kc = 0xFFFF;
+        if (active && g_key_capture_tap == NULL) {
+            CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) |
+                               CGEventMaskBit(kCGEventFlagsChanged);
+            g_key_capture_tap =
+                CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
+                                 mask, gg_key_capture_tap_cb, NULL);
+            if (g_key_capture_tap != NULL) {
+                g_key_capture_tap_source =
+                    CFMachPortCreateRunLoopSource(kCFAllocatorDefault, g_key_capture_tap, 0);
+                if (g_key_capture_tap_source != NULL) {
+                    CFRunLoopAddSource(CFRunLoopGetMain(), g_key_capture_tap_source,
+                                       kCFRunLoopCommonModes);
+                }
+            }
+        }
+        g_key_capture_active = (active && g_key_capture_tap != NULL);
+        if (g_key_capture_tap != NULL) {
+            CGEventTapEnable(g_key_capture_tap, g_key_capture_active);
+        }
+    }
+}
+
+static CGEventRef gg_touch_select_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef event,
+                                         void *refcon) {
+    (void)proxy;
+    (void)refcon;
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if ((g_touch_select_armed || g_touch_select_stroking) && g_touch_select_tap != NULL) {
+            CGEventTapEnable(g_touch_select_tap, true);
+        }
+        return event;
+    }
+    if ((!g_touch_select_armed && !g_touch_select_stroking) || event == NULL) {
+        return event;
+    }
+
+    CGPoint pt = CGEventGetLocation(event);
+    if (!g_touch_select_stroking && gg_point_in_live_panels(pt)) {
+        return event;
+    }
+
+    if (type == kCGEventScrollWheel) {
+        // 单次划词激活期间屏蔽触屏驱动误转换的滚轮事件，保证手指划过直接框选文字而不滚屏
+        return NULL;
+    }
+
+    if (type == kCGEventLeftMouseDown) {
+        g_touch_select_stroking = true;
+        g_touch_select_max_dist = 0.0;
+        NSRunningApplication *fApp = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        g_sel_anchors_pid = fApp ? fApp.processIdentifier : 0;
+        g_sel_anchors_valid = true;
+        g_sel_anchor_start = pt;
+        g_sel_anchor_end = pt;
+        CGEventSetIntegerValueField(event, kCGMouseEventClickState, 1);
+        return event;
+    }
+
+    if (type == kCGEventLeftMouseDragged || (type == kCGEventMouseMoved && g_touch_select_stroking)) {
+        if (g_touch_select_stroking) {
+            double dx = pt.x - g_sel_anchor_start.x;
+            double dy = pt.y - g_sel_anchor_start.y;
+            double dist = sqrt(dx * dx + dy * dy);
+            if (dist > g_touch_select_max_dist) {
+                g_touch_select_max_dist = dist;
+            }
+            g_sel_anchor_end = pt;
+            CGEventSetType(event, kCGEventLeftMouseDragged);
+            CGEventSetIntegerValueField(event, kCGMouseEventClickState, 1);
+        }
+        return event;
+    }
+
+    if (type == kCGEventLeftMouseUp && g_touch_select_stroking) {
+        bool wasShortTap = (g_touch_select_max_dist < 10.0);
+        CGPoint tapPt = g_sel_anchor_start;
+        g_sel_anchor_end = pt;
+        g_touch_select_stroking = false;
+        g_touch_select_armed = false;
+        g_touch_select_has_active_range = true;
+        if (g_touch_select_tap != NULL) {
+            CGEventTapEnable(g_touch_select_tap, false);
+        }
+
+        if (wasShortTap) {
+            // 手指轻点单词未滑动：自动补发双击以直接选中该词，并预设左右初始水滴锚点
+            g_sel_anchor_start = CGPointMake(fmax(tapPt.x - 16.0, 4.0), tapPt.y);
+            g_sel_anchor_end = CGPointMake(tapPt.x + 16.0, tapPt.y);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_MSEC)),
+                           dispatch_get_main_queue(), ^{
+                               CGEventRef dDown = CGEventCreateMouseEvent(
+                                   gg_get_event_source(), kCGEventLeftMouseDown, tapPt,
+                                   kCGMouseButtonLeft);
+                               CGEventRef dUp = CGEventCreateMouseEvent(
+                                   gg_get_event_source(), kCGEventLeftMouseUp, tapPt,
+                                   kCGMouseButtonLeft);
+                               if (dDown && dUp) {
+                                   CGEventSetIntegerValueField(dDown, kCGMouseEventClickState, 2);
+                                   CGEventSetIntegerValueField(dUp, kCGMouseEventClickState, 2);
+                                   CGEventPost(kCGHIDEventTap, dDown);
+                                   CGEventPost(kCGHIDEventTap, dUp);
+                               }
+                               if (dDown) CFRelease(dDown);
+                               if (dUp) CFRelease(dUp);
+                               GgMacRawEvent finEv = {0};
+                               finEv.kind = GG_EV_TOUCH_SELECT_FINISHED;
+                               gg_rust_push_macos_event(finEv);
+                               gg_schedule_context_notify_with_settle(32, 135);
+                           });
+        } else {
+            GgMacRawEvent finEv = {0};
+            finEv.kind = GG_EV_TOUCH_SELECT_FINISHED;
+            gg_rust_push_macos_event(finEv);
+            gg_schedule_context_notify_with_settle(30, 125);
+        }
+        return event;
+    }
+
+    return event;
+}
+
+void gg_macos_set_touch_select_armed(bool armed) {
+    @autoreleasepool {
+        if (armed && !AXIsProcessTrusted()) {
+            return;
+        }
+        if (armed && g_touch_select_tap == NULL) {
+            CGEventMask mask = CGEventMaskBit(kCGEventLeftMouseDown) |
+                               CGEventMaskBit(kCGEventLeftMouseDragged) |
+                               CGEventMaskBit(kCGEventLeftMouseUp) |
+                               CGEventMaskBit(kCGEventMouseMoved) |
+                               CGEventMaskBit(kCGEventScrollWheel);
+            g_touch_select_tap =
+                CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
+                                 mask, gg_touch_select_tap_cb, NULL);
+            if (g_touch_select_tap != NULL) {
+                g_touch_select_tap_source =
+                    CFMachPortCreateRunLoopSource(kCFAllocatorDefault, g_touch_select_tap, 0);
+                if (g_touch_select_tap_source != NULL) {
+                    CFRunLoopAddSource(CFRunLoopGetMain(), g_touch_select_tap_source,
+                                       kCFRunLoopCommonModes);
+                }
+            }
+        }
+        g_touch_select_stroking = false;
+        g_touch_select_armed = (armed && g_touch_select_tap != NULL);
+        if (g_touch_select_tap != NULL) {
+            CGEventTapEnable(g_touch_select_tap, g_touch_select_armed);
+        }
+    }
+}
+
+bool gg_macos_get_touch_select_armed(void) {
+    return g_touch_select_armed;
+}
+
+void gg_macos_clear_touch_select_range(void) {
+    g_touch_select_has_active_range = false;
+    g_sel_anchors_valid = false;
+}
+
+void gg_macos_selection_drag_begin(double anchor_x, double anchor_y, double target_x,
+                                   double target_y, bool dragging_start) {
+    g_sel_handle_dragging = true;
+    CGPoint anc = gg_clamp_to_displays(anchor_x, anchor_y);
+    CGPoint tgt = gg_clamp_to_displays(target_x, target_y);
+    NSRunningApplication *fApp = [[NSWorkspace sharedWorkspace] frontmostApplication];
+    g_sel_anchors_pid = fApp ? fApp.processIdentifier : 0;
+    g_sel_anchors_valid = true;
+    if (dragging_start) {
+        g_sel_anchor_end = anc;
+        g_sel_anchor_start = tgt;
+    } else {
+        g_sel_anchor_start = anc;
+        g_sel_anchor_end = tgt;
+    }
+
+    CGEventRef downEv = CGEventCreateMouseEvent(gg_get_event_source(), kCGEventLeftMouseDown, anc,
+                                                kCGMouseButtonLeft);
+    if (downEv != NULL) {
+        CGEventSetIntegerValueField(downEv, kCGMouseEventClickState, 1);
+        CGEventPost(kCGHIDEventTap, downEv);
+        CFRelease(downEv);
+    }
+    CGEventRef dragEv = CGEventCreateMouseEvent(gg_get_event_source(), kCGEventLeftMouseDragged,
+                                                tgt, kCGMouseButtonLeft);
+    if (dragEv != NULL) {
+        CGEventSetIntegerValueField(dragEv, kCGMouseEventClickState, 1);
+        CGEventPost(kCGHIDEventTap, dragEv);
+        CFRelease(dragEv);
+    }
+}
+
+void gg_macos_selection_drag_move(double target_x, double target_y, bool dragging_start) {
+    CGPoint tgt = gg_clamp_to_displays(target_x, target_y);
+    if (dragging_start) {
+        g_sel_anchor_start = tgt;
+    } else {
+        g_sel_anchor_end = tgt;
+    }
+    CGEventRef dragEv = CGEventCreateMouseEvent(gg_get_event_source(), kCGEventLeftMouseDragged,
+                                                tgt, kCGMouseButtonLeft);
+    if (dragEv != NULL) {
+        CGEventSetIntegerValueField(dragEv, kCGMouseEventClickState, 1);
+        CGEventPost(kCGHIDEventTap, dragEv);
+        CFRelease(dragEv);
+    }
+}
+
+void gg_macos_selection_drag_end(double target_x, double target_y, bool dragging_start) {
+    CGPoint tgt = gg_clamp_to_displays(target_x, target_y);
+    if (dragging_start) {
+        g_sel_anchor_start = tgt;
+    } else {
+        g_sel_anchor_end = tgt;
+    }
+    CGEventRef upEv =
+        CGEventCreateMouseEvent(gg_get_event_source(), kCGEventLeftMouseUp, tgt, kCGMouseButtonLeft);
+    if (upEv != NULL) {
+        CGEventSetIntegerValueField(upEv, kCGMouseEventClickState, 1);
+        CGEventPost(kCGHIDEventTap, upEv);
+        CFRelease(upEv);
+    }
+    g_sel_handle_dragging = false;
+    g_touch_select_has_active_range = true;
+    gg_schedule_context_notify_with_settle(35, 130);
 }

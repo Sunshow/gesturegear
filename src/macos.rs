@@ -36,6 +36,10 @@ pub const GG_EV_TRAY_RESET_POS: u32 = 12;
 pub const GG_EV_CONTEXT_CHANGED: u32 = 13;
 pub const GG_EV_TRAY_OPEN_CONTEXT_CONFIG: u32 = 14;
 pub const GG_EV_TRAY_CHECK_UPDATE: u32 = 15;
+pub const GG_EV_TRAY_TOGGLE_HIDE_BALL: u32 = 16;
+pub const GG_EV_TRAY_MISSION_CONTROL: u32 = 17;
+pub const GG_EV_KEY_CAPTURED: u32 = 18;
+pub const GG_EV_TOUCH_SELECT_FINISHED: u32 = 19;
 
 pub const GG_WIN_ACT_LEFT_HALF: u32 = 1;
 pub const GG_WIN_ACT_RIGHT_HALF: u32 = 2;
@@ -71,6 +75,14 @@ pub struct GgMacContextRaw {
     pub selected_file_count: u32,
     pub last_click_x: f64,
     pub last_click_y: f64,
+    pub touch_select_armed: u32,
+    pub sel_bounds_valid: u32,
+    pub sel_start_x: f64,
+    pub sel_start_y: f64,
+    pub sel_start_mid_y: f64,
+    pub sel_end_x: f64,
+    pub sel_end_y: f64,
+    pub sel_end_mid_y: f64,
 }
 
 static EVENT_QUEUE: Mutex<VecDeque<GgMacRawEvent>> = Mutex::new(VecDeque::new());
@@ -113,6 +125,7 @@ extern "C" {
     ) -> *mut c_void;
     pub fn gg_macos_window_set_rect(handle: *mut c_void, x: i32, y: i32, w: u32, h: u32);
     pub fn gg_macos_window_set_ignores_mouse(handle: *mut c_void, ignores: bool);
+    pub fn gg_macos_window_set_visible(handle: *mut c_void, visible: bool);
     pub fn gg_macos_window_present_rgba(
         handle: *mut c_void,
         rgba_ptr: *const u8,
@@ -167,6 +180,22 @@ extern "C" {
     pub fn gg_macos_open_accessibility_settings();
     pub fn gg_macos_post_wakeup();
     pub fn gg_macos_set_tray_update_label(utf8_ptr: *const u8, utf8_len: usize);
+    pub fn gg_macos_set_tray_ball_hidden(hidden: bool);
+    pub fn gg_macos_open_mission_control();
+    pub fn gg_macos_open_app_expose();
+    pub fn gg_macos_set_key_capture_active(active: bool);
+    pub fn gg_macos_set_touch_select_armed(armed: bool);
+    pub fn gg_macos_get_touch_select_armed() -> bool;
+    pub fn gg_macos_clear_touch_select_range();
+    pub fn gg_macos_selection_drag_begin(
+        anchor_x: f64,
+        anchor_y: f64,
+        target_x: f64,
+        target_y: f64,
+        dragging_start: bool,
+    );
+    pub fn gg_macos_selection_drag_move(target_x: f64, target_y: f64, dragging_start: bool);
+    pub fn gg_macos_selection_drag_end(target_x: f64, target_y: f64, dragging_start: bool);
 }
 
 #[derive(Default, Clone, Copy)]

@@ -176,9 +176,9 @@ impl ContextSceneId {
             Self::FinderEmpty => "Finder 窗口未选中任何文件（点击空白处）时展示",
             Self::FinderVolume => "Finder 选中外接 U 盘、移动硬盘或已挂载 DMG 卷时展示",
             Self::FinderTrash => "在废纸篓目录内浏览或选中已删除项目时展示",
-            Self::TextSelection => "在浏览器、PDF、文档等任意应用中划选一段文字时展示",
+            Self::TextSelection => "在浏览器、PDF、文档等任意应用中划选一段文字时展示（自动附带双水滴拖动手柄）",
             Self::TextInput => "光标聚焦在搜索框、聊天框、Finder 重命名框等可编辑输入框时展示",
-            Self::WindowControl => "点击窗口顶部标题栏空白处，或点「🪟 窗口」切入时展示",
+            Self::WindowControl => "点击窗口顶部标题栏空白处，或点「🪟 窗口」快捷胶囊切入时展示",
         }
     }
 }
@@ -690,6 +690,13 @@ const CATALOG_TEXT_SELECTION: &[ActionCandidate] = &[
         style: CapsuleActionStyle::Normal,
         default_on: false,
     },
+    ActionCandidate {
+        action: "ctx:touch_select",
+        label: "🖍 重划词",
+        desc: "重新开启单次触屏防滚动划词",
+        style: CapsuleActionStyle::Normal,
+        default_on: false,
+    },
 ];
 
 const CATALOG_TEXT_INPUT: &[ActionCandidate] = &[
@@ -766,6 +773,20 @@ const CATALOG_TEXT_INPUT: &[ActionCandidate] = &[
 ];
 
 const CATALOG_WINDOW_CONTROL: &[ActionCandidate] = &[
+    ActionCandidate {
+        action: "mission_control",
+        label: "🗂 调度中心",
+        desc: "调用系统原生调度中心 (Mission Control) 平铺展示所有窗口并点击切换",
+        style: CapsuleActionStyle::Accent,
+        default_on: true,
+    },
+    ActionCandidate {
+        action: "ctx:app_expose",
+        label: "❐ 应用多窗",
+        desc: "调用系统原生 App Exposé 展示当前应用的所有窗口",
+        style: CapsuleActionStyle::Normal,
+        default_on: false,
+    },
     ActionCandidate {
         action: "ctx:win_left",
         label: "◧ 左分屏",
@@ -1001,6 +1022,27 @@ pub const UNIVERSAL_ACTION_CATALOG: &[ActionCandidate] = &[
         style: CapsuleActionStyle::Normal,
         default_on: false,
     },
+    ActionCandidate {
+        action: "mission_control",
+        label: "🗂 调度中心",
+        desc: "调用系统原生调度中心 (Mission Control) 平铺展示所有窗口",
+        style: CapsuleActionStyle::Accent,
+        default_on: false,
+    },
+    ActionCandidate {
+        action: "ctx:app_expose",
+        label: "❐ 应用多窗",
+        desc: "调用系统原生 App Exposé 展示当前应用的所有窗口",
+        style: CapsuleActionStyle::Normal,
+        default_on: false,
+    },
+    ActionCandidate {
+        action: "ctx:touch_select",
+        label: "🖍 触屏划词",
+        desc: "开启单次触屏防滚动选词并显示双水滴拖动手柄",
+        style: CapsuleActionStyle::Primary,
+        default_on: false,
+    },
 ];
 
 pub fn scene_action_catalog(scene: ContextSceneId) -> &'static [ActionCandidate] {
@@ -1154,6 +1196,17 @@ pub fn match_custom_app_scene<'a>(
     None
 }
 
+/// 当前选中文本首尾字符在屏幕坐标系（左上角原点，逻辑像素）下的锚点位置
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SelectionBounds {
+    pub start_x: f64,
+    pub start_y: f64,
+    pub start_mid_y: f64,
+    pub end_x: f64,
+    pub end_y: f64,
+    pub end_mid_y: f64,
+}
+
 /// 平台底层采集的原始桌面上下文快照
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextSnapshot {
@@ -1175,6 +1228,8 @@ pub struct ContextSnapshot {
     pub window_is_maximized: bool,
     pub multiselect_active: bool,
     pub last_click_is_touch: bool,
+    pub touch_select_armed: bool,
+    pub selection_bounds: Option<SelectionBounds>,
     pub display_count: u32,
     pub selected_file_count: u32,
     pub last_click_x: f64,
@@ -1205,6 +1260,8 @@ impl Default for ContextSnapshot {
             window_is_maximized: false,
             multiselect_active: false,
             last_click_is_touch: false,
+            touch_select_armed: false,
+            selection_bounds: None,
             display_count: 1,
             selected_file_count: 0,
             last_click_x: 0.0,
@@ -1214,6 +1271,54 @@ impl Default for ContextSnapshot {
             selected_paths: Vec::new(),
         }
     }
+}
+
+pub fn is_web_or_reader_app(snap: &ContextSnapshot) -> bool {
+    if snap.is_finder || snap.is_terminal || !snap.has_window {
+        return false;
+    }
+    let bid = snap.bundle_id.trim().to_ascii_lowercase();
+    let aname = snap.app_name.trim().to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "safari",
+        "chrome",
+        "chromium",
+        "company.thebrowser",
+        "arc",
+        "firefox",
+        "mozilla",
+        "edgemac",
+        "microsoft edge",
+        "brave",
+        "vivaldi",
+        "opera",
+        "orion",
+        "zen-browser",
+        "sigmaos",
+        "duckduckgo",
+        "waterfox",
+        "com.apple.preview",
+        "com.apple.ibooks",
+        "skim",
+        "pdfexpert",
+        "acrobat",
+        "devonthink",
+        "obsidian",
+        "notion",
+        "readwise",
+        "netnewswire",
+        "reeder",
+    ];
+    if PATTERNS
+        .iter()
+        .any(|p| (!bid.is_empty() && bid.contains(p)) || (!aname.is_empty() && aname.contains(p)))
+    {
+        return true;
+    }
+    matches!(
+        snap.app_name.trim(),
+        "预览" | "Preview" | "图书" | "Books"
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1295,6 +1400,8 @@ pub struct ContextEngine {
     pub manual_collapsed: bool,
     /// 桌面壁纸待命态下用户是否主动点开桌面快捷环
     pub desktop_expanded: bool,
+    /// 「按一下说话」模式下当前是否处于持续语音录音激活态
+    pub voice_recording_active: bool,
     /// 删除文件后的临时防误触撤销护盾截止时间
     pub undo_delete_until: Option<Instant>,
     pub orb_visual: BallOrbVisual,
@@ -1318,6 +1425,7 @@ impl ContextEngine {
             window_mode_latched: false,
             manual_collapsed: false,
             desktop_expanded: false,
+            voice_recording_active: false,
             undo_delete_until: None,
             orb_visual: BallOrbVisual::default(),
             ring: None,
@@ -1355,37 +1463,6 @@ impl ContextEngine {
         } else {
             self.manual_collapsed = true;
         }
-    }
-
-    /// 点击悬浮球右下角感应角标：展开被折叠的感应环，或在清爽待命态下唤出窗口分屏环
-    pub fn on_ball_badge_tap(&mut self, cfg: &SmartContextConfig) -> bool {
-        if !cfg.enabled || !self.orb_visual.badge_clickable_to_expand {
-            return false;
-        }
-        if !self.last_snapshot.ax_trusted {
-            self.manual_collapsed = !self.manual_collapsed;
-            return true;
-        }
-        if self.manual_collapsed {
-            self.manual_collapsed = false;
-            return true;
-        }
-        if self.last_snapshot.is_finder
-            && self.last_snapshot.is_desktop_surface
-            && self.last_snapshot.selected_file_count == 0
-            && !self.last_snapshot.clipboard_has_files
-        {
-            self.desktop_expanded = !self.desktop_expanded;
-            return true;
-        }
-        if self.last_snapshot.has_window
-            && is_builtin_scene_enabled(cfg, ContextSceneId::WindowControl)
-        {
-            self.window_mode_latched = !self.window_mode_latched;
-            self.manual_collapsed = false;
-            return true;
-        }
-        false
     }
 
     fn content_signature(snap: &ContextSnapshot) -> String {
@@ -1539,6 +1616,19 @@ impl ContextEngine {
             return;
         }
 
+        // 3.5 触屏单次划词就绪态：圆环保持收起不遮挡网页正文，悬浮球自身亮起翡翠绿光圈与 `🖍` 图标
+        if snap.touch_select_armed {
+            self.orb_visual = BallOrbVisual {
+                center_icon: Some('🖍'),
+                tint: Some(ContextThemeTint::MultiSelect),
+                badge_text: None,
+                badge_clickable_to_expand: false,
+            };
+            self.ring = None;
+            self.last_snapshot = snap;
+            return;
+        }
+
         // 4. 次高优先级：窗口控制环（纯粹通过点击窗口标题栏空白处或待命角标切入，不夹杂跨层返回钮）
         if self.window_mode_latched && snap.has_window && win_ctrl_on {
             let win_ring = Self::build_window_ring(&snap, cfg, anchor);
@@ -1564,8 +1654,14 @@ impl ContextEngine {
         }
 
         // 5. 内容与应用专属感应环（输入框 > 选中文本 > 应用专属场景 / Finder 全场景）
-        let content_built =
-            Self::build_content_ring(&snap, cfg, keyboard_open, anchor, self.desktop_expanded);
+        let content_built = Self::build_content_ring(
+            &snap,
+            cfg,
+            keyboard_open,
+            self.voice_recording_active,
+            anchor,
+            self.desktop_expanded,
+        );
         if let Some((orb, ring_model)) = content_built {
             if self.manual_collapsed || ring_model.items.is_empty() {
                 let mut folded_orb = orb;
@@ -1583,7 +1679,7 @@ impl ContextEngine {
             return;
         }
 
-        // 6. 桌面壁纸空白待命态（不常驻遮挡壁纸，仅留 `+` 角标按需点开）
+        // 6. 桌面壁纸空白待命态（不常驻遮挡壁纸，留出 `+ 桌面` 快捷胶囊按需点开）
         if snap.is_finder
             && snap.is_desktop_surface
             && is_builtin_scene_enabled(cfg, ContextSceneId::FinderEmpty)
@@ -1599,7 +1695,21 @@ impl ContextEngine {
             return;
         }
 
-        // 7. 选项 1 默认清爽待命态：普通应用窗口无选中内容时收起轮盘，仅在浮球边缘保留 `🪟` 角标
+        // 6.5 浏览器 / PDF 阅读器待命态：不遮挡阅读区域，由浮球下方大尺寸「🖍 划词」胶囊一键触发单次触屏选词
+        if is_web_or_reader_app(&snap) && is_builtin_scene_enabled(cfg, ContextSceneId::TextSelection)
+        {
+            self.orb_visual = BallOrbVisual {
+                center_icon: None,
+                tint: None,
+                badge_text: Some("🖍".into()),
+                badge_clickable_to_expand: true,
+            };
+            self.ring = None;
+            self.last_snapshot = snap;
+            return;
+        }
+
+        // 7. 默认纯净单球待命态：无选中内容时收起轮盘，仅留一颗干净悬浮球，单击按需展开智能快捷圆环
         if snap.has_window && win_ctrl_on {
             self.orb_visual = BallOrbVisual {
                 center_icon: None,
@@ -1615,11 +1725,111 @@ impl ContextEngine {
         self.last_snapshot = snap;
     }
 
+    /// 构建仿 iOS 小白点的「单击悬浮球按需展开」智能快捷圆环（按当前窗口动态组合高频大扇区，点完即收）
+    pub fn build_quick_ring_model(
+        &self,
+        cfg: &SmartContextConfig,
+        panels_open: bool,
+    ) -> ContextRingModel {
+        let snap = &self.last_snapshot;
+        let mut items = Vec::with_capacity(6);
+
+        if cfg.enabled
+            && is_web_or_reader_app(snap)
+            && is_builtin_scene_enabled(cfg, ContextSceneId::TextSelection)
+        {
+            items.push(RingSectorItem::new(
+                "🖍 划词",
+                "ctx:touch_select",
+                CapsuleActionStyle::Primary,
+            ));
+        } else if cfg.enabled
+            && snap.is_finder
+            && snap.is_desktop_surface
+            && snap.selected_file_count == 0
+            && is_builtin_scene_enabled(cfg, ContextSceneId::FinderEmpty)
+        {
+            items.push(RingSectorItem::new(
+                "+ 桌面操作",
+                "ctx:expand_desktop",
+                CapsuleActionStyle::Primary,
+            ));
+        }
+
+        items.push(RingSectorItem::new(
+            if cfg!(target_os = "macos") {
+                "🗂 调度中心"
+            } else {
+                "🗂 多窗口"
+            },
+            "mission_control",
+            if items.is_empty() {
+                CapsuleActionStyle::Primary
+            } else {
+                CapsuleActionStyle::Normal
+            },
+        ));
+
+        if cfg.enabled
+            && snap.has_window
+            && is_builtin_scene_enabled(cfg, ContextSceneId::WindowControl)
+        {
+            items.push(RingSectorItem::new(
+                "🪟 窗口分屏",
+                "ctx:flip_window",
+                CapsuleActionStyle::Normal,
+            ));
+            #[cfg(target_os = "macos")]
+            if items.len() < 3 {
+                items.push(RingSectorItem::new(
+                    "❐ 应用多窗",
+                    "ctx:app_expose",
+                    CapsuleActionStyle::Normal,
+                ));
+            }
+        }
+
+        items.push(RingSectorItem::new(
+            if panels_open {
+                "⌨ 收起面板"
+            } else {
+                "⌨ 展开面板"
+            },
+            "ctx:toggle_last_panel",
+            if panels_open {
+                CapsuleActionStyle::ActiveToggle
+            } else {
+                CapsuleActionStyle::Accent
+            },
+        ));
+
+        items.push(RingSectorItem::new(
+            "❐ 切换布局",
+            "layouts",
+            CapsuleActionStyle::Normal,
+        ));
+
+        items.push(RingSectorItem::new(
+            "⚙ 设置",
+            "settings",
+            CapsuleActionStyle::Subtle,
+        ));
+
+        ContextRingModel {
+            center_icon: '✦',
+            tag: "快捷".into(),
+            tint: ContextThemeTint::Content,
+            items,
+            anchor_click: None,
+        }
+    }
+
     fn materialize_item(
         scene: Option<ContextSceneId>,
         item: &ContextActionItemConfig,
         snap: &ContextSnapshot,
         keyboard_open: bool,
+        voice_recording: bool,
     ) -> Option<RingSectorItem> {
         let action_id = item.action.trim();
         if action_id.is_empty() || matches!(action_id, "ctx:flip_window" | "ctx:back_content") {
@@ -1651,6 +1861,18 @@ impl ContextEngine {
         let mut style = CapsuleActionStyle::from_config_str(&item.style);
 
         match action_id {
+            "ctx:touch_select" => {
+                if snap.touch_select_armed {
+                    label = "🖍 请划选…".into();
+                    style = CapsuleActionStyle::ActiveToggle;
+                }
+            }
+            "voice" | "voice_input" => {
+                if voice_recording {
+                    label = "🔴 停止语音".into();
+                    style = CapsuleActionStyle::Danger;
+                }
+            }
             "ctx:toggle_multiselect" => {
                 if snap.multiselect_active {
                     label = "☑ 连选中".into();
@@ -1697,11 +1919,14 @@ impl ContextEngine {
         snap: &ContextSnapshot,
         cfg: &SmartContextConfig,
         keyboard_open: bool,
+        voice_recording: bool,
     ) -> Vec<RingSectorItem> {
         let items = resolved_builtin_scene_items(cfg, scene);
         items
             .iter()
-            .filter_map(|it| Self::materialize_item(Some(scene), it, snap, keyboard_open))
+            .filter_map(|it| {
+                Self::materialize_item(Some(scene), it, snap, keyboard_open, voice_recording)
+            })
             .collect()
     }
 
@@ -1709,12 +1934,13 @@ impl ContextEngine {
         app_scene: &CustomAppSceneConfig,
         snap: &ContextSnapshot,
         keyboard_open: bool,
+        voice_recording: bool,
         anchor: Option<(f64, f64)>,
     ) -> Option<(BallOrbVisual, ContextRingModel)> {
         let items: Vec<RingSectorItem> = app_scene
             .items
             .iter()
-            .filter_map(|it| Self::materialize_item(None, it, snap, keyboard_open))
+            .filter_map(|it| Self::materialize_item(None, it, snap, keyboard_open, voice_recording))
             .collect();
         if items.is_empty() {
             return None;
@@ -1750,7 +1976,8 @@ impl ContextEngine {
         cfg: &SmartContextConfig,
         anchor: Option<(f64, f64)>,
     ) -> ContextRingModel {
-        let items = Self::build_scene_sectors(ContextSceneId::WindowControl, snap, cfg, false);
+        let items =
+            Self::build_scene_sectors(ContextSceneId::WindowControl, snap, cfg, false, false);
         ContextRingModel {
             center_icon: '🪟',
             tag: "窗口".into(),
@@ -1764,6 +1991,7 @@ impl ContextEngine {
         snap: &ContextSnapshot,
         cfg: &SmartContextConfig,
         keyboard_open: bool,
+        voice_recording: bool,
         anchor: Option<(f64, f64)>,
         desktop_expanded: bool,
     ) -> Option<(BallOrbVisual, ContextRingModel)> {
@@ -1774,8 +2002,13 @@ impl ContextEngine {
             } else {
                 "输入".to_string()
             };
-            let items =
-                Self::build_scene_sectors(ContextSceneId::TextInput, snap, cfg, keyboard_open);
+            let items = Self::build_scene_sectors(
+                ContextSceneId::TextInput,
+                snap,
+                cfg,
+                keyboard_open,
+                voice_recording,
+            );
             let orb = BallOrbVisual {
                 center_icon: Some('⌨'),
                 tint: Some(ContextThemeTint::Content),
@@ -1794,8 +2027,13 @@ impl ContextEngine {
 
         // 2. 全局选中文本态
         if snap.has_selected_text && is_builtin_scene_enabled(cfg, ContextSceneId::TextSelection) {
-            let items =
-                Self::build_scene_sectors(ContextSceneId::TextSelection, snap, cfg, keyboard_open);
+            let items = Self::build_scene_sectors(
+                ContextSceneId::TextSelection,
+                snap,
+                cfg,
+                keyboard_open,
+                voice_recording,
+            );
             let orb = BallOrbVisual {
                 center_icon: Some('T'),
                 tint: Some(ContextThemeTint::Content),
@@ -1815,7 +2053,13 @@ impl ContextEngine {
         // 3. 非 Finder 应用优先匹配用户自定义的「应用专属场景」
         if !snap.is_finder {
             if let Some((_, app_scene)) = match_custom_app_scene(cfg, snap) {
-                return Self::build_custom_app_ring(app_scene, snap, keyboard_open, anchor);
+                return Self::build_custom_app_ring(
+                    app_scene,
+                    snap,
+                    keyboard_open,
+                    voice_recording,
+                    anchor,
+                );
             }
         }
 
@@ -1828,7 +2072,9 @@ impl ContextEngine {
             {
                 return None;
             }
-            if let Some(res) = Self::build_finder_ring(snap, cfg, keyboard_open, anchor) {
+            if let Some(res) =
+                Self::build_finder_ring(snap, cfg, keyboard_open, voice_recording, anchor)
+            {
                 return Some(res);
             }
         }
@@ -1836,7 +2082,13 @@ impl ContextEngine {
         // 5. 若 Finder 内置场景被单独停用且用户定义了 Finder 自定义应用规则，则兜底匹配
         if snap.is_finder {
             if let Some((_, app_scene)) = match_custom_app_scene(cfg, snap) {
-                return Self::build_custom_app_ring(app_scene, snap, keyboard_open, anchor);
+                return Self::build_custom_app_ring(
+                    app_scene,
+                    snap,
+                    keyboard_open,
+                    voice_recording,
+                    anchor,
+                );
             }
         }
 
@@ -1847,6 +2099,7 @@ impl ContextEngine {
         snap: &ContextSnapshot,
         cfg: &SmartContextConfig,
         keyboard_open: bool,
+        voice_recording: bool,
         anchor: Option<(f64, f64)>,
     ) -> Option<(BallOrbVisual, ContextRingModel)> {
         let count = snap.selected_file_count;
@@ -1927,7 +2180,7 @@ impl ContextEngine {
         if !is_builtin_scene_enabled(cfg, scene) {
             return None;
         }
-        let items = Self::build_scene_sectors(scene, snap, cfg, keyboard_open);
+        let items = Self::build_scene_sectors(scene, snap, cfg, keyboard_open, voice_recording);
         let orb = BallOrbVisual {
             center_icon: Some(center_icon),
             tint: Some(tint),
@@ -1992,6 +2245,15 @@ pub fn poll_platform_context() -> ContextSnapshot {
         window_is_maximized: raw.window_is_maximized != 0,
         multiselect_active: raw.multiselect_active != 0,
         last_click_is_touch: raw.last_click_is_touch != 0,
+        touch_select_armed: raw.touch_select_armed != 0,
+        selection_bounds: (raw.sel_bounds_valid != 0).then_some(SelectionBounds {
+            start_x: raw.sel_start_x,
+            start_y: raw.sel_start_y,
+            start_mid_y: raw.sel_start_mid_y,
+            end_x: raw.sel_end_x,
+            end_y: raw.sel_end_y,
+            end_mid_y: raw.sel_end_mid_y,
+        }),
         display_count: raw.display_count.max(1),
         selected_file_count: raw.selected_file_count,
         last_click_x: raw.last_click_x,
@@ -2256,8 +2518,8 @@ mod tests {
             window_hash: 0x9999,
             click_seq: 1,
             ax_trusted: true,
-            bundle_id: "com.apple.Safari".into(),
-            app_name: "Safari".into(),
+            bundle_id: "com.apple.Notes".into(),
+            app_name: "Notes".into(),
             has_window: true,
             display_count: 2,
             ..ContextSnapshot::default()
@@ -2265,16 +2527,58 @@ mod tests {
         engine.evaluate(snap.clone(), &cfg, false, t0);
 
         assert!(engine.ring.is_none());
-        assert_eq!(engine.orb_visual.badge_text.as_deref(), Some("🪟"));
-        assert!(engine.orb_visual.badge_clickable_to_expand);
+        assert_eq!(engine.orb_visual.center_icon, None);
 
-        assert!(engine.on_ball_badge_tap(&cfg));
+        let quick = engine.build_quick_ring_model(&cfg, false);
+        assert!(quick.items.iter().any(|m| m.action == "mission_control"));
+        assert!(quick.items.iter().any(|m| m.action == "ctx:flip_window"));
+
+        engine.flip_to_window_mode();
         engine.evaluate(snap, &cfg, false, t0);
-        let ring = engine.ring.as_ref().expect("window ring after badge tap");
+        let ring = engine.ring.as_ref().expect("window ring after flip_to_window_mode");
         assert_eq!(ring.tag, "窗口");
         assert!(ring
             .items
             .iter()
             .any(|m| m.action == "ctx:win_next_display"));
+        assert!(ring.items.iter().any(|m| m.action == "mission_control"));
+    }
+
+    #[test]
+    fn web_browser_standby_keeps_ring_closed_and_quick_ring_exposes_touch_select_and_mission_control() {
+        let cfg = SmartContextConfig::default();
+        let mut engine = ContextEngine::new();
+        let t0 = Instant::now();
+
+        let mut snap = ContextSnapshot {
+            front_pid: 420,
+            window_hash: 0x8888,
+            click_seq: 1,
+            ax_trusted: true,
+            bundle_id: "com.apple.Safari".into(),
+            app_name: "Safari".into(),
+            has_window: true,
+            display_count: 1,
+            ..ContextSnapshot::default()
+        };
+        engine.evaluate(snap.clone(), &cfg, false, t0);
+
+        // 待命态下圆环完全收起，球体无中心杂项图标
+        assert!(engine.ring.is_none());
+        assert_eq!(engine.orb_visual.center_icon, None);
+
+        // 单击悬浮球展开的快捷圆环在浏览器下自动首位提供 `🖍 划词` 与 `🗂 调度中心`、`🪟 窗口分屏`、`⌨ 展开面板`
+        let quick = engine.build_quick_ring_model(&cfg, false);
+        assert_eq!(quick.items[0].action, "ctx:touch_select");
+        assert!(quick.items.iter().any(|i| i.action == "mission_control"));
+        assert!(quick.items.iter().any(|i| i.action == "ctx:flip_window"));
+        assert!(quick.items.iter().any(|i| i.action == "ctx:toggle_last_panel"));
+
+        // 点完 `🖍 划词` 后圆环保持收起，球体自身亮起绿圈与 `🖍` 图标
+        snap.touch_select_armed = true;
+        engine.evaluate(snap, &cfg, false, t0);
+        assert!(engine.ring.is_none());
+        assert_eq!(engine.orb_visual.center_icon, Some('🖍'));
+        assert_eq!(engine.orb_visual.tint, Some(ContextThemeTint::MultiSelect));
     }
 }
