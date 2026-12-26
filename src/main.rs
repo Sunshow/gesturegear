@@ -3,6 +3,7 @@ mod agent_pad;
 mod app;
 mod config;
 mod config_ui;
+mod context;
 mod input;
 mod keyboard;
 #[cfg(target_os = "macos")]
@@ -49,7 +50,7 @@ fn install_signal_handlers() {
 
 fn print_help() {
     println!(
-        "gesturegear - 跨平台 (Wayland / Hyprland & macOS) 桌面悬浮球、虚拟触控板、87 键虚拟键盘与 AI Agent 操控台\n\n\
+        "gesturegear - 跨平台 (macOS & Wayland / Hyprland) 智能情境感应悬浮球、虚拟触控板、87 键虚拟键盘与 AI Agent 操控台\n\n\
          用法:\n\
            gesturegear [选项]\n\n\
          选项:\n\
@@ -232,5 +233,9 @@ fn run_macos(cfg: AppConfig, reset_pos: bool, config_path: std::path::PathBuf) {
         unsafe {
             macos::gg_macos_wait_events(timeout_ms);
         }
+    }
+
+    unsafe {
+        macos::gg_macos_set_finder_multiselect(false);
     }
 }

@@ -40,8 +40,133 @@ pub struct AppConfig {
     pub agent: AgentConfig,
     /// 环形轮盘菜单配置
     pub radial: RadialConfig,
+    /// 智能情境感应浮球与灵动胶囊栏配置（macOS 首期支持）
+    pub smart_context: SmartContextConfig,
     /// 主题配色配置
     pub theme: ThemeConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextActionItemConfig {
+    /// 环状扇区显示短名称（如 "👁 预览"、"打开 Cursor"、"隐藏文件"）
+    pub label: String,
+    /// 触发动作（支持内置 "ctx:*"、"copy"/"paste"、"key:CMD+SHIFT+."、"submit:..."、"draft:..."、"exec:..."、"seq:..."）
+    pub action: String,
+    /// 视觉语义配色: "normal" | "primary" | "accent" | "success" | "warning" | "danger"
+    #[serde(default = "default_normal_style", skip_serializing_if = "is_normal_style")]
+    pub style: String,
+}
+
+impl ContextActionItemConfig {
+    pub fn new(
+        label: impl Into<String>,
+        action: impl Into<String>,
+        style: impl Into<String>,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            action: action.into(),
+            style: style.into(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_app_scene_icon() -> String {
+    "✦".into()
+}
+
+fn is_default_app_icon(s: &str) -> bool {
+    s.is_empty() || s == "✦"
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomAppSceneConfig {
+    /// 场景显示名称（如 "Safari"、"Chrome"、"预览 PDF"、"Cursor"）
+    pub name: String,
+    /// 匹配的 macOS Bundle ID 或应用名子串（不区分大小写，支持英文逗号分隔多个匹配词，如 "com.apple.safari" 或 "chrome, arc"）
+    pub app_match: String,
+    /// 是否启用该应用专属场景
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 轮盘中心圆盘图标字符（默认 "✦"）
+    #[serde(default = "default_app_scene_icon", skip_serializing_if = "is_default_app_icon")]
+    pub icon: String,
+    /// 该应用激活时展开的环状轮盘动作列表
+    pub items: Vec<ContextActionItemConfig>,
+}
+
+impl Default for CustomAppSceneConfig {
+    fn default() -> Self {
+        Self {
+            name: "自定义应用".into(),
+            app_match: String::new(),
+            enabled: true,
+            icon: default_app_scene_icon(),
+            items: vec![
+                ContextActionItemConfig::new("📋 复制", "copy", "primary"),
+                ContextActionItemConfig::new("📋 粘贴", "paste", "normal"),
+                ContextActionItemConfig::new("+ 新页", "new_tab", "accent"),
+                ContextActionItemConfig::new("✕ 关页", "close_tab", "danger"),
+                ContextActionItemConfig::new("↶ 撤销", "undo", "normal"),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SmartContextConfig {
+    /// 是否启用智能情境感应（Finder 文件/目录、选中文本、输入框聚焦、窗口标题栏分屏控制及自定义应用）
+    pub enabled: bool,
+    /// 智能环状轮盘展开位置模式：
+    /// - "ball"   （默认 模式 A）：围绕悬浮球自动按屏幕边缘展开 360°/180°/90° 环状扇区
+    /// - "cursor" （可选 模式 B）：在手指点击/选中目标附近自适应展开环状扇区
+    pub position_mode: String,
+    /// 是否启用 Finder（含桌面、文件夹、压缩包、外接卷、废纸篓）情境感应
+    pub finder_enabled: bool,
+    /// 是否启用全局选中文本情境感应（复制/搜索/发给 Agent）
+    pub text_selection_enabled: bool,
+    /// 是否启用全局可编辑输入框聚焦感应（粘贴/语音/按需开软键盘/清空）
+    pub text_input_enabled: bool,
+    /// 是否启用窗口标题栏命中与浮球角标分屏/最大化控制
+    pub window_control_enabled: bool,
+    /// 智能感应环状轮盘缩放倍率 (0.75 ~ 1.50)
+    pub scale: f32,
+    /// 单独停用的内置细分场景 key 列表（如 ["finder_empty"]）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_scenes: Vec<String>,
+    /// 各内置场景的完整自定义扇区动作列表（支持任意自定义快捷键/命令/标签/配色与顺序）
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scene_items: BTreeMap<String, Vec<ContextActionItemConfig>>,
+    /// 用户按应用（Bundle ID / 应用名称）新增的专属感应场景列表
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_scenes: Vec<CustomAppSceneConfig>,
+    /// 旧版仅保存动作 ID 的场景表（自动向后兼容读取）
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scenes: BTreeMap<String, Vec<String>>,
+}
+
+impl Default for SmartContextConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position_mode: "ball".into(),
+            finder_enabled: true,
+            text_selection_enabled: true,
+            text_input_enabled: true,
+            window_control_enabled: true,
+            scale: 1.0,
+            disabled_scenes: Vec::new(),
+            scene_items: BTreeMap::new(),
+            app_scenes: Vec::new(),
+            scenes: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,7 +348,7 @@ pub struct RadialConfig {
     pub mode_items: Vec<RadialItemConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RadialItemConfig {
     /// 显示文字（建议 2~4 个字，如 "复制"、"粘贴"）
     pub label: String,
@@ -386,6 +511,7 @@ impl Default for AppConfig {
             keyboard: KeyboardConfig::default(),
             agent: AgentConfig::default(),
             radial: RadialConfig::default(),
+            smart_context: SmartContextConfig::default(),
             theme: ThemeConfig::default(),
         }
     }

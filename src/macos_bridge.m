@@ -38,7 +38,45 @@ enum {
     GG_EV_TRAY_OPEN_SETTINGS = 10,
     GG_EV_TRAY_OPEN_AGENT_CONFIG = 11,
     GG_EV_TRAY_RESET_POS = 12,
+    GG_EV_CONTEXT_CHANGED = 13,
+    GG_EV_TRAY_OPEN_CONTEXT_CONFIG = 14,
 };
+
+enum {
+    GG_WIN_ACT_LEFT_HALF = 1,
+    GG_WIN_ACT_RIGHT_HALF = 2,
+    GG_WIN_ACT_TOP_HALF = 3,
+    GG_WIN_ACT_BOTTOM_HALF = 4,
+    GG_WIN_ACT_MAXIMIZE_RESTORE = 5,
+    GG_WIN_ACT_CENTER = 6,
+    GG_WIN_ACT_FULLSCREEN = 7,
+    GG_WIN_ACT_MINIMIZE = 8,
+    GG_WIN_ACT_NEXT_DISPLAY = 9,
+    GG_WIN_ACT_CLOSE = 10,
+};
+
+typedef struct {
+    int32_t front_pid;
+    uint64_t window_hash;
+    uint64_t click_seq;
+    uint8_t ax_trusted;
+    uint8_t has_window;
+    uint8_t hit_window_chrome;
+    uint8_t is_finder;
+    uint8_t is_desktop_surface;
+    uint8_t is_terminal;
+    uint8_t is_editable_input;
+    uint8_t has_selected_text;
+    uint8_t clipboard_has_files;
+    uint8_t clipboard_has_text;
+    uint8_t window_is_maximized;
+    uint8_t multiselect_active;
+    uint8_t last_click_is_touch;
+    uint32_t display_count;
+    uint32_t selected_file_count;
+    double last_click_x;
+    double last_click_y;
+} GgMacContextRaw;
 
 extern void gg_rust_push_macos_event(GgMacRawEvent ev);
 extern void gg_rust_request_stop(void);
@@ -214,15 +252,249 @@ static uint8_t gg_event_is_touch_or_tablet(NSEvent *event) {
 @end
 
 static id g_global_mouse_monitor = nil;
+static id g_global_key_monitor = nil;
 static id g_screen_observer = nil;
+static id g_workspace_activate_observer = nil;
 static dispatch_source_t g_sigint_source = nil;
 static dispatch_source_t g_sigterm_source = nil;
 static CGEventSourceRef g_event_source = NULL;
 static NSStatusItem *g_status_item = nil;
 
+// 智能上下文感知与触屏多选全局状态（均在主线程 RunLoop 访问）
+static NSHashTable<NSWindow *> *g_live_panels = nil;
+static AXUIElementRef g_ax_system_wide = NULL;
+static AXObserverRef g_ax_observer = NULL;
+static pid_t g_ax_observed_pid = 0;
+static uint64_t g_context_notify_token = 0;
+
+static double g_last_ext_click_x = 0.0;
+static double g_last_ext_click_y = 0.0;
+static uint8_t g_last_ext_click_is_touch = 0;
+static pid_t g_last_click_target_pid = 0;
+static bool g_last_click_valid = false;
+static uint64_t g_ext_click_seq = 0;
+
+static bool g_finder_multiselect_enabled = false;
+static CFMachPortRef g_multiselect_tap = NULL;
+static CFRunLoopSourceRef g_multiselect_tap_source = NULL;
+static NSMutableDictionary<NSString *, NSValue *> *g_saved_window_frames = nil;
+
+void gg_macos_set_finder_multiselect(bool enabled);
+
+static void gg_push_context_changed_now(void) {
+    GgMacRawEvent ev = {0};
+    ev.kind = GG_EV_CONTEXT_CHANGED;
+    gg_rust_push_macos_event(ev);
+    gg_post_wakeup_event();
+}
+
+// 尾随防抖通知：每次新输入刷新最新 token，确保抬手或选区落定后再精准采集
+static void gg_schedule_context_notify(uint64_t delay_ms) {
+    uint64_t tok = ++g_context_notify_token;
+    dispatch_time_t when = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay_ms * NSEC_PER_MSEC));
+    dispatch_after(when, dispatch_get_main_queue(), ^{
+        if (tok == g_context_notify_token) {
+            gg_push_context_changed_now();
+        }
+    });
+}
+
+// 双阶段稳态兜底：用于外部点击抬起/按键抬起后 Finder 异步完成视图选区更新
+static void gg_schedule_context_notify_with_settle(uint64_t fast_ms, uint64_t settle_ms) {
+    uint64_t tok = ++g_context_notify_token;
+    dispatch_time_t when1 = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fast_ms * NSEC_PER_MSEC));
+    dispatch_after(when1, dispatch_get_main_queue(), ^{
+        if (tok == g_context_notify_token) {
+            gg_push_context_changed_now();
+        }
+    });
+    dispatch_time_t when2 = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(settle_ms * NSEC_PER_MSEC));
+    dispatch_after(when2, dispatch_get_main_queue(), ^{
+        if (tok == g_context_notify_token) {
+            gg_push_context_changed_now();
+        }
+    });
+}
+
+static void gg_ax_observer_callback(AXObserverRef observer, AXUIElementRef element,
+                                    CFStringRef notification, void *refcon) {
+    (void)observer;
+    (void)element;
+    (void)refcon;
+    // 若焦点窗口切换或选区变化非由点击标题栏引起，则在聚焦元素变为内容控件时刷新上下文
+    if (notification != NULL &&
+        CFEqual(notification, kAXFocusedWindowChangedNotification)) {
+        // 切换了窗口但若非刚刚点击该窗口标题栏，保留最近点击判定由 query_context 核验
+    }
+    gg_schedule_context_notify(25);
+}
+
+static void gg_detach_ax_observer(void) {
+    if (g_ax_observer != NULL) {
+        CFRunLoopSourceRef src = AXObserverGetRunLoopSource(g_ax_observer);
+        if (src != NULL) {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), src, kCFRunLoopDefaultMode);
+        }
+        CFRelease(g_ax_observer);
+        g_ax_observer = NULL;
+    }
+    g_ax_observed_pid = 0;
+}
+
+static void gg_rebind_ax_observer_for_frontmost(void) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted()) {
+            gg_detach_ax_observer();
+            return;
+        }
+        NSRunningApplication *app = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        if (app == nil) {
+            gg_detach_ax_observer();
+            return;
+        }
+        pid_t pid = app.processIdentifier;
+        pid_t selfPid = [[NSProcessInfo processInfo] processIdentifier];
+        if (pid <= 0 || pid == selfPid) {
+            return;
+        }
+
+        NSString *bid = app.bundleIdentifier.lowercaseString ?: @"";
+        if (![bid isEqualToString:@"com.apple.finder"] && g_finder_multiselect_enabled) {
+            gg_macos_set_finder_multiselect(false);
+        }
+
+        if (pid == g_ax_observed_pid && g_ax_observer != NULL) {
+            return;
+        }
+        gg_detach_ax_observer();
+
+        AXObserverRef obs = NULL;
+        if (AXObserverCreate(pid, gg_ax_observer_callback, &obs) != kAXErrorSuccess || obs == NULL) {
+            return;
+        }
+        AXUIElementRef axApp = AXUIElementCreateApplication(pid);
+        if (axApp == NULL) {
+            CFRelease(obs);
+            return;
+        }
+
+        // 唤醒 Chromium / Electron 应用的惰性无障碍树（仅使用安全的 AXManualAccessibility）
+        AXUIElementSetAttributeValue(axApp, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+
+        CFStringRef notes[] = {
+            kAXFocusedWindowChangedNotification,
+            kAXFocusedUIElementChangedNotification,
+            kAXSelectedChildrenChangedNotification,
+            kAXSelectedRowsChangedNotification,
+            kAXSelectedTextChangedNotification,
+        };
+        for (size_t i = 0; i < sizeof(notes) / sizeof(notes[0]); i++) {
+            AXObserverAddNotification(obs, axApp, notes[i], NULL);
+        }
+        CFRelease(axApp);
+
+        CFRunLoopSourceRef src = AXObserverGetRunLoopSource(obs);
+        if (src != NULL) {
+            CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopDefaultMode);
+        }
+        g_ax_observer = obs;
+        g_ax_observed_pid = pid;
+    }
+}
+
+static bool gg_point_in_live_panels(CGPoint ptTopLeft) {
+    if (g_live_panels == nil) return false;
+    double h0 = gg_primary_screen_height();
+    NSPoint cocoaPt = NSMakePoint(ptTopLeft.x, h0 - ptTopLeft.y);
+    for (NSWindow *win in g_live_panels) {
+        if (win != nil && win.isVisible && !win.ignoresMouseEvents) {
+            if (NSPointInRect(cocoaPt, win.frame)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool gg_frontmost_is_finder(void) {
+    NSRunningApplication *app = [[NSWorkspace sharedWorkspace] frontmostApplication];
+    if (app == nil || app.bundleIdentifier == nil) return false;
+    return [app.bundleIdentifier.lowercaseString isEqualToString:@"com.apple.finder"];
+}
+
+static bool gg_point_in_frontmost_finder_titlebar(CGPoint pt) {
+    NSRunningApplication *app = [[NSWorkspace sharedWorkspace] frontmostApplication];
+    if (app == nil) return false;
+    pid_t pid = app.processIdentifier;
+    if (pid <= 0 || !AXIsProcessTrusted()) return false;
+
+    AXUIElementRef axApp = AXUIElementCreateApplication(pid);
+    if (axApp == NULL) return false;
+    CFTypeRef axWin = NULL;
+    AXError err = AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute, &axWin);
+    CFRelease(axApp);
+    if (err != kAXErrorSuccess || axWin == NULL) {
+        return false;
+    }
+    CFTypeRef posVal = NULL;
+    CFTypeRef sizeVal = NULL;
+    CGPoint wpos = CGPointZero;
+    CGSize wsize = CGSizeZero;
+    bool inTopBar = false;
+    if (AXUIElementCopyAttributeValue((AXUIElementRef)axWin, kAXPositionAttribute, &posVal) ==
+            kAXErrorSuccess &&
+        posVal != NULL) {
+        AXValueGetValue((AXValueRef)posVal, kAXValueCGPointType, &wpos);
+        CFRelease(posVal);
+        if (AXUIElementCopyAttributeValue((AXUIElementRef)axWin, kAXSizeAttribute, &sizeVal) ==
+                kAXErrorSuccess &&
+            sizeVal != NULL) {
+            AXValueGetValue((AXValueRef)sizeVal, kAXValueCGSizeType, &wsize);
+            CFRelease(sizeVal);
+            if (pt.x >= wpos.x && pt.x <= wpos.x + wsize.width && pt.y >= wpos.y &&
+                pt.y <= wpos.y + 54.0) {
+                inTopBar = true;
+            }
+        }
+    }
+    CFRelease(axWin);
+    return inTopBar;
+}
+
+static CGEventRef gg_multiselect_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef event,
+                                        void *refcon) {
+    (void)proxy;
+    (void)refcon;
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (g_finder_multiselect_enabled && g_multiselect_tap != NULL) {
+            CGEventTapEnable(g_multiselect_tap, true);
+        }
+        return event;
+    }
+    if (!g_finder_multiselect_enabled || event == NULL) {
+        return event;
+    }
+    if (!gg_frontmost_is_finder()) {
+        g_finder_multiselect_enabled = false;
+        if (g_multiselect_tap != NULL) {
+            CGEventTapEnable(g_multiselect_tap, false);
+        }
+        gg_schedule_context_notify(10);
+        return event;
+    }
+    CGPoint pt = CGEventGetLocation(event);
+    if (gg_point_in_live_panels(pt) || gg_point_in_frontmost_finder_titlebar(pt)) {
+        return event;
+    }
+    CGEventFlags flags = CGEventGetFlags(event);
+    CGEventSetFlags(event, flags | kCGEventFlagMaskCommand);
+    return event;
+}
+
 @interface GGTrayTarget : NSObject
 - (void)onTogglePanel:(id)sender;
 - (void)onOpenSettings:(id)sender;
+- (void)onOpenContextConfig:(id)sender;
 - (void)onOpenAgentConfig:(id)sender;
 - (void)onResetPos:(id)sender;
 - (void)onQuit:(id)sender;
@@ -240,6 +512,13 @@ static NSStatusItem *g_status_item = nil;
     (void)sender;
     GgMacRawEvent ev = {0};
     ev.kind = GG_EV_TRAY_OPEN_SETTINGS;
+    gg_rust_push_macos_event(ev);
+    gg_post_wakeup_event();
+}
+- (void)onOpenContextConfig:(id)sender {
+    (void)sender;
+    GgMacRawEvent ev = {0};
+    ev.kind = GG_EV_TRAY_OPEN_CONTEXT_CONFIG;
     gg_rust_push_macos_event(ev);
     gg_post_wakeup_event();
 }
@@ -312,6 +591,12 @@ static void gg_setup_status_bar_item(void) {
                                                    keyEquivalent:@","];
     settingsItem.target = g_tray_target;
     [menu addItem:settingsItem];
+
+    NSMenuItem *ctxCfgItem = [[NSMenuItem alloc] initWithTitle:@"智能感应场景动作配置…"
+                                                        action:@selector(onOpenContextConfig:)
+                                                 keyEquivalent:@""];
+    ctxCfgItem.target = g_tray_target;
+    [menu addItem:ctxCfgItem];
 
     NSMenuItem *agentCfgItem = [[NSMenuItem alloc] initWithTitle:@"Agent 键盘布局配置…"
                                                           action:@selector(onOpenAgentConfig:)
@@ -402,21 +687,70 @@ void gg_macos_init(void) {
         });
         dispatch_resume(g_sigterm_source);
 
-        // 监听外部应用点击：用于记录虚拟触控板/右键的目标坐标，以及点击外部空白处自动收起粘滞轮盘
-        NSEventMask extMask = NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown;
+        // 监听外部应用点击与抬起：记录虚拟触控板目标、关闭粘滞轮盘，并触发智能上下文与标题栏命中感知
+        g_live_panels = [NSHashTable weakObjectsHashTable];
+        g_saved_window_frames = [NSMutableDictionary dictionary];
+        g_ax_system_wide = AXUIElementCreateSystemWide();
+
+        NSEventMask extMask = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp |
+                              NSEventMaskRightMouseDown | NSEventMaskRightMouseUp;
         g_global_mouse_monitor = [NSEvent
             addGlobalMonitorForEventsMatchingMask:extMask
                                           handler:^(NSEvent *event) {
-                                              (void)event;
                                               NSPoint loc = [NSEvent mouseLocation];
                                               double h0 = gg_primary_screen_height();
-                                              GgMacRawEvent ev = {0};
-                                              ev.kind = GG_EV_EXTERNAL_MOUSE_DOWN;
-                                              ev.global_x = loc.x;
-                                              ev.global_y = h0 - loc.y;
-                                              gg_rust_push_macos_event(ev);
-                                              gg_post_wakeup_event();
+                                              double gx = loc.x;
+                                              double gy = h0 - loc.y;
+                                              NSEventType et = event.type;
+
+                                              g_last_ext_click_x = gx;
+                                              g_last_ext_click_y = gy;
+                                              g_last_ext_click_is_touch =
+                                                  gg_event_is_touch_or_tablet(event);
+                                              g_last_click_valid = true;
+                                              g_ext_click_seq++;
+                                              NSRunningApplication *front =
+                                                  [[NSWorkspace sharedWorkspace] frontmostApplication];
+                                              g_last_click_target_pid =
+                                                  front ? front.processIdentifier : 0;
+
+                                              if (et == NSEventTypeLeftMouseDown ||
+                                                  et == NSEventTypeRightMouseDown) {
+                                                  GgMacRawEvent ev = {0};
+                                                  ev.kind = GG_EV_EXTERNAL_MOUSE_DOWN;
+                                                  ev.global_x = gx;
+                                                  ev.global_y = gy;
+                                                  ev.flags = g_last_ext_click_is_touch;
+                                                  gg_rust_push_macos_event(ev);
+                                                  gg_post_wakeup_event();
+                                                  gg_schedule_context_notify(38);
+                                              } else {
+                                                  gg_schedule_context_notify_with_settle(35, 145);
+                                              }
                                           }];
+
+        // 监听外部键盘抬起（如方向键切换选中文件、Esc 退出重命名、Cmd+A 全选、Cmd+Delete 删除后刷新选区）
+        g_global_key_monitor = [NSEvent
+            addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyUp
+                                          handler:^(NSEvent *event) {
+                                              (void)event;
+                                              // 键盘操作意味着焦点回到窗口内容，自动退出纯标题栏命中态
+                                              g_last_click_valid = false;
+                                              gg_schedule_context_notify_with_settle(32, 130);
+                                          }];
+
+        g_workspace_activate_observer = [[[NSWorkspace sharedWorkspace] notificationCenter]
+            addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        gg_rebind_ax_observer_for_frontmost();
+                        gg_schedule_context_notify(30);
+                    }];
+
+        gg_rebind_ax_observer_for_frontmost();
+        gg_schedule_context_notify(60);
 
         g_screen_observer = [[NSNotificationCenter defaultCenter]
             addObserverForName:NSApplicationDidChangeScreenParametersNotification
@@ -496,7 +830,10 @@ void *gg_macos_window_create(uint32_t role, uint64_t win_id, int32_t x, int32_t 
         [panel setOpaque:NO];
         [panel setBackgroundColor:[NSColor clearColor]];
         [panel setHasShadow:NO];
-        [panel setLevel:NSPopUpMenuWindowLevel];
+        NSInteger winLevel = (role == 1 || role == 5 || role == 7)
+                                 ? (NSPopUpMenuWindowLevel + 1)
+                                 : NSPopUpMenuWindowLevel;
+        [panel setLevel:winLevel];
         [panel setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces |
                                       NSWindowCollectionBehaviorFullScreenAuxiliary |
                                       NSWindowCollectionBehaviorStationary |
@@ -514,6 +851,9 @@ void *gg_macos_window_create(uint32_t role, uint64_t win_id, int32_t x, int32_t 
 
         [panel setContentView:view];
         [panel orderFrontRegardless];
+        if (g_live_panels != nil) {
+            [g_live_panels addObject:panel];
+        }
 
         return (__bridge_retained void *)panel;
     }
@@ -579,6 +919,9 @@ void gg_macos_window_destroy(void *handle) {
     if (!handle) return;
     @autoreleasepool {
         GGPanel *panel = (__bridge_transfer GGPanel *)handle;
+        if (g_live_panels != nil) {
+            [g_live_panels removeObject:panel];
+        }
         [panel setIgnoresMouseEvents:YES];
         [panel orderOut:nil];
         [panel close];
@@ -665,8 +1008,20 @@ void gg_macos_mouse_button(double x, double y, uint32_t btn, bool pressed, int64
     CGEventRef ev = CGEventCreateMouseEvent(gg_get_event_source(), evType, pt, cgBtn);
     if (ev != NULL) {
         CGEventSetIntegerValueField(ev, kCGMouseEventClickState, click_state > 0 ? click_state : 1);
+        if (g_finder_multiselect_enabled && btn == 0 && gg_frontmost_is_finder() &&
+            !gg_point_in_live_panels(pt) && !gg_point_in_frontmost_finder_titlebar(pt)) {
+            CGEventSetFlags(ev, CGEventGetFlags(ev) | kCGEventFlagMaskCommand);
+        }
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
+        if (!gg_point_in_live_panels(pt)) {
+            g_last_ext_click_x = pt.x;
+            g_last_ext_click_y = pt.y;
+            g_last_ext_click_is_touch = 0;
+            g_last_click_valid = true;
+            g_ext_click_seq++;
+            gg_schedule_context_notify(48);
+        }
     }
 }
 
@@ -702,6 +1057,10 @@ void gg_macos_key_event(uint16_t cg_keycode, bool down, bool is_repeat, bool is_
     }
     CGEventPost(kCGHIDEventTap, ev);
     CFRelease(ev);
+    if (!down && !is_modifier) {
+        g_last_click_valid = false;
+        gg_schedule_context_notify(48);
+    }
 }
 
 bool gg_macos_frontmost_is_terminal(void) {
@@ -893,5 +1252,943 @@ void gg_macos_clipboard_free_snapshot(void *snapshot_handle) {
     @autoreleasepool {
         NSArray *saved = (__bridge_transfer NSArray *)snapshot_handle;
         (void)saved;
+    }
+}
+
+void gg_macos_open_accessibility_settings(void) {
+    @autoreleasepool {
+        NSDictionary *opts = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt : @YES};
+        AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+        NSURL *url = [NSURL
+            URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
+        if (url != nil) {
+            [[NSWorkspace sharedWorkspace] openURL:url];
+        }
+    }
+}
+
+bool gg_macos_clipboard_set_plain_utf8(const uint8_t *utf8_ptr, size_t utf8_len) {
+    return gg_macos_clipboard_set_utf8(utf8_ptr, utf8_len) >= 0;
+}
+
+void gg_macos_set_finder_multiselect(bool enabled) {
+    @autoreleasepool {
+        if (enabled && !AXIsProcessTrusted()) {
+            return;
+        }
+        if (enabled) {
+            if (g_multiselect_tap == NULL) {
+                CGEventMask mask = CGEventMaskBit(kCGEventLeftMouseDown) |
+                                   CGEventMaskBit(kCGEventLeftMouseDragged) |
+                                   CGEventMaskBit(kCGEventLeftMouseUp);
+                g_multiselect_tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap,
+                                                     kCGEventTapOptionDefault, mask,
+                                                     gg_multiselect_tap_cb, NULL);
+                if (g_multiselect_tap != NULL) {
+                    g_multiselect_tap_source =
+                        CFMachPortCreateRunLoopSource(kCFAllocatorDefault, g_multiselect_tap, 0);
+                    if (g_multiselect_tap_source != NULL) {
+                        CFRunLoopAddSource(CFRunLoopGetMain(), g_multiselect_tap_source,
+                                           kCFRunLoopCommonModes);
+                    }
+                }
+            }
+            if (g_multiselect_tap != NULL) {
+                g_finder_multiselect_enabled = true;
+                CGEventTapEnable(g_multiselect_tap, true);
+            }
+        } else {
+            g_finder_multiselect_enabled = false;
+            if (g_multiselect_tap != NULL) {
+                CGEventTapEnable(g_multiselect_tap, false);
+            }
+        }
+    }
+}
+
+bool gg_macos_get_finder_multiselect(void) {
+    return g_finder_multiselect_enabled;
+}
+
+// ====================== AX 辅助查询与窗口分屏管理 ======================
+
+static NSString *gg_ax_copy_string_attr(AXUIElementRef el, CFStringRef attr) {
+    if (el == NULL) return nil;
+    CFTypeRef val = NULL;
+    if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || val == NULL) {
+        return nil;
+    }
+    NSString *res = nil;
+    if (CFGetTypeID(val) == CFStringGetTypeID()) {
+        res = [(__bridge NSString *)val copy];
+    }
+    CFRelease(val);
+    return res;
+}
+
+static bool gg_ax_copy_bool_attr(AXUIElementRef el, CFStringRef attr, bool *outVal) {
+    if (el == NULL) return false;
+    CFTypeRef val = NULL;
+    if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || val == NULL) {
+        return false;
+    }
+    bool ok = false;
+    if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+        if (outVal) *outVal = CFBooleanGetValue((CFBooleanRef)val);
+        ok = true;
+    }
+    CFRelease(val);
+    return ok;
+}
+
+static bool gg_ax_get_rect(AXUIElementRef el, CGRect *outRect) {
+    if (el == NULL) return false;
+    CFTypeRef posVal = NULL;
+    CFTypeRef sizeVal = NULL;
+    CGPoint pt = CGPointZero;
+    CGSize sz = CGSizeZero;
+    bool ok = false;
+    if (AXUIElementCopyAttributeValue(el, kAXPositionAttribute, &posVal) == kAXErrorSuccess &&
+        posVal != NULL) {
+        if (CFGetTypeID(posVal) == AXValueGetTypeID()) {
+            AXValueGetValue((AXValueRef)posVal, kAXValueCGPointType, &pt);
+        }
+        CFRelease(posVal);
+        if (AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &sizeVal) == kAXErrorSuccess &&
+            sizeVal != NULL) {
+            if (CFGetTypeID(sizeVal) == AXValueGetTypeID()) {
+                AXValueGetValue((AXValueRef)sizeVal, kAXValueCGSizeType, &sz);
+                ok = true;
+            }
+            CFRelease(sizeVal);
+        }
+    }
+    if (ok && outRect) {
+        *outRect = CGRectMake(pt.x, pt.y, sz.width, sz.height);
+    }
+    return ok;
+}
+
+static void gg_ax_set_rect(AXUIElementRef axWin, CGRect target) {
+    if (axWin == NULL) return;
+    CGPoint newPos = target.origin;
+    CGSize newSize = target.size;
+    AXValueRef s1 = AXValueCreate(kAXValueCGSizeType, &newSize);
+    AXValueRef p1 = AXValueCreate(kAXValueCGPointType, &newPos);
+    AXValueRef s2 = AXValueCreate(kAXValueCGSizeType, &newSize);
+    if (s1) {
+        AXUIElementSetAttributeValue(axWin, kAXSizeAttribute, s1);
+        CFRelease(s1);
+    }
+    if (p1) {
+        AXUIElementSetAttributeValue(axWin, kAXPositionAttribute, p1);
+        CFRelease(p1);
+    }
+    if (s2) {
+        AXUIElementSetAttributeValue(axWin, kAXSizeAttribute, s2);
+        CFRelease(s2);
+    }
+}
+
+static CGRect gg_screen_visible_ax_rect(NSScreen *screen) {
+    double h0 = gg_primary_screen_height();
+    NSRect vf = screen.visibleFrame;
+    double ax_x = vf.origin.x;
+    double ax_y = h0 - (vf.origin.y + vf.size.height);
+    return CGRectMake(ax_x, ax_y, vf.size.width, vf.size.height);
+}
+
+static CGRect gg_screen_full_ax_rect(NSScreen *screen) {
+    double h0 = gg_primary_screen_height();
+    NSRect f = screen.frame;
+    double ax_x = f.origin.x;
+    double ax_y = h0 - (f.origin.y + f.size.height);
+    return CGRectMake(ax_x, ax_y, f.size.width, f.size.height);
+}
+
+static NSUInteger gg_screen_index_for_ax_rect(CGRect winRect) {
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    if (screens.count == 0) return 0;
+    CGPoint center = CGPointMake(CGRectGetMidX(winRect), CGRectGetMidY(winRect));
+    for (NSUInteger i = 0; i < screens.count; i++) {
+        CGRect sr = gg_screen_full_ax_rect(screens[i]);
+        if (CGRectContainsPoint(sr, center)) {
+            return i;
+        }
+    }
+    // 回退找交集面积最大的屏幕
+    CGFloat bestArea = -1.0;
+    NSUInteger bestIdx = 0;
+    for (NSUInteger i = 0; i < screens.count; i++) {
+        CGRect sr = gg_screen_full_ax_rect(screens[i]);
+        CGRect inter = CGRectIntersection(sr, winRect);
+        CGFloat area = CGRectIsNull(inter) ? 0.0 : (inter.size.width * inter.size.height);
+        if (area > bestArea) {
+            bestArea = area;
+            bestIdx = i;
+        }
+    }
+    return bestIdx;
+}
+
+static bool gg_rect_is_nearly_equal(CGRect a, CGRect b, CGFloat tol) {
+    return fabs(a.origin.x - b.origin.x) <= tol && fabs(a.origin.y - b.origin.y) <= tol &&
+           fabs(a.size.width - b.size.width) <= tol && fabs(a.size.height - b.size.height) <= tol;
+}
+
+static uint64_t gg_fnv1a_hash_str(uint64_t seed, NSString *s) {
+    uint64_t h = seed;
+    if (s == nil) return h;
+    const char *utf8 = s.UTF8String;
+    if (!utf8) return h;
+    while (*utf8) {
+        h ^= (uint8_t)(*utf8++);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static NSString *gg_window_frame_key(pid_t pid, AXUIElementRef axWin) {
+    NSString *title = gg_ax_copy_string_attr(axWin, kAXTitleAttribute) ?: @"";
+    return [NSString stringWithFormat:@"%d:%@", (int)pid, title];
+}
+
+static NSString *gg_ax_extract_file_url_path(AXUIElementRef el, int depth, NSString *fallbackDir) {
+    if (el == NULL) return nil;
+    CFTypeRef urlVal = NULL;
+    if (AXUIElementCopyAttributeValue(el, kAXURLAttribute, &urlVal) == kAXErrorSuccess &&
+        urlVal != NULL) {
+        NSString *path = nil;
+        if (CFGetTypeID(urlVal) == CFURLGetTypeID()) {
+            NSURL *u = (__bridge NSURL *)urlVal;
+            if (u.isFileURL) {
+                path = u.path;
+            }
+        } else if (CFGetTypeID(urlVal) == CFStringGetTypeID()) {
+            NSURL *u = [NSURL URLWithString:(__bridge NSString *)urlVal];
+            if (u != nil && u.isFileURL) {
+                path = u.path;
+            }
+        }
+        CFRelease(urlVal);
+        if (path.length > 0) {
+            return path;
+        }
+    }
+    if (fallbackDir.length > 0) {
+        NSString *fname = gg_ax_copy_string_attr(el, CFSTR("AXFilename"));
+        if (fname.length > 0 && ![fname containsString:@"/"]) {
+            NSString *joined = [fallbackDir stringByAppendingPathComponent:fname];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:joined]) {
+                return joined;
+            }
+        }
+    }
+    if (depth <= 0) {
+        return nil;
+    }
+    CFTypeRef childrenVal = NULL;
+    if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &childrenVal) == kAXErrorSuccess &&
+        childrenVal != NULL) {
+        NSString *found = nil;
+        if (CFGetTypeID(childrenVal) == CFArrayGetTypeID()) {
+            CFArrayRef arr = (CFArrayRef)childrenVal;
+            CFIndex cnt = CFArrayGetCount(arr);
+            CFIndex limit = cnt < 12 ? cnt : 12;
+            for (CFIndex i = 0; i < limit; i++) {
+                AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(arr, i);
+                found = gg_ax_extract_file_url_path(child, depth - 1, fallbackDir);
+                if (found.length > 0) {
+                    break;
+                }
+            }
+        }
+        CFRelease(childrenVal);
+        return found;
+    }
+    return nil;
+}
+
+static bool gg_ax_is_finder_sidebar(AXUIElementRef el) {
+    if (el == NULL) return false;
+    NSString *ident = (gg_ax_copy_string_attr(el, kAXIdentifierAttribute) ?: @"").lowercaseString;
+    if ([ident containsString:@"sidebar"]) {
+        return true;
+    }
+    NSString *desc = (gg_ax_copy_string_attr(el, kAXDescriptionAttribute) ?: @"").lowercaseString;
+    if ([desc isEqualToString:@"sidebar"] || [desc isEqualToString:@"边栏"]) {
+        return true;
+    }
+    return false;
+}
+
+static bool gg_ax_extract_selected_from_container(AXUIElementRef container,
+                                                  NSString *fallbackDir,
+                                                  NSMutableArray<NSString *> *outPaths,
+                                                  NSMutableSet<NSString *> *seenPaths,
+                                                  uint32_t *outTotalCount) {
+    if (container == NULL || gg_ax_is_finder_sidebar(container)) return false;
+    CFStringRef selAttrs[2] = {kAXSelectedChildrenAttribute, kAXSelectedRowsAttribute};
+    for (int a = 0; a < 2; a++) {
+        CFTypeRef arrVal = NULL;
+        if (AXUIElementCopyAttributeValue(container, selAttrs[a], &arrVal) != kAXErrorSuccess ||
+            arrVal == NULL) {
+            continue;
+        }
+        bool extractedAny = false;
+        if (CFGetTypeID(arrVal) == CFArrayGetTypeID()) {
+            CFArrayRef arr = (CFArrayRef)arrVal;
+            CFIndex cnt = CFArrayGetCount(arr);
+            if (cnt > 0) {
+                CFIndex maxInspect = cnt < 64 ? cnt : 64;
+                for (CFIndex i = 0; i < maxInspect; i++) {
+                    AXUIElementRef item = (AXUIElementRef)CFArrayGetValueAtIndex(arr, i);
+                    NSString *p = gg_ax_extract_file_url_path(item, 4, fallbackDir);
+                    if (p.length > 0) {
+                        extractedAny = true;
+                        if (![seenPaths containsObject:p]) {
+                            [seenPaths addObject:p];
+                            [outPaths addObject:p];
+                        }
+                    }
+                }
+                if (extractedAny) {
+                    if (cnt > maxInspect) {
+                        *outTotalCount = (uint32_t)cnt;
+                    } else {
+                        *outTotalCount = (uint32_t)outPaths.count;
+                    }
+                    CFRelease(arrVal);
+                    return true;
+                }
+            }
+        }
+        CFRelease(arrVal);
+    }
+    return false;
+}
+
+static bool gg_ax_walk_finder_selection(AXUIElementRef node, int depth,
+                                        NSString *fallbackDir,
+                                        NSMutableArray<NSString *> *outPaths,
+                                        NSMutableSet<NSString *> *seenPaths,
+                                        uint32_t *outTotalCount) {
+    if (node == NULL || depth < 0 || gg_ax_is_finder_sidebar(node)) return false;
+    NSString *role = gg_ax_copy_string_attr(node, kAXRoleAttribute) ?: @"";
+
+    // 分栏视图 (AXBrowser) 存在多列历史路径高亮：必须从最右侧活动列往左逆序查找最新选中项
+    if ([role isEqualToString:@"AXBrowser"]) {
+        CFTypeRef colsVal = NULL;
+        if (AXUIElementCopyAttributeValue(node, CFSTR("AXColumns"), &colsVal) != kAXErrorSuccess ||
+            colsVal == NULL) {
+            AXUIElementCopyAttributeValue(node, kAXChildrenAttribute, &colsVal);
+        }
+        bool foundInBrowser = false;
+        if (colsVal != NULL) {
+            if (CFGetTypeID(colsVal) == CFArrayGetTypeID()) {
+                CFArrayRef cols = (CFArrayRef)colsVal;
+                CFIndex cnt = CFArrayGetCount(cols);
+                for (CFIndex i = cnt - 1; i >= 0; i--) {
+                    AXUIElementRef col = (AXUIElementRef)CFArrayGetValueAtIndex(cols, i);
+                    if (gg_ax_walk_finder_selection(col, 4, fallbackDir, outPaths, seenPaths,
+                                                    outTotalCount)) {
+                        foundInBrowser = true;
+                        break;
+                    }
+                }
+            }
+            CFRelease(colsVal);
+        }
+        return foundInBrowser;
+    }
+
+    if (gg_ax_extract_selected_from_container(node, fallbackDir, outPaths, seenPaths,
+                                              outTotalCount)) {
+        return true;
+    }
+
+    if (depth == 0) return false;
+
+    CFTypeRef childrenVal = NULL;
+    if (AXUIElementCopyAttributeValue(node, kAXChildrenAttribute, &childrenVal) == kAXErrorSuccess &&
+        childrenVal != NULL) {
+        bool found = false;
+        if (CFGetTypeID(childrenVal) == CFArrayGetTypeID()) {
+            CFArrayRef arr = (CFArrayRef)childrenVal;
+            CFIndex cnt = CFArrayGetCount(arr);
+            // AXSplitGroup 左栏是 Finder 边栏，右/中栏才是主文件区：逆序遍历确保优先命中主文件列表而非边栏高亮目录
+            if ([role isEqualToString:@"AXSplitGroup"]) {
+                for (CFIndex i = cnt - 1; i >= 0; i--) {
+                    AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(arr, i);
+                    if (gg_ax_walk_finder_selection(child, depth - 1, fallbackDir, outPaths,
+                                                    seenPaths, outTotalCount)) {
+                        found = true;
+                        break;
+                    }
+                }
+            } else {
+                CFIndex limit = cnt < 32 ? cnt : 32;
+                for (CFIndex i = 0; i < limit; i++) {
+                    AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(arr, i);
+                    if (gg_ax_walk_finder_selection(child, depth - 1, fallbackDir, outPaths,
+                                                    seenPaths, outTotalCount)) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+        CFRelease(childrenVal);
+        if (found) return true;
+    }
+    return false;
+}
+
+static NSString *gg_ax_finder_window_dir(AXUIElementRef axWin) {
+    if (axWin == NULL) return nil;
+    NSString *docStr = gg_ax_copy_string_attr(axWin, kAXDocumentAttribute);
+    if (docStr.length > 0) {
+        NSURL *u = [NSURL URLWithString:docStr];
+        if (u != nil && u.isFileURL && u.path.length > 0) {
+            return u.path;
+        }
+    }
+    CFTypeRef proxyVal = NULL;
+    if (AXUIElementCopyAttributeValue(axWin, CFSTR("AXProxy"), &proxyVal) == kAXErrorSuccess &&
+        proxyVal != NULL) {
+        NSString *p = gg_ax_extract_file_url_path((AXUIElementRef)proxyVal, 0, nil);
+        CFRelease(proxyVal);
+        if (p.length > 0) {
+            return p;
+        }
+    }
+    return nil;
+}
+
+static bool gg_evaluate_click_hits_window_chrome(pid_t frontPid, AXUIElementRef focusedWin,
+                                                 CGRect winRect) {
+    if (!g_last_click_valid || g_ax_system_wide == NULL || focusedWin == NULL) {
+        return false;
+    }
+    if (winRect.size.width < 60.0 || winRect.size.height < 40.0) {
+        return false;
+    }
+    double gx = g_last_ext_click_x;
+    double gy = g_last_ext_click_y;
+    if (!CGRectContainsPoint(winRect, CGPointMake(gx, gy))) {
+        return false;
+    }
+    // 标题栏与统一工具栏区域位于窗口顶部 58pt 以内
+    double relY = gy - winRect.origin.y;
+    if (relY < 0.0 || relY > 58.0) {
+        return false;
+    }
+
+    AXUIElementRef hitEl = NULL;
+    if (AXUIElementCopyElementAtPosition(g_ax_system_wide, (float)gx, (float)gy, &hitEl) !=
+            kAXErrorSuccess ||
+        hitEl == NULL) {
+        return false;
+    }
+
+    pid_t hitPid = 0;
+    AXUIElementGetPid(hitEl, &hitPid);
+    if (hitPid != frontPid) {
+        CFRelease(hitEl);
+        return false;
+    }
+
+    // 自底向上遍历到 AXWindow：若命中任何交互按钮、标签页、输入框或内容列表，则不是标题栏空白区
+    bool reachedWindow = false;
+    bool hitInteractiveOrContent = false;
+    AXUIElementRef cur = (AXUIElementRef)CFRetain(hitEl);
+    CFRelease(hitEl);
+
+    for (int step = 0; step < 12 && cur != NULL; step++) {
+        NSString *role = gg_ax_copy_string_attr(cur, kAXRoleAttribute) ?: @"";
+        if ([role isEqualToString:@"AXWindow"]) {
+            reachedWindow = true;
+            CFRelease(cur);
+            cur = NULL;
+            break;
+        }
+        if ([role isEqualToString:@"AXScrollArea"] || [role isEqualToString:@"AXOutline"] ||
+            [role isEqualToString:@"AXList"] || [role isEqualToString:@"AXBrowser"] ||
+            [role isEqualToString:@"AXTable"] || [role isEqualToString:@"AXWebArea"] ||
+            [role isEqualToString:@"AXTextArea"] || [role isEqualToString:@"AXLayoutArea"] ||
+            [role isEqualToString:@"AXButton"] || [role isEqualToString:@"AXRadioButton"] ||
+            [role isEqualToString:@"AXCheckBox"] || [role isEqualToString:@"AXPopUpButton"] ||
+            [role isEqualToString:@"AXMenuButton"] || [role isEqualToString:@"AXTextField"] ||
+            [role isEqualToString:@"AXSearchField"] || [role isEqualToString:@"AXComboBox"] ||
+            [role isEqualToString:@"AXTabGroup"] || [role isEqualToString:@"AXSegmentedControl"] ||
+            [role isEqualToString:@"AXSlider"] || [role isEqualToString:@"AXLink"] ||
+            [role isEqualToString:@"AXMenuItem"] || [role isEqualToString:@"AXRow"] ||
+            [role isEqualToString:@"AXCell"]) {
+            hitInteractiveOrContent = true;
+            CFRelease(cur);
+            cur = NULL;
+            break;
+        }
+        CFTypeRef parentVal = NULL;
+        if (AXUIElementCopyAttributeValue(cur, kAXParentAttribute, &parentVal) == kAXErrorSuccess &&
+            parentVal != NULL) {
+            CFRelease(cur);
+            cur = (AXUIElementRef)parentVal;
+        } else {
+            CFRelease(cur);
+            cur = NULL;
+        }
+    }
+    if (cur != NULL) {
+        CFRelease(cur);
+    }
+
+    return reachedWindow && !hitInteractiveOrContent;
+}
+
+static NSString *gg_sanitize_no_nul(NSString *s) {
+    if (s == nil || s.length == 0) return @"";
+    return [s stringByReplacingOccurrencesOfString:@"\0" withString:@" "];
+}
+
+size_t gg_macos_query_context(GgMacContextRaw *out_raw, uint8_t *utf8_buf, size_t utf8_cap) {
+    if (!out_raw) return 0;
+    memset(out_raw, 0, sizeof(GgMacContextRaw));
+
+    @autoreleasepool {
+        NSArray<NSScreen *> *screens = [NSScreen screens];
+        out_raw->display_count = (uint32_t)(screens.count > 0 ? screens.count : 1);
+        out_raw->click_seq = g_ext_click_seq;
+        out_raw->last_click_x = g_last_ext_click_x;
+        out_raw->last_click_y = g_last_ext_click_y;
+        out_raw->last_click_is_touch = g_last_ext_click_is_touch;
+        out_raw->multiselect_active = g_finder_multiselect_enabled ? 1 : 0;
+
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (pb != nil) {
+            BOOL hasFile =
+                [pb canReadItemWithDataConformingToTypes:@[ @"public.file-url", NSFilenamesPboardType ]];
+            BOOL hasText = [pb canReadItemWithDataConformingToTypes:@[ NSPasteboardTypeString ]];
+            out_raw->clipboard_has_files = hasFile ? 1 : 0;
+            out_raw->clipboard_has_text = hasText ? 1 : 0;
+        }
+
+        NSRunningApplication *app = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        if (app == nil) {
+            return 0;
+        }
+        pid_t pid = app.processIdentifier;
+        out_raw->front_pid = (int32_t)pid;
+        NSString *bundleId = app.bundleIdentifier.lowercaseString ?: @"";
+        NSString *appName = app.localizedName ?: @"";
+        bool isFinder = [bundleId isEqualToString:@"com.apple.finder"];
+        out_raw->is_finder = isFinder ? 1 : 0;
+        out_raw->is_terminal = gg_macos_frontmost_is_terminal() ? 1 : 0;
+
+        if (!isFinder && g_finder_multiselect_enabled) {
+            gg_macos_set_finder_multiselect(false);
+            out_raw->multiselect_active = 0;
+        }
+
+        NSString *currentDir = @"";
+        NSString *selectedText = @"";
+        NSMutableArray<NSString *> *selectedPaths = [NSMutableArray array];
+        bool trusted = AXIsProcessTrusted();
+        out_raw->ax_trusted = trusted ? 1 : 0;
+
+        if (trusted && pid > 0) {
+            gg_rebind_ax_observer_for_frontmost();
+
+            AXUIElementRef axApp = AXUIElementCreateApplication(pid);
+            if (axApp != NULL) {
+                // 1. 检查当前焦点窗口
+                CFTypeRef winVal = NULL;
+                AXUIElementRef axWin = NULL;
+                CGRect winRect = CGRectZero;
+                if (AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute, &winVal) ==
+                        kAXErrorSuccess &&
+                    winVal != NULL) {
+                    axWin = (AXUIElementRef)winVal;
+                    NSString *winRole = gg_ax_copy_string_attr(axWin, kAXRoleAttribute) ?: @"";
+                    NSString *winSubrole =
+                        gg_ax_copy_string_attr(axWin, kAXSubroleAttribute) ?: @"";
+                    if ([winRole isEqualToString:@"AXWindow"] &&
+                        ![winSubrole isEqualToString:@"AXDesktop"] &&
+                        gg_ax_get_rect(axWin, &winRect) && winRect.size.width > 80.0 &&
+                        winRect.size.height > 60.0) {
+                        out_raw->has_window = 1;
+                        NSString *wTitle = gg_ax_copy_string_attr(axWin, kAXTitleAttribute) ?: @"";
+                        uint64_t h = 14695981039346656037ULL;
+                        h ^= (uint64_t)(uint32_t)pid;
+                        h *= 1099511628211ULL;
+                        h = gg_fnv1a_hash_str(h, wTitle);
+                        out_raw->window_hash = h;
+
+                        if (screens.count > 0) {
+                            NSUInteger sIdx = gg_screen_index_for_ax_rect(winRect);
+                            CGRect vis = gg_screen_visible_ax_rect(screens[sIdx]);
+                            if (gg_rect_is_nearly_equal(winRect, vis, 18.0)) {
+                                out_raw->window_is_maximized = 1;
+                            }
+                        }
+                        if (gg_evaluate_click_hits_window_chrome(pid, axWin, winRect)) {
+                            out_raw->hit_window_chrome = 1;
+                        }
+                    } else if (isFinder) {
+                        out_raw->is_desktop_surface = 1;
+                    }
+                } else if (isFinder) {
+                    out_raw->is_desktop_surface = 1;
+                }
+
+                // 2. 检查聚焦 UI 元素（输入框聚焦、选中文本）
+                CFTypeRef focVal = NULL;
+                AXUIElementRef axFocused = NULL;
+                if (AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute, &focVal) ==
+                        kAXErrorSuccess &&
+                    focVal != NULL) {
+                    axFocused = (AXUIElementRef)focVal;
+                    NSString *fRole = gg_ax_copy_string_attr(axFocused, kAXRoleAttribute) ?: @"";
+                    NSString *fSub = gg_ax_copy_string_attr(axFocused, kAXSubroleAttribute) ?: @"";
+                    if (isFinder) {
+                        bool hitDesktopAnc = [fSub isEqualToString:@"AXDesktop"];
+                        if (!hitDesktopAnc) {
+                            AXUIElementRef dCur = (AXUIElementRef)CFRetain(axFocused);
+                            for (int up = 0; up < 4 && dCur != NULL; up++) {
+                                NSString *dSub =
+                                    gg_ax_copy_string_attr(dCur, kAXSubroleAttribute) ?: @"";
+                                if ([dSub isEqualToString:@"AXDesktop"]) {
+                                    hitDesktopAnc = true;
+                                    break;
+                                }
+                                NSString *dRole =
+                                    gg_ax_copy_string_attr(dCur, kAXRoleAttribute) ?: @"";
+                                if ([dRole isEqualToString:@"AXWindow"]) {
+                                    break;
+                                }
+                                CFTypeRef pVal = NULL;
+                                if (AXUIElementCopyAttributeValue(dCur, kAXParentAttribute,
+                                                                  &pVal) == kAXErrorSuccess &&
+                                    pVal != NULL) {
+                                    CFRelease(dCur);
+                                    dCur = (AXUIElementRef)pVal;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if (dCur != NULL) {
+                                CFRelease(dCur);
+                            }
+                        }
+                        if (hitDesktopAnc) {
+                            out_raw->is_desktop_surface = 1;
+                            out_raw->has_window = 0;
+                            out_raw->hit_window_chrome = 0;
+                            out_raw->window_hash = 0;
+                        } else if (out_raw->has_window == 0 &&
+                                   ([fRole isEqualToString:@"AXScrollArea"] ||
+                                    [fRole isEqualToString:@"AXGroup"] ||
+                                    [fRole isEqualToString:@"AXList"])) {
+                            out_raw->is_desktop_surface = 1;
+                        }
+                    }
+
+                    bool editableAttr = false;
+                    bool hasEditableAttr =
+                        gg_ax_copy_bool_attr(axFocused, CFSTR("AXEditable"), &editableAttr);
+                    if ([fRole isEqualToString:@"AXTextField"] ||
+                        [fRole isEqualToString:@"AXSearchField"] ||
+                        [fRole isEqualToString:@"AXComboBox"] ||
+                        (hasEditableAttr && editableAttr)) {
+                        out_raw->is_editable_input = 1;
+                    } else if ([fRole isEqualToString:@"AXTextArea"]) {
+                        // 部分只读视图也使用 AXTextArea，检查 kAXValueAttribute 是否可写或 AXEditable
+                        Boolean settable = false;
+                        if (hasEditableAttr) {
+                            if (editableAttr) out_raw->is_editable_input = 1;
+                        } else if (AXUIElementIsAttributeSettable(axFocused, kAXValueAttribute,
+                                                                  &settable) == kAXErrorSuccess &&
+                                   settable) {
+                            out_raw->is_editable_input = 1;
+                        }
+                    }
+
+                    NSString *selTxt =
+                        gg_ax_copy_string_attr(axFocused, kAXSelectedTextAttribute);
+                    if (selTxt != nil) {
+                        NSString *trimmed = [selTxt
+                            stringByTrimmingCharactersInSet:[NSCharacterSet
+                                                                whitespaceAndNewlineCharacterSet]];
+                        if (trimmed.length > 0) {
+                            out_raw->has_selected_text = 1;
+                            if (trimmed.length > 240) {
+                                selectedText = [trimmed substringToIndex:240];
+                            } else {
+                                selectedText = trimmed;
+                            }
+                        }
+                    }
+                }
+
+                // 3. Finder 文件与当前目录提取（覆盖图标/列表/分栏/画廊 + 桌面，自动排除左栏边栏）
+                if (isFinder) {
+                    if (out_raw->has_window && axWin != NULL) {
+                        currentDir = gg_ax_finder_window_dir(axWin) ?: @"";
+                    } else if (out_raw->is_desktop_surface) {
+                        currentDir =
+                            [NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"] ?: @"";
+                    }
+
+                    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+                    uint32_t totalSel = 0;
+                    bool gotSel = false;
+                    if (axFocused != NULL && out_raw->is_editable_input == 0 &&
+                        !gg_ax_is_finder_sidebar(axFocused)) {
+                        // 自聚焦控件向上回溯至所属列表/大纲/分栏容器，精准锁定当前焦点面板选区
+                        AXUIElementRef curAnc = (AXUIElementRef)CFRetain(axFocused);
+                        for (int up = 0; up < 4 && curAnc != NULL && !gotSel; up++) {
+                            if (gg_ax_is_finder_sidebar(curAnc)) {
+                                break;
+                            }
+                            NSString *aRole =
+                                gg_ax_copy_string_attr(curAnc, kAXRoleAttribute) ?: @"";
+                            if ([aRole isEqualToString:@"AXWindow"] ||
+                                [aRole isEqualToString:@"AXSplitGroup"]) {
+                                break;
+                            }
+                            if ([aRole isEqualToString:@"AXBrowser"]) {
+                                gotSel = gg_ax_walk_finder_selection(
+                                    curAnc, 4, currentDir, selectedPaths, seen, &totalSel);
+                                break;
+                            }
+                            gotSel = gg_ax_extract_selected_from_container(
+                                curAnc, currentDir, selectedPaths, seen, &totalSel);
+                            if (!gotSel) {
+                                CFTypeRef pVal = NULL;
+                                if (AXUIElementCopyAttributeValue(curAnc, kAXParentAttribute,
+                                                                  &pVal) == kAXErrorSuccess &&
+                                    pVal != NULL) {
+                                    CFRelease(curAnc);
+                                    curAnc = (AXUIElementRef)pVal;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        if (curAnc != NULL) {
+                            CFRelease(curAnc);
+                        }
+                        if (!gotSel) {
+                            gotSel = gg_ax_walk_finder_selection(
+                                axFocused, 4, currentDir, selectedPaths, seen, &totalSel);
+                        }
+                    }
+                    if (!gotSel && axWin != NULL && out_raw->is_desktop_surface == 0) {
+                        gotSel = gg_ax_walk_finder_selection(axWin, 10, currentDir, selectedPaths,
+                                                             seen, &totalSel);
+                    }
+                    out_raw->selected_file_count =
+                        gotSel ? (totalSel > 0 ? totalSel : (uint32_t)selectedPaths.count) : 0;
+
+                    if (currentDir.length == 0 && selectedPaths.count > 0) {
+                        currentDir =
+                            [selectedPaths.firstObject stringByDeletingLastPathComponent] ?: @"";
+                    }
+                }
+
+                if (axFocused != NULL) CFRelease(axFocused);
+                if (axWin != NULL) CFRelease(axWin);
+                CFRelease(axApp);
+            }
+        }
+
+        // 组装 NUL 分隔的 UTF-8 缓冲区:
+        // [0] bundleId \0 [1] appName \0 [2] currentDir \0 [3] selectedText \0 [4..] selectedPaths...
+        NSMutableData *payload = [NSMutableData dataWithCapacity:512];
+        NSArray<NSString *> *headFields = @[
+            gg_sanitize_no_nul(bundleId),
+            gg_sanitize_no_nul(appName),
+            gg_sanitize_no_nul(currentDir),
+            gg_sanitize_no_nul(selectedText),
+        ];
+        uint8_t nul = 0;
+        for (NSString *f in headFields) {
+            NSData *d = [f dataUsingEncoding:NSUTF8StringEncoding];
+            if (d.length > 0) [payload appendData:d];
+            [payload appendBytes:&nul length:1];
+        }
+        for (NSString *p in selectedPaths) {
+            NSString *clean = gg_sanitize_no_nul(p);
+            NSData *d = [clean dataUsingEncoding:NSUTF8StringEncoding];
+            if (d.length > 0) {
+                [payload appendData:d];
+                [payload appendBytes:&nul length:1];
+            }
+        }
+
+        size_t len = payload.length;
+        if (utf8_buf != NULL && utf8_cap > 0) {
+            size_t toCopy = len < utf8_cap ? len : utf8_cap;
+            memcpy(utf8_buf, payload.bytes, toCopy);
+            return toCopy;
+        }
+        return len;
+    }
+}
+
+bool gg_macos_window_action(uint32_t action) {
+    @autoreleasepool {
+        if (action == GG_WIN_ACT_CLOSE) {
+            return gg_macos_close_frontmost_window();
+        }
+        if (!AXIsProcessTrusted()) return false;
+
+        NSRunningApplication *app = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        if (app == nil) return false;
+        pid_t pid = app.processIdentifier;
+        if (pid <= 0) return false;
+
+        AXUIElementRef axApp = AXUIElementCreateApplication(pid);
+        if (axApp == NULL) return false;
+        CFTypeRef winVal = NULL;
+        AXError err = AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute, &winVal);
+        CFRelease(axApp);
+        if (err != kAXErrorSuccess || winVal == NULL) {
+            return false;
+        }
+        AXUIElementRef axWin = (AXUIElementRef)winVal;
+
+        if (action == GG_WIN_ACT_MINIMIZE) {
+            AXError e = AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute, kCFBooleanTrue);
+            CFRelease(axWin);
+            gg_schedule_context_notify(80);
+            return e == kAXErrorSuccess;
+        }
+        if (action == GG_WIN_ACT_FULLSCREEN) {
+            bool curFs = false;
+            gg_ax_copy_bool_attr(axWin, CFSTR("AXFullScreen"), &curFs);
+            AXError e = AXUIElementSetAttributeValue(
+                axWin, CFSTR("AXFullScreen"), curFs ? kCFBooleanFalse : kCFBooleanTrue);
+            CFRelease(axWin);
+            gg_schedule_context_notify(180);
+            return e == kAXErrorSuccess;
+        }
+
+        CGRect curRect = CGRectZero;
+        if (!gg_ax_get_rect(axWin, &curRect)) {
+            CFRelease(axWin);
+            return false;
+        }
+        NSArray<NSScreen *> *screens = [NSScreen screens];
+        if (screens.count == 0) {
+            CFRelease(axWin);
+            return false;
+        }
+        NSUInteger sIdx = gg_screen_index_for_ax_rect(curRect);
+        CGRect vis = gg_screen_visible_ax_rect(screens[sIdx]);
+        NSString *saveKey = gg_window_frame_key(pid, axWin);
+
+        CGRect target = curRect;
+        switch (action) {
+            case GG_WIN_ACT_LEFT_HALF: {
+                CGFloat hw = floor(vis.size.width * 0.5);
+                target = CGRectMake(vis.origin.x, vis.origin.y, hw, vis.size.height);
+                break;
+            }
+            case GG_WIN_ACT_RIGHT_HALF: {
+                CGFloat hw = floor(vis.size.width * 0.5);
+                target = CGRectMake(vis.origin.x + hw, vis.origin.y, vis.size.width - hw,
+                                    vis.size.height);
+                break;
+            }
+            case GG_WIN_ACT_TOP_HALF: {
+                CGFloat hh = floor(vis.size.height * 0.5);
+                target = CGRectMake(vis.origin.x, vis.origin.y, vis.size.width, hh);
+                break;
+            }
+            case GG_WIN_ACT_BOTTOM_HALF: {
+                CGFloat hh = floor(vis.size.height * 0.5);
+                target = CGRectMake(vis.origin.x, vis.origin.y + hh, vis.size.width,
+                                    vis.size.height - hh);
+                break;
+            }
+            case GG_WIN_ACT_MAXIMIZE_RESTORE: {
+                if (gg_rect_is_nearly_equal(curRect, vis, 18.0)) {
+                    NSValue *saved = g_saved_window_frames[saveKey];
+                    if (saved != nil) {
+                        NSRect nr = saved.rectValue;
+                        target = CGRectMake(nr.origin.x, nr.origin.y, nr.size.width, nr.size.height);
+                        [g_saved_window_frames removeObjectForKey:saveKey];
+                    } else {
+                        CGFloat nw = round(vis.size.width * 0.76);
+                        CGFloat nh = round(vis.size.height * 0.78);
+                        target = CGRectMake(vis.origin.x + round((vis.size.width - nw) * 0.5),
+                                            vis.origin.y + round((vis.size.height - nh) * 0.5), nw,
+                                            nh);
+                    }
+                } else {
+                    if (g_saved_window_frames != nil) {
+                        NSRect nr = NSMakeRect(curRect.origin.x, curRect.origin.y,
+                                               curRect.size.width, curRect.size.height);
+                        g_saved_window_frames[saveKey] = [NSValue valueWithRect:nr];
+                    }
+                    target = vis;
+                }
+                break;
+            }
+            case GG_WIN_ACT_CENTER: {
+                CGFloat cw = curRect.size.width;
+                CGFloat ch = curRect.size.height;
+                if (gg_rect_is_nearly_equal(curRect, vis, 18.0) || cw > vis.size.width * 0.96) {
+                    cw = round(vis.size.width * 0.76);
+                    ch = round(vis.size.height * 0.80);
+                }
+                cw = fmin(cw, vis.size.width);
+                ch = fmin(ch, vis.size.height);
+                target = CGRectMake(vis.origin.x + round((vis.size.width - cw) * 0.5),
+                                    vis.origin.y + round((vis.size.height - ch) * 0.5), cw, ch);
+                break;
+            }
+            case GG_WIN_ACT_NEXT_DISPLAY: {
+                if (screens.count > 1) {
+                    NSUInteger nextIdx = (sIdx + 1) % screens.count;
+                    CGRect nextVis = gg_screen_visible_ax_rect(screens[nextIdx]);
+                    CGFloat rx = (curRect.origin.x - vis.origin.x) / fmax(vis.size.width, 1.0);
+                    CGFloat ry = (curRect.origin.y - vis.origin.y) / fmax(vis.size.height, 1.0);
+                    CGFloat rw = curRect.size.width / fmax(vis.size.width, 1.0);
+                    CGFloat rh = curRect.size.height / fmax(vis.size.height, 1.0);
+                    target = CGRectMake(round(nextVis.origin.x + rx * nextVis.size.width),
+                                        round(nextVis.origin.y + ry * nextVis.size.height),
+                                        round(fmin(rw * nextVis.size.width, nextVis.size.width)),
+                                        round(fmin(rh * nextVis.size.height, nextVis.size.height)));
+                }
+                break;
+            }
+            default:
+                break;
+        }
+
+        gg_ax_set_rect(axWin, target);
+        CFRelease(axWin);
+        gg_schedule_context_notify(60);
+        return true;
+    }
+}
+
+size_t gg_macos_clipboard_get_utf8(uint8_t *utf8_buf, size_t utf8_cap) {
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (pb == nil) return 0;
+        NSString *str = [pb stringForType:NSPasteboardTypeString];
+        if (str == nil || str.length == 0) return 0;
+        NSData *data = [str dataUsingEncoding:NSUTF8StringEncoding];
+        if (data == nil || data.length == 0) return 0;
+        size_t len = data.length;
+        if (utf8_buf != NULL && utf8_cap > 0) {
+            size_t toCopy = len < utf8_cap ? len : utf8_cap;
+            memcpy(utf8_buf, data.bytes, toCopy);
+            return toCopy;
+        }
+        return len;
     }
 }

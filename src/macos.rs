@@ -33,6 +33,44 @@ pub const GG_EV_TRAY_TOGGLE_PANEL: u32 = 9;
 pub const GG_EV_TRAY_OPEN_SETTINGS: u32 = 10;
 pub const GG_EV_TRAY_OPEN_AGENT_CONFIG: u32 = 11;
 pub const GG_EV_TRAY_RESET_POS: u32 = 12;
+pub const GG_EV_CONTEXT_CHANGED: u32 = 13;
+pub const GG_EV_TRAY_OPEN_CONTEXT_CONFIG: u32 = 14;
+
+pub const GG_WIN_ACT_LEFT_HALF: u32 = 1;
+pub const GG_WIN_ACT_RIGHT_HALF: u32 = 2;
+pub const GG_WIN_ACT_TOP_HALF: u32 = 3;
+pub const GG_WIN_ACT_BOTTOM_HALF: u32 = 4;
+pub const GG_WIN_ACT_MAXIMIZE_RESTORE: u32 = 5;
+pub const GG_WIN_ACT_CENTER: u32 = 6;
+pub const GG_WIN_ACT_FULLSCREEN: u32 = 7;
+pub const GG_WIN_ACT_MINIMIZE: u32 = 8;
+pub const GG_WIN_ACT_NEXT_DISPLAY: u32 = 9;
+pub const GG_WIN_ACT_CLOSE: u32 = 10;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GgMacContextRaw {
+    pub front_pid: i32,
+    pub window_hash: u64,
+    pub click_seq: u64,
+    pub ax_trusted: u8,
+    pub has_window: u8,
+    pub hit_window_chrome: u8,
+    pub is_finder: u8,
+    pub is_desktop_surface: u8,
+    pub is_terminal: u8,
+    pub is_editable_input: u8,
+    pub has_selected_text: u8,
+    pub clipboard_has_files: u8,
+    pub clipboard_has_text: u8,
+    pub window_is_maximized: u8,
+    pub multiselect_active: u8,
+    pub last_click_is_touch: u8,
+    pub display_count: u32,
+    pub selected_file_count: u32,
+    pub last_click_x: f64,
+    pub last_click_y: f64,
+}
 
 static EVENT_QUEUE: Mutex<VecDeque<GgMacRawEvent>> = Mutex::new(VecDeque::new());
 static NEXT_WIN_ID: AtomicU64 = AtomicU64::new(1);
@@ -114,6 +152,18 @@ extern "C" {
         delay_ms: u64,
     );
     pub fn gg_macos_clipboard_free_snapshot(snapshot_handle: *mut c_void);
+
+    pub fn gg_macos_query_context(
+        out_raw: *mut GgMacContextRaw,
+        utf8_buf: *mut u8,
+        utf8_cap: usize,
+    ) -> usize;
+    pub fn gg_macos_window_action(action: u32) -> bool;
+    pub fn gg_macos_set_finder_multiselect(enabled: bool);
+    pub fn gg_macos_get_finder_multiselect() -> bool;
+    pub fn gg_macos_clipboard_set_plain_utf8(utf8_ptr: *const u8, utf8_len: usize) -> bool;
+    pub fn gg_macos_clipboard_get_utf8(utf8_buf: *mut u8, utf8_cap: usize) -> usize;
+    pub fn gg_macos_open_accessibility_settings();
 }
 
 #[derive(Default, Clone, Copy)]

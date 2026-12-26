@@ -1,11 +1,11 @@
 [package]
 name = "gesturegear"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["Sunshow <sunshow@gmail.com>"]
 license = "MIT"
 repository = "https://github.com/Sunshow/gesturegear"
-description = "Cross-platform (Wayland/Hyprland & macOS) non-activating floating ball with radial quick-action wheel, virtual trackpad, scalable 87-key virtual keyboard, and customizable AI Agent pad"
+description = "Cross-platform (macOS & Wayland/Hyprland) context-aware smart floating orb with adaptive context radial ring, extensible per-scene/per-app settings center, virtual trackpad, scalable 87-key keyboard, and customizable AI Agent pad"
 
 [dependencies]
 tiny-skia = "0.11"

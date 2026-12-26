@@ -12,7 +12,11 @@ if [[ -f ".env.signing" ]]; then
   # shellcheck disable=SC1091
   source ".env.signing"
 fi
-IDENTITY="${_CLI_IDENTITY:-${CODESIGN_IDENTITY:--}}"
+IDENTITY="${_CLI_IDENTITY:-${CODESIGN_IDENTITY:-}}"
+if [[ -z "$IDENTITY" ]]; then
+  IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1 || true)"
+fi
+IDENTITY="${IDENTITY:--}"
 
 if [[ "$IDENTITY" == "-" ]]; then
   echo "==> Signing ${APP_BUNDLE} (ad-hoc)..."

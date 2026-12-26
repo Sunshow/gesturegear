@@ -11,7 +11,11 @@ if [[ -f ".env.signing" ]]; then
   # shellcheck disable=SC1091
   source ".env.signing"
 fi
-CODESIGN_IDENTITY="${_CLI_IDENTITY:-${CODESIGN_IDENTITY:--}}"
+CODESIGN_IDENTITY="${_CLI_IDENTITY:-${CODESIGN_IDENTITY:-}}"
+if [[ -z "$CODESIGN_IDENTITY" ]]; then
+  CODESIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1 || true)"
+fi
+CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 NOTARY_PROFILE="${_CLI_NOTARY_PROFILE:-${NOTARY_PROFILE:-}}"
 
 if [[ -z "$RAW_ARCH" ]]; then

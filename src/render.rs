@@ -17,7 +17,13 @@ use crate::config_ui::{
     VOICE_KEY_PRESETS,
 };
 use crate::config::{
-    RadialItemConfig, ResolvedPalette, RgbaColor, ShortcutItemConfig, TrackpadConfig,
+    ContextActionItemConfig, RadialItemConfig, ResolvedPalette, RgbaColor, ShortcutItemConfig,
+    SmartContextConfig, TrackpadConfig,
+};
+use crate::context::{
+    is_builtin_scene_enabled, library_candidates_for_app_scene,
+    library_candidates_for_builtin_scene, resolved_builtin_scene_items, ActionCandidate,
+    BallOrbVisual, CapsuleActionStyle, ContextRingModel, ContextThemeTint, ALL_CONTEXT_SCENES,
 };
 use crate::input::KEY_SPACE;
 use crate::keyboard::{KeyKind, KeyboardLayout, ModifierBank, StickyState, KEYS_87};
@@ -193,7 +199,16 @@ impl FontRenderer {
         let mut positioned = Vec::with_capacity(text.chars().count());
 
         for ch in text.chars() {
-            if let Some((f_idx, gid)) = self.resolve_char_glyph(ch) {
+            if prefer_builtin_vector_icon(ch) {
+                let adv = px_size * 0.96;
+                positioned.push(PositionedGlyph::VectorIcon {
+                    ch,
+                    x: pen_x,
+                    advance: adv,
+                });
+                pen_x += adv;
+                prev_font_gid = None;
+            } else if let Some((f_idx, gid)) = self.resolve_char_glyph(ch) {
                 let scaled = self.fonts[f_idx].as_scaled(PxScale::from(px_size));
                 if let Some((pf_idx, prev_gid)) = prev_font_gid {
                     if pf_idx == f_idx {
@@ -355,11 +370,44 @@ impl FontRenderer {
     }
 }
 
-fn has_builtin_vector_icon(ch: char) -> bool {
+fn prefer_builtin_vector_icon(ch: char) -> bool {
     matches!(
         ch,
-        '✓' | '✔' | '⚡' | '✕' | '✖' | '⏹' | '↵' | '⇄' | '␣' | '✦' | '📋' | '🎤' | '⚙' | '⌘'
+        '🪟' | '📄'
+            | '📁'
+            | '📦'
+            | '🗑'
+            | '👁'
+            | '✎'
+            | '☑'
+            | '☐'
+            | '↶'
+            | '↩'
+            | '⏏'
+            | '◧'
+            | '◨'
+            | '⬒'
+            | '⬓'
+            | '⛶'
+            | '❐'
+            | '⊡'
+            | '🔍'
+            | '⌨'
+            | '✂'
+            | '🧹'
+            | '↗'
+            | '⋯'
+            | '‹'
+            | '›'
     )
+}
+
+fn has_builtin_vector_icon(ch: char) -> bool {
+    prefer_builtin_vector_icon(ch)
+        || matches!(
+            ch,
+            '✓' | '✔' | '⚡' | '✕' | '✖' | '⏹' | '↵' | '⇄' | '␣' | '✦' | '📋' | '🎤' | '⚙' | '⌘'
+        )
 }
 
 fn draw_builtin_vector_icon(
@@ -525,6 +573,319 @@ fn draw_builtin_vector_icon(
                 }
             }
         }
+        '🪟' => {
+            if let Some(p) =
+                build_rounded_rect_path(cx - r * 0.86, cy - r * 0.72, r * 1.72, r * 1.44, r * 0.24)
+            {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.82, cy - r * 0.22);
+            pb.line_to(cx + r * 0.82, cy - r * 0.22);
+            pb.move_to(cx, cy - r * 0.22);
+            pb.line_to(cx, cy + r * 0.68);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '📄' => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.62, cy - r * 0.82);
+            pb.line_to(cx + r * 0.22, cy - r * 0.82);
+            pb.line_to(cx + r * 0.64, cy - r * 0.38);
+            pb.line_to(cx + r * 0.64, cy + r * 0.82);
+            pb.line_to(cx - r * 0.62, cy + r * 0.82);
+            pb.close();
+            pb.move_to(cx + r * 0.20, cy - r * 0.80);
+            pb.line_to(cx + r * 0.20, cy - r * 0.38);
+            pb.line_to(cx + r * 0.62, cy - r * 0.38);
+            pb.move_to(cx - r * 0.34, cy + r * 0.06);
+            pb.line_to(cx + r * 0.34, cy + r * 0.06);
+            pb.move_to(cx - r * 0.34, cy + r * 0.42);
+            pb.line_to(cx + r * 0.22, cy + r * 0.42);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '📁' => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.86, cy - r * 0.62);
+            pb.line_to(cx - r * 0.22, cy - r * 0.62);
+            pb.line_to(cx - r * 0.02, cy - r * 0.36);
+            pb.line_to(cx + r * 0.86, cy - r * 0.36);
+            pb.line_to(cx + r * 0.86, cy + r * 0.68);
+            pb.line_to(cx - r * 0.86, cy + r * 0.68);
+            pb.close();
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '📦' => {
+            if let Some(p) =
+                build_rounded_rect_path(cx - r * 0.80, cy - r * 0.72, r * 1.60, r * 1.44, r * 0.20)
+            {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.78, cy - r * 0.20);
+            pb.line_to(cx + r * 0.78, cy - r * 0.20);
+            pb.move_to(cx, cy - r * 0.70);
+            pb.line_to(cx, cy + r * 0.16);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '🗑' => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.82, cy - r * 0.50);
+            pb.line_to(cx + r * 0.82, cy - r * 0.50);
+            pb.move_to(cx - r * 0.32, cy - r * 0.50);
+            pb.line_to(cx - r * 0.24, cy - r * 0.78);
+            pb.line_to(cx + r * 0.24, cy - r * 0.78);
+            pb.line_to(cx + r * 0.32, cy - r * 0.50);
+            pb.move_to(cx - r * 0.62, cy - r * 0.48);
+            pb.line_to(cx - r * 0.50, cy + r * 0.78);
+            pb.line_to(cx + r * 0.50, cy + r * 0.78);
+            pb.line_to(cx + r * 0.62, cy - r * 0.48);
+            pb.move_to(cx - r * 0.18, cy - r * 0.18);
+            pb.line_to(cx - r * 0.14, cy + r * 0.48);
+            pb.move_to(cx + r * 0.18, cy - r * 0.18);
+            pb.line_to(cx + r * 0.14, cy + r * 0.48);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '👁' => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.92, cy);
+            pb.quad_to(cx, cy - r * 0.82, cx + r * 0.92, cy);
+            pb.quad_to(cx, cy + r * 0.82, cx - r * 0.92, cy);
+            pb.close();
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+            if let Some(pupil) = PathBuilder::from_circle(cx, cy, r * 0.27) {
+                pixmap.fill_path(&pupil, &stroke_paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+        '✎' => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.72, cy + r * 0.72);
+            pb.line_to(cx - r * 0.60, cy + r * 0.24);
+            pb.line_to(cx + r * 0.38, cy - r * 0.74);
+            pb.line_to(cx + r * 0.74, cy - r * 0.38);
+            pb.line_to(cx - r * 0.24, cy + r * 0.60);
+            pb.close();
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '☑' | '☐' => {
+            if let Some(p) =
+                build_rounded_rect_path(cx - r * 0.76, cy - r * 0.76, r * 1.52, r * 1.52, r * 0.26)
+            {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+            if ch == '☑' {
+                let mut pb = PathBuilder::new();
+                pb.move_to(cx - r * 0.44, cy + r * 0.02);
+                pb.line_to(cx - r * 0.10, cy + r * 0.38);
+                pb.line_to(cx + r * 0.48, cy - r * 0.34);
+                if let Some(p) = pb.finish() {
+                    pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                }
+            }
+        }
+        '↶' | '↩' => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.68, cy - r * 0.12);
+            pb.line_to(cx + r * 0.30, cy - r * 0.12);
+            pb.quad_to(cx + r * 0.80, cy - r * 0.12, cx + r * 0.80, cy + r * 0.32);
+            pb.quad_to(cx + r * 0.80, cy + r * 0.72, cx + r * 0.26, cy + r * 0.72);
+            pb.line_to(cx - r * 0.25, cy + r * 0.72);
+            pb.move_to(cx - r * 0.28, cy - r * 0.52);
+            pb.line_to(cx - r * 0.72, cy - r * 0.12);
+            pb.line_to(cx - r * 0.28, cy + r * 0.28);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '⏏' => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx, cy - r * 0.72);
+            pb.line_to(cx - r * 0.72, cy + r * 0.14);
+            pb.line_to(cx + r * 0.72, cy + r * 0.14);
+            pb.close();
+            if let Some(p) = pb.finish() {
+                pixmap.fill_path(&p, &stroke_paint, FillRule::Winding, Transform::identity(), None);
+            }
+            let mut bar = PathBuilder::new();
+            bar.move_to(cx - r * 0.70, cy + r * 0.58);
+            bar.line_to(cx + r * 0.70, cy + r * 0.58);
+            if let Some(p) = bar.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '◧' | '◨' | '⬒' | '⬓' => {
+            let bx = cx - r * 0.84;
+            let by = cy - r * 0.68;
+            let bw = r * 1.68;
+            let bh = r * 1.36;
+            if let Some(p) = build_rounded_rect_path(bx, by, bw, bh, r * 0.22) {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+            let fill_r = match ch {
+                '◧' => Rect::from_xywh(bx + sw * 0.6, by + sw * 0.6, bw * 0.48, bh - sw * 1.2),
+                '◨' => Rect::from_xywh(cx + sw * 0.2, by + sw * 0.6, bw * 0.48 - sw * 0.6, bh - sw * 1.2),
+                '⬒' => Rect::from_xywh(bx + sw * 0.6, by + sw * 0.6, bw - sw * 1.2, bh * 0.48),
+                _ => Rect::from_xywh(bx + sw * 0.6, cy + sw * 0.2, bw - sw * 1.2, bh * 0.48 - sw * 0.6),
+            };
+            if let Some(fr) = fill_r {
+                pixmap.fill_rect(fr, &stroke_paint, Transform::identity(), None);
+            }
+        }
+        '⛶' => {
+            let d = r * 0.76;
+            let arm = r * 0.38;
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - d, cy - d + arm);
+            pb.line_to(cx - d, cy - d);
+            pb.line_to(cx - d + arm, cy - d);
+            pb.move_to(cx + d - arm, cy - d);
+            pb.line_to(cx + d, cy - d);
+            pb.line_to(cx + d, cy - d + arm);
+            pb.move_to(cx - d, cy + d - arm);
+            pb.line_to(cx - d, cy + d);
+            pb.line_to(cx - d + arm, cy + d);
+            pb.move_to(cx + d - arm, cy + d);
+            pb.line_to(cx + d, cy + d);
+            pb.line_to(cx + d, cy + d - arm);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '❐' => {
+            if let Some(front) =
+                build_rounded_rect_path(cx - r * 0.78, cy - r * 0.38, r * 1.16, r * 1.06, r * 0.18)
+            {
+                pixmap.stroke_path(&front, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.34, cy - r * 0.40);
+            pb.line_to(cx - r * 0.34, cy - r * 0.72);
+            pb.line_to(cx + r * 0.76, cy - r * 0.72);
+            pb.line_to(cx + r * 0.76, cy + r * 0.30);
+            pb.line_to(cx + r * 0.40, cy + r * 0.30);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '⊡' => {
+            if let Some(outer) =
+                build_rounded_rect_path(cx - r * 0.82, cy - r * 0.68, r * 1.64, r * 1.36, r * 0.22)
+            {
+                pixmap.stroke_path(&outer, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+            if let Some(inner) = Rect::from_xywh(cx - r * 0.36, cy - r * 0.28, r * 0.72, r * 0.56) {
+                pixmap.fill_rect(inner, &stroke_paint, Transform::identity(), None);
+            }
+        }
+        '🔍' => {
+            if let Some(lens) = PathBuilder::from_circle(cx - r * 0.14, cy - r * 0.14, r * 0.54) {
+                pixmap.stroke_path(&lens, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx + r * 0.26, cy + r * 0.26);
+            pb.line_to(cx + r * 0.78, cy + r * 0.78);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '⌨' => {
+            if let Some(frame) =
+                build_rounded_rect_path(cx - r * 0.88, cy - r * 0.58, r * 1.76, r * 1.16, r * 0.22)
+            {
+                pixmap.stroke_path(&frame, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.38, cy + r * 0.26);
+            pb.line_to(cx + r * 0.38, cy + r * 0.26);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+            for col_i in [-0.46f32, 0.0, 0.46] {
+                if let Some(dot) =
+                    PathBuilder::from_circle(cx + r * col_i, cy - r * 0.14, (sw * 0.68).max(1.1))
+                {
+                    pixmap.fill_path(&dot, &stroke_paint, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+        }
+        '✂' => {
+            for dy in [-0.42f32, 0.42] {
+                if let Some(c) = PathBuilder::from_circle(cx - r * 0.52, cy + r * dy, r * 0.26) {
+                    pixmap.stroke_path(&c, &stroke_paint, &stroke, Transform::identity(), None);
+                }
+            }
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.28, cy - r * 0.28);
+            pb.line_to(cx + r * 0.78, cy + r * 0.52);
+            pb.move_to(cx - r * 0.28, cy + r * 0.28);
+            pb.line_to(cx + r * 0.78, cy - r * 0.52);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '🧹' => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx + r * 0.68, cy - r * 0.74);
+            pb.line_to(cx - r * 0.08, cy + r * 0.04);
+            pb.move_to(cx - r * 0.34, cy - r * 0.08);
+            pb.line_to(cx + r * 0.12, cy + r * 0.36);
+            pb.line_to(cx - r * 0.34, cy + r * 0.78);
+            pb.line_to(cx - r * 0.78, cy + r * 0.34);
+            pb.close();
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '↗' => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.58, cy + r * 0.58);
+            pb.line_to(cx + r * 0.58, cy - r * 0.58);
+            pb.move_to(cx - r * 0.08, cy - r * 0.58);
+            pb.line_to(cx + r * 0.58, cy - r * 0.58);
+            pb.line_to(cx + r * 0.58, cy + r * 0.08);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '⋯' => {
+            let dr = (sw * 0.85).max(1.4);
+            for dx in [-0.58f32, 0.0, 0.58] {
+                if let Some(dot) = PathBuilder::from_circle(cx + r * dx, cy, dr) {
+                    pixmap.fill_path(&dot, &stroke_paint, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+        }
+        '‹' => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx + r * 0.28, cy - r * 0.62);
+            pb.line_to(cx - r * 0.34, cy);
+            pb.line_to(cx + r * 0.28, cy + r * 0.62);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        '›' => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.28, cy - r * 0.62);
+            pb.line_to(cx + r * 0.34, cy);
+            pb.line_to(cx - r * 0.28, cy + r * 0.62);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+        }
         _ => {}
     }
 }
@@ -546,7 +907,38 @@ pub fn copy_pixmap_to_argb8888(pixmap: &Pixmap, dst_bgra: &mut [u8]) {
     }
 }
 
-/// 渲染悬浮球表面（支持收起态、单面板展开态与多面板同屏平铺态徽标）
+pub fn resolve_context_tint_color(tint: ContextThemeTint, palette: &ResolvedPalette) -> RgbaColor {
+    match tint {
+        ContextThemeTint::Content => RgbaColor::new(56, 189, 248, 255),
+        ContextThemeTint::MultiSelect => RgbaColor::new(52, 211, 153, 255),
+        ContextThemeTint::Window => RgbaColor::new(167, 139, 250, 255),
+        ContextThemeTint::UndoShield => {
+            let _ = palette;
+            RgbaColor::new(251, 191, 36, 255)
+        }
+    }
+}
+
+/// 计算悬浮球右下角感应角标的局部逻辑圆心与半径 `(cx, cy, r)`
+pub fn ball_badge_geometry(ball_surf_size: u32, ball_diameter: u32) -> (f64, f64, f64) {
+    let half = (ball_surf_size as f64) * 0.5;
+    let r = (ball_diameter as f64) * 0.5;
+    let bx = (half + r * 0.66).min(ball_surf_size as f64 - 11.0);
+    let by = (half + r * 0.66).min(ball_surf_size as f64 - 11.0);
+    let br = (r * 0.38).clamp(9.2, 13.0);
+    (bx, by, br)
+}
+
+/// 检测点击局部坐标是否命中悬浮球右下角的感应角标热区
+pub fn hit_test_ball_badge(ball_surf_size: u32, ball_diameter: u32, lx: f64, ly: f64) -> bool {
+    let (bx, by, br) = ball_badge_geometry(ball_surf_size, ball_diameter);
+    let dx = lx - bx;
+    let dy = ly - by;
+    let hit_r = br + 4.0;
+    (dx * dx + dy * dy) <= hit_r * hit_r
+}
+
+/// 渲染悬浮球表面（支持收起态、单面板展开态、多面板同屏平铺态徽标与智能情境感应角标）
 #[allow(clippy::too_many_arguments)]
 pub fn draw_ball(
     pixmap: &mut Pixmap,
@@ -557,8 +949,9 @@ pub fn draw_ball(
     pressed: bool,
     drag_locked: bool,
     opacity: f32,
+    orb_visual: Option<&BallOrbVisual>,
     palette: &ResolvedPalette,
-    _font: &FontRenderer,
+    font: &FontRenderer,
 ) {
     pixmap.fill(Color::TRANSPARENT);
     let w = pixmap.width() as f32;
@@ -566,6 +959,10 @@ pub fn draw_ball(
     let cx = w * 0.5;
     let cy = h * 0.5;
     let r = (ball_diameter * 0.5) * scale;
+
+    let ctx_tint_col = orb_visual
+        .and_then(|o| o.tint)
+        .map(|t| resolve_context_tint_color(t, palette));
 
     // 柔和外阴影
     for i in (1..=3).rev() {
@@ -584,9 +981,11 @@ pub fn draw_ball(
     let base_bg = palette.bg.scale_alpha(opacity);
     fill_circle(pixmap, cx, cy, r, base_bg);
 
-    // 外圈边框（任意面板展开态或按住时使用高亮色）
+    // 外圈边框（智能情境激活时呈现对应语义色环，面板展开或按住时高亮）
     let ring_color = if multi_panel || mode != ModeId::Ball || pressed {
         palette.accent.scale_alpha(opacity)
+    } else if let Some(tc) = ctx_tint_col {
+        tc.scale_alpha(opacity)
     } else {
         palette.fg.with_alpha(130).scale_alpha(opacity)
     };
@@ -595,7 +994,7 @@ pub fn draw_ball(
         cx,
         cy,
         r - 1.1 * scale,
-        2.2 * scale,
+        2.3 * scale,
         ring_color,
     );
 
@@ -653,125 +1052,454 @@ pub fn draw_ball(
                 palette.accent,
             );
         }
-        return;
-    }
+    } else {
+        match mode {
+            ModeId::Ball => {
+                if let Some(ch) = orb_visual.and_then(|o| o.center_icon) {
+                    let halo = ctx_tint_col
+                        .unwrap_or(palette.accent)
+                        .with_alpha(44)
+                        .scale_alpha(opacity);
+                    fill_circle(pixmap, cx, cy, r * 0.66, halo);
+                    let glyph_col = if pressed {
+                        palette.accent
+                    } else {
+                        ctx_tint_col
+                            .unwrap_or(palette.fg)
+                            .with_alpha(246)
+                            .scale_alpha(opacity)
+                    };
+                    let s = ch.to_string();
+                    font.draw_centered_text(
+                        &mut pixmap.as_mut(),
+                        &s,
+                        cx,
+                        cy,
+                        r * 0.88,
+                        glyph_col,
+                    );
+                } else {
+                    // 经典手机悬浮球双层同心圆质感
+                    let outer_core = palette.fg.with_alpha(62).scale_alpha(opacity);
+                    fill_circle(pixmap, cx, cy, r * 0.62, outer_core);
 
-    match mode {
-        ModeId::Ball => {
-            // 经典手机悬浮球双层同心圆质感
-            let outer_core = palette.fg.with_alpha(62).scale_alpha(opacity);
-            fill_circle(pixmap, cx, cy, r * 0.62, outer_core);
-
-            let inner_core = if pressed {
-                palette.accent.with_alpha(235)
-            } else {
-                palette.fg.with_alpha(215).scale_alpha(opacity)
-            };
-            fill_circle(pixmap, cx, cy, r * 0.36, inner_core);
-        }
-        ModeId::Mouse => {
-            // 绘制清晰的矢量鼠标图标
-            let icon_col = if drag_locked {
-                palette.accent.scale_alpha(opacity)
-            } else {
-                palette.fg.scale_alpha(opacity)
-            };
-            let mw = r * 0.68;
-            let mh = r * 1.02;
-            stroke_rounded_rect(
-                pixmap,
-                cx - mw * 0.5,
-                cy - mh * 0.5,
-                mw,
-                mh,
-                mw * 0.48,
-                2.1 * scale,
-                icon_col,
-            );
-            // 鼠标滚轮中线
-            draw_line(
-                pixmap,
-                cx,
-                cy - mh * 0.30,
-                cx,
-                cy - mh * 0.06,
-                2.2 * scale,
-                palette.accent.scale_alpha(opacity),
-            );
-            if drag_locked {
-                // 拖选锁定时在右上角显示高亮锁定圆点
-                fill_circle(
-                    pixmap,
-                    cx + r * 0.52,
-                    cy - r * 0.52,
-                    4.2 * scale,
-                    palette.accent,
-                );
-            }
-        }
-        ModeId::Keyboard => {
-            // 清晰矢量键盘图标（键帽矩阵 + 空格横条 + 激活修饰键指示点）
-            let icon_col = if drag_locked {
-                palette.accent.scale_alpha(opacity)
-            } else {
-                palette.fg.scale_alpha(opacity)
-            };
-            let kw = r * 1.14;
-            let kh = r * 0.76;
-            stroke_rounded_rect(
-                pixmap,
-                cx - kw * 0.5,
-                cy - kh * 0.5,
-                kw,
-                kh,
-                3.8 * scale,
-                2.0 * scale,
-                icon_col,
-            );
-            let dot_r = 1.25 * scale;
-            for row in 0..2 {
-                let dy = cy - kh * 0.21 + (row as f32) * kh * 0.26;
-                for col in 0..4 {
-                    let dx = cx - kw * 0.29 + (col as f32) * (kw * 0.193);
-                    fill_circle(pixmap, dx, dy, dot_r, icon_col);
+                    let inner_core = if pressed {
+                        palette.accent.with_alpha(235)
+                    } else {
+                        palette.fg.with_alpha(215).scale_alpha(opacity)
+                    };
+                    fill_circle(pixmap, cx, cy, r * 0.36, inner_core);
                 }
             }
-            draw_line(
-                pixmap,
-                cx - kw * 0.22,
-                cy + kh * 0.27,
-                cx + kw * 0.22,
-                cy + kh * 0.27,
-                1.8 * scale,
-                palette.accent.scale_alpha(opacity),
-            );
-            if drag_locked {
-                fill_circle(
+            ModeId::Mouse => {
+                let icon_col = if drag_locked {
+                    palette.accent.scale_alpha(opacity)
+                } else {
+                    palette.fg.scale_alpha(opacity)
+                };
+                let mw = r * 0.68;
+                let mh = r * 1.02;
+                stroke_rounded_rect(
                     pixmap,
-                    cx + r * 0.52,
-                    cy - r * 0.52,
-                    4.2 * scale,
-                    palette.accent,
+                    cx - mw * 0.5,
+                    cy - mh * 0.5,
+                    mw,
+                    mh,
+                    mw * 0.48,
+                    2.1 * scale,
+                    icon_col,
+                );
+                draw_line(
+                    pixmap,
+                    cx,
+                    cy - mh * 0.30,
+                    cx,
+                    cy - mh * 0.06,
+                    2.2 * scale,
+                    palette.accent.scale_alpha(opacity),
+                );
+                if drag_locked {
+                    fill_circle(
+                        pixmap,
+                        cx + r * 0.52,
+                        cy - r * 0.52,
+                        4.2 * scale,
+                        palette.accent,
+                    );
+                }
+            }
+            ModeId::Keyboard => {
+                let icon_col = if drag_locked {
+                    palette.accent.scale_alpha(opacity)
+                } else {
+                    palette.fg.scale_alpha(opacity)
+                };
+                let kw = r * 1.14;
+                let kh = r * 0.76;
+                stroke_rounded_rect(
+                    pixmap,
+                    cx - kw * 0.5,
+                    cy - kh * 0.5,
+                    kw,
+                    kh,
+                    3.8 * scale,
+                    2.0 * scale,
+                    icon_col,
+                );
+                let dot_r = 1.25 * scale;
+                for row in 0..2 {
+                    let dy = cy - kh * 0.21 + (row as f32) * kh * 0.26;
+                    for col in 0..4 {
+                        let dx = cx - kw * 0.29 + (col as f32) * (kw * 0.193);
+                        fill_circle(pixmap, dx, dy, dot_r, icon_col);
+                    }
+                }
+                draw_line(
+                    pixmap,
+                    cx - kw * 0.22,
+                    cy + kh * 0.27,
+                    cx + kw * 0.22,
+                    cy + kh * 0.27,
+                    1.8 * scale,
+                    palette.accent.scale_alpha(opacity),
+                );
+                if drag_locked {
+                    fill_circle(
+                        pixmap,
+                        cx + r * 0.52,
+                        cy - r * 0.52,
+                        4.2 * scale,
+                        palette.accent,
+                    );
+                }
+            }
+            ModeId::Agent => {
+                draw_sparkle_star(
+                    pixmap,
+                    cx - r * 0.06,
+                    cy + r * 0.04,
+                    r * 0.54,
+                    palette.accent.scale_alpha(opacity),
+                );
+                draw_sparkle_star(
+                    pixmap,
+                    cx + r * 0.36,
+                    cy - r * 0.34,
+                    r * 0.22,
+                    palette.fg.scale_alpha(opacity),
                 );
             }
         }
-        ModeId::Agent => {
-            // AI Agent 专属双星芒矢量徽标 (✦)
-            draw_sparkle_star(
+    }
+
+    // 绘制右下角智能感应角标（如选项 1 待命态下的 `🪟`、多选计数徽章或折叠提示）
+    if let Some(badge_txt) = orb_visual.and_then(|o| o.badge_text.as_deref()) {
+        if !badge_txt.is_empty() {
+            let surf_logical = (w / scale.max(1.0)).round() as u32;
+            let (bx_l, by_l, br_l) = ball_badge_geometry(surf_logical, ball_diameter.round() as u32);
+            let bx = (bx_l as f32) * scale;
+            let by = (by_l as f32) * scale;
+            let br = (br_l as f32) * scale;
+            let badge_alpha = opacity.max(0.84);
+            let border_col = ctx_tint_col
+                .unwrap_or_else(|| palette.accent.with_alpha(225))
+                .scale_alpha(badge_alpha);
+
+            fill_circle(
                 pixmap,
-                cx - r * 0.06,
-                cy + r * 0.04,
-                r * 0.54,
-                palette.accent.scale_alpha(opacity),
+                bx,
+                by + 0.8 * scale,
+                br + 1.2 * scale,
+                RgbaColor::new(0, 0, 0, (95.0 * badge_alpha) as u8),
             );
-            draw_sparkle_star(
+            fill_circle(
                 pixmap,
-                cx + r * 0.36,
-                cy - r * 0.34,
-                r * 0.22,
-                palette.fg.scale_alpha(opacity),
+                bx,
+                by,
+                br,
+                palette.bg.with_alpha(248).scale_alpha(badge_alpha),
+            );
+            stroke_circle(pixmap, bx, by, br - 0.6 * scale, 1.6 * scale, border_col);
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                badge_txt,
+                bx,
+                by,
+                br * 1.18,
+                br * 1.65,
+                palette.fg.with_alpha(250).scale_alpha(badge_alpha),
             );
         }
+    }
+}
+
+/// 智能感应自适应环状轮盘几何布局（复用 360° / 贴边 180° / 角落 90° 数学模型，彻底消除胶囊与轮盘重叠）
+#[derive(Debug, Clone)]
+pub struct ContextRingLayout {
+    pub scale: f32,
+    pub radial: RadialLayout,
+}
+
+impl ContextRingLayout {
+    pub fn compute(
+        model: &ContextRingModel,
+        desired_scale: f32,
+        screen_w: u32,
+        screen_h: u32,
+        ball_rect: (i32, i32, u32),
+        position_mode: &str,
+    ) -> Self {
+        let s = desired_scale.clamp(0.75, 1.50);
+        let n = model.items.len();
+        let inner_r = (35.0 * s).max(26.0);
+        let base_outer = match n {
+            0..=5 => 118.0,
+            6..=7 => 132.0,
+            8..=9 => 144.0,
+            _ => 156.0,
+        };
+        let outer_r = (base_outer * s).clamp(86.0, 224.0);
+
+        let (bx, by, bsize) = ball_rect;
+        let bcx = bx as f32 + bsize as f32 * 0.5;
+        let bcy = by as f32 + bsize as f32 * 0.5;
+
+        let use_cursor = position_mode.eq_ignore_ascii_case("cursor") && model.anchor_click.is_some();
+        let (acx, acy) = if use_cursor {
+            let (ax, ay) = model.anchor_click.unwrap_or((bcx as f64, bcy as f64));
+            (
+                (ax as f32).clamp(36.0, (screen_w as f32 - 36.0).max(36.0)),
+                (ay as f32).clamp(52.0, (screen_h as f32 - 36.0).max(52.0)),
+            )
+        } else {
+            (bcx, bcy)
+        };
+
+        let radial = RadialLayout::compute(acx, acy, screen_w, screen_h, inner_r, outer_r, n);
+        Self { scale: s, radial }
+    }
+
+    pub fn hit_test(&self, lx: f64, ly: f64) -> RadialHit {
+        self.radial.hit_test_local(lx as f32, ly as f32, false)
+    }
+}
+
+/// 渲染智能感应环状轮盘（带语义色扇区分级与自适应防溢出中心圆盘）
+#[allow(clippy::too_many_arguments)]
+pub fn draw_context_ring(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    layout: &ContextRingLayout,
+    model: &ContextRingModel,
+    hovered_idx: Option<usize>,
+    pressed_idx: Option<usize>,
+    flashing_idx: Option<usize>,
+    voice_active: bool,
+    palette: &ResolvedPalette,
+    font: &FontRenderer,
+) {
+    pixmap.fill(Color::TRANSPARENT);
+    let rlayout = &layout.radial;
+    let s = layout.scale;
+    let cx = rlayout.center_local_x * out_scale;
+    let cy = rlayout.center_local_y * out_scale;
+    let inner_r = rlayout.inner_r * out_scale;
+    let tint_col = resolve_context_tint_color(model.tint, palette);
+
+    let green = RgbaColor::new(52, 211, 153, 255);
+    let red = RgbaColor::new(248, 113, 113, 255);
+    let amber = RgbaColor::new(251, 191, 36, 255);
+
+    for (idx, item) in model.items.iter().enumerate() {
+        let is_voice = matches!(item.action.as_str(), "voice" | "voice_input");
+        let is_pressed = pressed_idx == Some(idx)
+            || flashing_idx == Some(idx)
+            || (is_voice && voice_active);
+        let is_hovered = hovered_idx == Some(idx);
+        let is_lit = is_pressed || is_hovered;
+
+        let outer_r = if is_lit {
+            (rlayout.outer_r + 7.5) * out_scale
+        } else {
+            rlayout.outer_r * out_scale
+        };
+        let (a0, a1) = rlayout.sector_angles(idx);
+
+        if let Some(path) =
+            build_annular_sector_path(cx, cy, inner_r + 3.2 * out_scale, outer_r, a0, a1)
+        {
+            let (base_fill, stroke_col, sw_px) = if is_lit {
+                let hi = match item.style {
+                    CapsuleActionStyle::Danger => red.with_alpha(238),
+                    CapsuleActionStyle::Success | CapsuleActionStyle::ActiveToggle => {
+                        green.with_alpha(238)
+                    }
+                    CapsuleActionStyle::Warning => amber.with_alpha(242),
+                    _ => tint_col.with_alpha(238),
+                };
+                (hi, palette.fg.with_alpha(255), 2.2 * out_scale)
+            } else {
+                match item.style {
+                    CapsuleActionStyle::ActiveToggle => (
+                        palette.bg.with_alpha(236),
+                        green.with_alpha(235),
+                        2.0 * out_scale,
+                    ),
+                    CapsuleActionStyle::Danger => (
+                        palette.bg.with_alpha(234),
+                        red.with_alpha(175),
+                        1.55 * out_scale,
+                    ),
+                    CapsuleActionStyle::Warning => (
+                        palette.bg.with_alpha(236),
+                        amber.with_alpha(210),
+                        1.75 * out_scale,
+                    ),
+                    CapsuleActionStyle::Success => (
+                        palette.bg.with_alpha(234),
+                        green.with_alpha(185),
+                        1.6 * out_scale,
+                    ),
+                    CapsuleActionStyle::Primary => (
+                        palette.bg.with_alpha(236),
+                        tint_col.with_alpha(205),
+                        1.65 * out_scale,
+                    ),
+                    CapsuleActionStyle::Accent => (
+                        palette.bg.with_alpha(234),
+                        palette.accent.with_alpha(165),
+                        1.45 * out_scale,
+                    ),
+                    CapsuleActionStyle::Subtle => (
+                        palette.bg.with_alpha(226),
+                        palette.fg.with_alpha(85),
+                        1.2 * out_scale,
+                    ),
+                    CapsuleActionStyle::Normal => (
+                        palette.bg.with_alpha(232),
+                        tint_col.with_alpha(125),
+                        1.35 * out_scale,
+                    ),
+                }
+            };
+
+            let mut paint = Paint::default();
+            paint.set_color(to_skia_color(base_fill));
+            paint.anti_alias = true;
+            pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+
+            // 未按下但自带强语义色彩的扇区叠加一层柔和色泽，触屏余光一眼定位「删除/多选/最大化」
+            if !is_lit {
+                let overlay = match item.style {
+                    CapsuleActionStyle::ActiveToggle => Some(green.with_alpha(58)),
+                    CapsuleActionStyle::Danger => Some(red.with_alpha(34)),
+                    CapsuleActionStyle::Warning => Some(amber.with_alpha(44)),
+                    CapsuleActionStyle::Success => Some(green.with_alpha(36)),
+                    CapsuleActionStyle::Primary => Some(tint_col.with_alpha(32)),
+                    _ => None,
+                };
+                if let Some(ov) = overlay {
+                    let mut opaint = Paint::default();
+                    opaint.set_color(to_skia_color(ov));
+                    opaint.anti_alias = true;
+                    pixmap.fill_path(&path, &opaint, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+
+            let mut spaint = Paint::default();
+            spaint.set_color(to_skia_color(stroke_col));
+            spaint.anti_alias = true;
+            let stroke = Stroke {
+                width: sw_px,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&path, &spaint, &stroke, Transform::identity(), None);
+        }
+
+        let slice_span = (a1 - a0).abs();
+        let mid_a = (a0 + a1) * 0.5;
+        let label_ratio = if slice_span < 0.36 {
+            if idx % 2 == 0 { 0.48 } else { 0.67 }
+        } else {
+            0.55
+        };
+        let label_r = inner_r + (outer_r - inner_r) * label_ratio;
+        let lx = cx + label_r * mid_a.cos();
+        let ly = cy + label_r * mid_a.sin();
+        let text_col = if is_lit {
+            palette.bg.with_alpha(255)
+        } else {
+            match item.style {
+                CapsuleActionStyle::ActiveToggle => green.with_alpha(255),
+                CapsuleActionStyle::Warning => amber.with_alpha(255),
+                _ => palette.fg.with_alpha(250),
+            }
+        };
+        let base_font = if slice_span < 0.36 { 11.2 } else { 12.8 };
+        let font_px = if is_lit {
+            (base_font + 1.2) * s * out_scale
+        } else {
+            base_font * s * out_scale
+        };
+        let chord_w = (2.0 * label_r * (slice_span * 0.46).sin()).abs();
+        let radial_band = (outer_r - inner_r) * 0.88;
+        let max_label_w = chord_w.max(radial_band * 0.72).min(radial_band * 1.18);
+
+        font.draw_text_fitted(
+            &mut pixmap.as_mut(),
+            &item.label,
+            lx,
+            ly,
+            font_px,
+            max_label_w,
+            text_col,
+        );
+    }
+
+    // 中心圆盘：展示当前感应类型图标与短标签（悬停/按住扇区时展示动作名，严格限制宽度不溢出圆环）
+    let hub_r = (inner_r - 2.0 * out_scale).max(16.0 * out_scale);
+    fill_circle(pixmap, cx, cy, hub_r, palette.bg.with_alpha(246));
+    stroke_circle(
+        pixmap,
+        cx,
+        cy,
+        hub_r,
+        2.1 * out_scale,
+        tint_col.with_alpha(225),
+    );
+
+    let active_idx = pressed_idx.or(hovered_idx);
+    if let Some(act_label) = active_idx.and_then(|i| model.items.get(i)).map(|it| it.label.as_str())
+    {
+        font.draw_text_fitted(
+            &mut pixmap.as_mut(),
+            act_label,
+            cx,
+            cy,
+            12.2 * s * out_scale,
+            hub_r * 1.66,
+            tint_col,
+        );
+    } else {
+        let icon_str = model.center_icon.to_string();
+        font.draw_centered_text(
+            &mut pixmap.as_mut(),
+            &icon_str,
+            cx,
+            cy - hub_r * 0.24,
+            15.0 * s * out_scale,
+            tint_col.with_alpha(248),
+        );
+        font.draw_text_fitted(
+            &mut pixmap.as_mut(),
+            &model.tag,
+            cx,
+            cy + hub_r * 0.34,
+            10.6 * s * out_scale,
+            hub_r * 1.62,
+            palette.fg.with_alpha(232),
+        );
     }
 }
 
@@ -1026,17 +1754,21 @@ pub fn draw_radial_menu(
         } else {
             item.label.clone()
         };
-        font.draw_centered_text(
+        let chord_w = (2.0 * label_r * (slice_span * 0.46).sin()).abs();
+        let radial_band = (outer_r - inner_r) * 0.90;
+        let max_sector_w = chord_w.max(radial_band * 0.72).min(radial_band * 1.18);
+        font.draw_text_fitted(
             &mut pixmap.as_mut(),
             &display_label,
             lx,
             ly,
             font_px,
+            max_sector_w,
             text_col,
         );
     }
 
-    // 中心圆盘（显示当前选中项或关闭提示）
+    // 中心圆盘（显示当前选中项或关闭提示，自动缩放防止长文字溢出内环）
     let hub_r = inner_r - 2.0 * scale;
     fill_circle(pixmap, cx, cy, hub_r, palette.bg.with_alpha(242));
     stroke_circle(
@@ -1060,12 +1792,13 @@ pub fn draw_radial_menu(
     } else {
         palette.fg.with_alpha(210)
     };
-    font.draw_centered_text(
+    font.draw_text_fitted(
         &mut pixmap.as_mut(),
         center_text,
         cx,
         cy,
         12.5 * scale,
+        hub_r * 1.66,
         hub_text_col,
     );
 }
@@ -3456,40 +4189,193 @@ fn draw_style_chip(
     );
 }
 
-pub const SETTINGS_BASE_W: f64 = 536.0;
-pub const SETTINGS_BASE_H: f64 = 356.0;
+// ============================================================================
+// 统一可扩展设置中心（左侧分类与可滚动场景导航 + 右侧通用设置 / 场景扇区与动作库编辑器）
+// ============================================================================
+
+pub const SETTINGS_BASE_W: f64 = 768.0;
+pub const SETTINGS_BASE_H: f64 = 540.0;
+pub const SETTINGS_NAV_VISIBLE_ROWS: usize = 10;
+pub const SETTINGS_ACTIVE_VISIBLE_ROWS: usize = 7;
+pub const SETTINGS_LIB_VISIBLE_ROWS: usize = 7;
+
+pub const SETTINGS_ACTION_TEMPLATES: [(&str, &str, bool); 8] = [
+    ("快捷键", "key:CMD+", true),
+    ("外部命令", "exec:open -a ", true),
+    ("发文本↵", "submit:", true),
+    ("填草稿", "draft:", true),
+    ("隐藏文件", "key:SHIFT+CMD+.", false),
+    ("开终端", "ctx:open_terminal", false),
+    ("拷贝路径", "ctx:copy_path", false),
+    ("按住语音", "voice", false),
+];
+
+pub const SETTINGS_ITEM_STYLES: [(&str, &str); 6] = [
+    ("normal", "普通"),
+    ("primary", "主要"),
+    ("accent", "强调"),
+    ("success", "成功"),
+    ("warning", "警告"),
+    ("danger", "危险"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsNavTarget {
+    General,
+    BuiltinScene(usize),
+    AppScene(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsRightTab {
+    Library,
+    Editor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsEditField {
+    ItemLabel,
+    ItemAction,
+    AppSceneName,
+    AppSceneMatch,
+}
 
 #[derive(Debug, Clone)]
-pub struct SettingsUiLayout {
-    pub scale: f64,
-    pub width: f64,
-    pub height: f64,
-    pub header_h: f64,
-    pub close_btn: (f64, f64, f64, f64),
-    pub toggle_mouse: (f64, f64, f64, f64),
-    pub toggle_kb: (f64, f64, f64, f64),
-    pub toggle_agent: (f64, f64, f64, f64),
-    pub retile_btn: (f64, f64, f64, f64),
-    pub restore_on: (f64, f64, f64, f64),
-    pub restore_off: (f64, f64, f64, f64),
-    pub tap_last: (f64, f64, f64, f64),
-    pub tap_cycle: (f64, f64, f64, f64),
-    pub agent_config_btn: (f64, f64, f64, f64),
-    pub quit_btn: (f64, f64, f64, f64),
-    pub label_x: f64,
-    pub label_w: f64,
-    pub row1_y: f64,
-    pub row2_y: f64,
-    pub row3_y: f64,
-    pub row4_y: f64,
-    pub row5_y: f64,
-    pub note_y: f64,
+pub struct SettingsCenterViewState {
+    pub nav: SettingsNavTarget,
+    pub nav_scroll: usize,
+    pub active_scroll: usize,
+    pub lib_scroll: usize,
+    pub selected_item_idx: usize,
+    pub right_tab: SettingsRightTab,
+    pub editing: Option<(SettingsEditField, String)>,
+}
+
+impl Default for SettingsCenterViewState {
+    fn default() -> Self {
+        Self {
+            nav: SettingsNavTarget::General,
+            nav_scroll: 0,
+            active_scroll: 0,
+            lib_scroll: 0,
+            selected_item_idx: 0,
+            right_tab: SettingsRightTab::Library,
+            editing: None,
+        }
+    }
+}
+
+impl SettingsCenterViewState {
+    pub fn clamp_for_config(&mut self, cfg: &SmartContextConfig) {
+        if let SettingsNavTarget::AppScene(idx) = self.nav {
+            if cfg.app_scenes.is_empty() {
+                self.nav = SettingsNavTarget::BuiltinScene(0);
+            } else if idx >= cfg.app_scenes.len() {
+                self.nav = SettingsNavTarget::AppScene(cfg.app_scenes.len() - 1);
+            }
+        } else if let SettingsNavTarget::BuiltinScene(idx) = self.nav {
+            if idx >= ALL_CONTEXT_SCENES.len() {
+                self.nav = SettingsNavTarget::BuiltinScene(0);
+            }
+        }
+
+        let total_scenes = ALL_CONTEXT_SCENES.len() + cfg.app_scenes.len();
+        let max_nav_scroll = total_scenes.saturating_sub(SETTINGS_NAV_VISIBLE_ROWS);
+        self.nav_scroll = self.nav_scroll.min(max_nav_scroll);
+
+        let active_len = settings_active_items_for_nav(cfg, self.nav).len();
+        if active_len == 0 {
+            self.selected_item_idx = 0;
+            self.active_scroll = 0;
+        } else {
+            self.selected_item_idx = self.selected_item_idx.min(active_len - 1);
+            let max_act = active_len.saturating_sub(SETTINGS_ACTIVE_VISIBLE_ROWS);
+            self.active_scroll = self.active_scroll.min(max_act);
+        }
+
+        let lib_len = settings_library_for_nav(self.nav).len();
+        let max_lib = lib_len.saturating_sub(SETTINGS_LIB_VISIBLE_ROWS);
+        self.lib_scroll = self.lib_scroll.min(max_lib);
+    }
+
+    pub fn ensure_nav_visible(&mut self, cfg: &SmartContextConfig) {
+        let idx = match self.nav {
+            SettingsNavTarget::General => return,
+            SettingsNavTarget::BuiltinScene(i) => i.min(ALL_CONTEXT_SCENES.len() - 1),
+            SettingsNavTarget::AppScene(i) => ALL_CONTEXT_SCENES.len() + i,
+        };
+        if idx < self.nav_scroll {
+            self.nav_scroll = idx;
+        } else if idx >= self.nav_scroll + SETTINGS_NAV_VISIBLE_ROWS {
+            self.nav_scroll = idx + 1 - SETTINGS_NAV_VISIBLE_ROWS;
+        }
+        self.clamp_for_config(cfg);
+    }
+
+    pub fn ensure_selected_active_visible(&mut self, cfg: &SmartContextConfig) {
+        let active_len = settings_active_items_for_nav(cfg, self.nav).len();
+        if active_len == 0 {
+            self.active_scroll = 0;
+            return;
+        }
+        let idx = self.selected_item_idx.min(active_len - 1);
+        if idx < self.active_scroll {
+            self.active_scroll = idx;
+        } else if idx >= self.active_scroll + SETTINGS_ACTIVE_VISIBLE_ROWS {
+            self.active_scroll = idx + 1 - SETTINGS_ACTIVE_VISIBLE_ROWS;
+        }
+        self.clamp_for_config(cfg);
+    }
+}
+
+pub fn settings_active_items_for_nav(
+    cfg: &SmartContextConfig,
+    nav: SettingsNavTarget,
+) -> Vec<ContextActionItemConfig> {
+    match nav {
+        SettingsNavTarget::General => Vec::new(),
+        SettingsNavTarget::BuiltinScene(idx) => {
+            let sc = ALL_CONTEXT_SCENES[idx.min(ALL_CONTEXT_SCENES.len() - 1)];
+            resolved_builtin_scene_items(cfg, sc)
+        }
+        SettingsNavTarget::AppScene(idx) => cfg
+            .app_scenes
+            .get(idx)
+            .map(|s| s.items.clone())
+            .unwrap_or_default(),
+    }
+}
+
+pub fn settings_library_for_nav(nav: SettingsNavTarget) -> Vec<ActionCandidate> {
+    match nav {
+        SettingsNavTarget::General => Vec::new(),
+        SettingsNavTarget::BuiltinScene(idx) => {
+            let sc = ALL_CONTEXT_SCENES[idx.min(ALL_CONTEXT_SCENES.len() - 1)];
+            library_candidates_for_builtin_scene(sc)
+        }
+        SettingsNavTarget::AppScene(_) => library_candidates_for_app_scene(),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SettingsActiveSectorSlot {
+    pub item_idx: usize,
+    pub row_rect: (f64, f64, f64, f64),
+    pub up_rect: (f64, f64, f64, f64),
+    pub down_rect: (f64, f64, f64, f64),
+    pub remove_rect: (f64, f64, f64, f64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsHit {
     HeaderDrag,
     CloseBtn,
+    // 左侧导航与可滚动场景列表
+    SelectNav(SettingsNavTarget),
+    NavScrollPrev,
+    NavScrollNext,
+    AddAppScene,
+    // 通用与面板设置页
     ToggleMousePanel,
     ToggleKeyboardPanel,
     ToggleAgentPanel,
@@ -3498,71 +4384,495 @@ pub enum SettingsHit {
     RestoreOff,
     TapLast,
     TapCycle,
+    ToggleSmartContext,
+    SmartContextPosBall,
+    SmartContextPosCursor,
+    ContextScaleOut,
+    ContextScaleReset,
+    ContextScaleIn,
     OpenAgentConfig,
+    ResetAllPositions,
     QuitApp,
+    // 场景顶栏与自定义 App 场景属性
+    ToggleSceneEnabled,
+    ResetCurrentScene,
+    DeleteAppScene,
+    BindFrontmostApp,
+    EditField(SettingsEditField),
+    PasteField(SettingsEditField),
+    // 中栏：已启用轮盘扇区列表
+    ActiveScrollPrev,
+    ActiveScrollNext,
+    SelectActiveItem(usize),
+    MoveActivePrev(usize),
+    MoveActiveNext(usize),
+    RemoveActiveItem(usize),
+    AddCustomItem,
+    // 右栏：动作库 / 选中扇区编辑器
+    SwitchRightTab(SettingsRightTab),
+    LibScrollPrev,
+    LibScrollNext,
+    AddLibraryCandidate(usize),
+    ApplyActionTemplate(usize),
+    SetItemStyle(usize),
+    FinishFieldEdit,
+    ClearEditingField,
     Background,
 }
 
+#[derive(Debug, Clone)]
+pub struct SettingsUiLayout {
+    pub scale: f64,
+    pub width: f64,
+    pub height: f64,
+    pub header_h: f64,
+    pub close_btn: (f64, f64, f64, f64),
+    // 左侧导航几何
+    pub sidebar_rect: (f64, f64, f64, f64),
+    pub nav_general_btn: (f64, f64, f64, f64),
+    pub nav_section_y: f64,
+    pub nav_scroll_prev: (f64, f64, f64, f64),
+    pub nav_scroll_next: (f64, f64, f64, f64),
+    pub nav_scene_rows: Vec<(SettingsNavTarget, (f64, f64, f64, f64))>,
+    pub add_app_scene_btn: (f64, f64, f64, f64),
+    // 右侧主区域分割坐标（供滚轮按列精准滚动）
+    pub right_pane_x: f64,
+    pub right_pane_w: f64,
+    pub detail_col_x: f64,
+    // 通用与面板设置控件（General 视图）
+    pub toggle_mouse: (f64, f64, f64, f64),
+    pub toggle_kb: (f64, f64, f64, f64),
+    pub toggle_agent: (f64, f64, f64, f64),
+    pub retile_btn: (f64, f64, f64, f64),
+    pub restore_on: (f64, f64, f64, f64),
+    pub restore_off: (f64, f64, f64, f64),
+    pub tap_last: (f64, f64, f64, f64),
+    pub tap_cycle: (f64, f64, f64, f64),
+    pub smart_ctx_toggle: (f64, f64, f64, f64),
+    pub smart_ctx_pos_ball: (f64, f64, f64, f64),
+    pub smart_ctx_pos_cursor: (f64, f64, f64, f64),
+    pub ctx_scale_out: (f64, f64, f64, f64),
+    pub ctx_scale_reset: (f64, f64, f64, f64),
+    pub ctx_scale_in: (f64, f64, f64, f64),
+    pub agent_config_btn: (f64, f64, f64, f64),
+    pub reset_pos_btn: (f64, f64, f64, f64),
+    pub quit_btn: (f64, f64, f64, f64),
+    pub gen_label_x: f64,
+    pub gen_label_w: f64,
+    pub gen_rows_y: [f64; 7],
+    pub gen_note_y: f64,
+    // 场景配置页几何（BuiltinScene / AppScene 视图）
+    pub scene_header_rect: (f64, f64, f64, f64),
+    pub scene_enable_btn: (f64, f64, f64, f64),
+    pub scene_reset_or_del_btn: (f64, f64, f64, f64),
+    pub app_name_field: (f64, f64, f64, f64),
+    pub app_name_paste: (f64, f64, f64, f64),
+    pub app_match_field: (f64, f64, f64, f64),
+    pub app_match_paste: (f64, f64, f64, f64),
+    pub app_bind_front_btn: (f64, f64, f64, f64),
+    pub active_col_rect: (f64, f64, f64, f64),
+    pub active_scroll_prev: (f64, f64, f64, f64),
+    pub active_scroll_next: (f64, f64, f64, f64),
+    pub active_slots: Vec<SettingsActiveSectorSlot>,
+    pub add_custom_item_btn: (f64, f64, f64, f64),
+    pub detail_col_rect: (f64, f64, f64, f64),
+    pub tab_library_btn: (f64, f64, f64, f64),
+    pub tab_editor_btn: (f64, f64, f64, f64),
+    pub lib_scroll_prev: (f64, f64, f64, f64),
+    pub lib_scroll_next: (f64, f64, f64, f64),
+    pub lib_rows: Vec<(usize, (f64, f64, f64, f64))>,
+    pub item_label_field: (f64, f64, f64, f64),
+    pub item_label_paste: (f64, f64, f64, f64),
+    pub item_action_field: (f64, f64, f64, f64),
+    pub item_action_paste: (f64, f64, f64, f64),
+    pub template_btns: [(f64, f64, f64, f64); 8],
+    pub style_btns: [(f64, f64, f64, f64); 6],
+    pub editor_finish_btn: (f64, f64, f64, f64),
+    pub editor_clear_btn: (f64, f64, f64, f64),
+    pub editor_delete_btn: (f64, f64, f64, f64),
+}
+
 impl SettingsUiLayout {
-    pub fn compute(screen_w: u32, screen_h: u32) -> Self {
-        let scale = ((screen_w as f64 - 20.0) / SETTINGS_BASE_W)
-            .min((screen_h as f64 - 20.0) / SETTINGS_BASE_H)
+    pub fn compute(
+        screen_w: u32,
+        screen_h: u32,
+        cfg: &SmartContextConfig,
+        view: &SettingsCenterViewState,
+    ) -> Self {
+        let s = ((screen_w as f64 - 24.0) / SETTINGS_BASE_W)
+            .min((screen_h as f64 - 32.0) / SETTINGS_BASE_H)
             .min(1.0)
-            .max(0.55);
-        let s = scale;
-        let width = (SETTINGS_BASE_W * s).round().max(300.0);
-        let height = (SETTINGS_BASE_H * s).round().max(200.0);
+            .max(0.56);
+        let width = (SETTINGS_BASE_W * s).round().max(420.0);
+        let height = (SETTINGS_BASE_H * s).round().max(300.0);
         let header_h = (40.0 * s).round().max(26.0);
-        let pad = (16.0 * s).round().max(8.0);
-        let right = width - pad;
+        let pad = (12.0 * s).round().max(7.0);
 
         let close_w = (34.0 * s).round().max(20.0);
         let close_btn = (
             width - (10.0 * s).max(5.0) - close_w,
-            (3.0 * s).max(2.0),
+            (4.0 * s).max(2.0),
             close_w,
-            (header_h - (6.0 * s).max(4.0)).max(14.0),
+            (header_h - (8.0 * s).max(4.0)).max(14.0),
         );
 
+        // 1. 左侧分类与可滚动场景栏
+        let sidebar_w = (196.0 * s).round().max(115.0);
+        let body_y = header_h + (6.0 * s).max(3.0);
+        let body_h = (height - body_y - pad).max(180.0);
+        let sidebar_rect = (pad, body_y, sidebar_w, body_h);
+        let sb_inner_x = pad + (6.0 * s).max(3.5);
+        let sb_inner_w = (sidebar_w - (12.0 * s).max(7.0)).max(80.0);
+
+        let nav_general_btn = (
+            sb_inner_x,
+            body_y + (6.0 * s).max(3.5),
+            sb_inner_w,
+            (33.0 * s).max(20.0),
+        );
+        let nav_section_y = nav_general_btn.1 + nav_general_btn.3 + (7.0 * s).max(4.0);
+        let nav_step_w = (22.0 * s).max(14.0);
+        let nav_step_h = (19.0 * s).max(13.0);
+        let nav_scroll_next = (
+            sb_inner_x + sb_inner_w - nav_step_w,
+            nav_section_y,
+            nav_step_w,
+            nav_step_h,
+        );
+        let nav_scroll_prev = (
+            nav_scroll_next.0 - (3.0 * s).max(2.0) - nav_step_w,
+            nav_section_y,
+            nav_step_w,
+            nav_step_h,
+        );
+
+        let add_btn_h = (33.0 * s).max(20.0);
+        let add_app_scene_btn = (
+            sb_inner_x,
+            body_y + body_h - (6.0 * s).max(3.5) - add_btn_h,
+            sb_inner_w,
+            add_btn_h,
+        );
+
+        let nav_list_top = nav_section_y + nav_step_h + (5.0 * s).max(3.0);
+        let nav_list_bottom = add_app_scene_btn.1 - (6.0 * s).max(3.5);
+        let nav_gap = (3.0 * s).max(1.8);
+        let nav_row_h = ((nav_list_bottom
+            - nav_list_top
+            - nav_gap * (SETTINGS_NAV_VISIBLE_ROWS as f64 - 1.0))
+            / SETTINGS_NAV_VISIBLE_ROWS as f64)
+            .max(16.0);
+
+        let total_scenes = ALL_CONTEXT_SCENES.len() + cfg.app_scenes.len();
+        let mut nav_scene_rows = Vec::with_capacity(SETTINGS_NAV_VISIBLE_ROWS);
+        for r in 0..SETTINGS_NAV_VISIBLE_ROWS {
+            let g_idx = view.nav_scroll + r;
+            if g_idx >= total_scenes {
+                break;
+            }
+            let target = if g_idx < ALL_CONTEXT_SCENES.len() {
+                SettingsNavTarget::BuiltinScene(g_idx)
+            } else {
+                SettingsNavTarget::AppScene(g_idx - ALL_CONTEXT_SCENES.len())
+            };
+            let ry = nav_list_top + (r as f64) * (nav_row_h + nav_gap);
+            nav_scene_rows.push((target, (sb_inner_x, ry, sb_inner_w, nav_row_h)));
+        }
+
+        // 2. 右侧主区域几何
+        let right_pane_x = pad + sidebar_w + (10.0 * s).max(5.0);
+        let right_pane_w = (width - right_pane_x - pad).max(200.0);
+        let right_edge = right_pane_x + right_pane_w;
         let gap = (6.0 * s).max(3.5);
-        let row1_y = header_h + (10.0 * s).max(5.0);
-        let btn_h = (34.0 * s).max(22.0);
-        let w_retile = (52.0 * s).max(32.0);
-        let w_agent = (60.0 * s).max(36.0);
-        let w_kb = (54.0 * s).max(32.0);
-        let w_mouse = (60.0 * s).max(36.0);
-        let retile_btn = (right - w_retile, row1_y, w_retile, btn_h);
-        let toggle_agent = (retile_btn.0 - gap - w_agent, row1_y, w_agent, btn_h);
-        let toggle_kb = (toggle_agent.0 - gap - w_kb, row1_y, w_kb, btn_h);
-        let toggle_mouse = (toggle_kb.0 - gap - w_mouse, row1_y, w_mouse, btn_h);
+        let gap_std = (8.0 * s).max(4.5);
 
-        let gap_std = (8.0 * s).max(4.0);
-        let row2_y = row1_y + (58.0 * s).max(36.0);
-        let w72 = (72.0 * s).max(42.0);
-        let restore_off = (right - w72, row2_y, w72, btn_h);
-        let restore_on = (restore_off.0 - gap_std - w72, row2_y, w72, btn_h);
+        // 2A. 通用与面板设置（7 行）
+        let gen_btn_h = (33.0 * s).max(20.0);
+        let gen_step = (60.0 * s).max(34.0);
+        let mut gen_rows_y = [0.0; 7];
+        for (i, slot) in gen_rows_y.iter_mut().enumerate() {
+            *slot = body_y + (8.0 * s).max(4.0) + (i as f64) * gen_step;
+        }
+        let gen_right = right_edge - (10.0 * s).max(5.0);
 
-        let row3_y = row2_y + (58.0 * s).max(36.0);
-        let w100 = (100.0 * s).max(58.0);
-        let tap_cycle = (right - w100, row3_y, w100, btn_h);
-        let tap_last = (tap_cycle.0 - gap_std - w100, row3_y, w100, btn_h);
+        let w_retile = (54.0 * s).max(32.0);
+        let w_agent = (62.0 * s).max(36.0);
+        let w_kb = (56.0 * s).max(32.0);
+        let w_mouse = (62.0 * s).max(36.0);
+        let retile_btn = (gen_right - w_retile, gen_rows_y[0], w_retile, gen_btn_h);
+        let toggle_agent = (retile_btn.0 - gap - w_agent, gen_rows_y[0], w_agent, gen_btn_h);
+        let toggle_kb = (toggle_agent.0 - gap - w_kb, gen_rows_y[0], w_kb, gen_btn_h);
+        let toggle_mouse = (toggle_kb.0 - gap - w_mouse, gen_rows_y[0], w_mouse, gen_btn_h);
 
-        let row4_y = row3_y + (58.0 * s).max(36.0);
-        let w130 = (130.0 * s).max(74.0);
-        let agent_config_btn = (right - w130, row4_y, w130, btn_h);
+        let w72 = (74.0 * s).max(42.0);
+        let restore_off = (gen_right - w72, gen_rows_y[1], w72, gen_btn_h);
+        let restore_on = (restore_off.0 - gap_std - w72, gen_rows_y[1], w72, gen_btn_h);
 
-        let row5_y = row4_y + (58.0 * s).max(36.0);
-        let quit_btn = (right - w130, row5_y, w130, btn_h);
+        let w98 = (98.0 * s).max(56.0);
+        let tap_cycle = (gen_right - w98, gen_rows_y[2], w98, gen_btn_h);
+        let tap_last = (tap_cycle.0 - gap_std - w98, gen_rows_y[2], w98, gen_btn_h);
 
-        let label_left = pad;
-        let leftmost_btn_x = toggle_mouse
+        let w_pos = (68.0 * s).max(40.0);
+        let w_sw = (66.0 * s).max(40.0);
+        let smart_ctx_pos_cursor = (gen_right - w_pos, gen_rows_y[3], w_pos, gen_btn_h);
+        let smart_ctx_pos_ball = (
+            smart_ctx_pos_cursor.0 - gap - w_pos,
+            gen_rows_y[3],
+            w_pos,
+            gen_btn_h,
+        );
+        let smart_ctx_toggle = (
+            smart_ctx_pos_ball.0 - gap - w_sw,
+            gen_rows_y[3],
+            w_sw,
+            gen_btn_h,
+        );
+
+        let w_step = (44.0 * s).max(26.0);
+        let w_pct = (68.0 * s).max(40.0);
+        let ctx_scale_in = (gen_right - w_step, gen_rows_y[4], w_step, gen_btn_h);
+        let ctx_scale_reset = (ctx_scale_in.0 - gap - w_pct, gen_rows_y[4], w_pct, gen_btn_h);
+        let ctx_scale_out = (
+            ctx_scale_reset.0 - gap - w_step,
+            gen_rows_y[4],
+            w_step,
+            gen_btn_h,
+        );
+
+        let w158 = (158.0 * s).max(92.0);
+        let agent_config_btn = (gen_right - w158, gen_rows_y[5], w158, gen_btn_h);
+
+        let w106 = (106.0 * s).max(62.0);
+        let quit_btn = (gen_right - w106, gen_rows_y[6], w106, gen_btn_h);
+        let reset_pos_btn = (quit_btn.0 - gap_std - w106, gen_rows_y[6], w106, gen_btn_h);
+
+        let gen_label_x = right_pane_x + (12.0 * s).max(6.0);
+        let min_ctrl_x = toggle_mouse
             .0
             .min(restore_on.0)
             .min(tap_last.0)
+            .min(smart_ctx_toggle.0)
+            .min(ctx_scale_out.0)
             .min(agent_config_btn.0)
-            .min(quit_btn.0);
-        let label_w = (leftmost_btn_x - pad - (10.0 * s)).max(60.0);
-        let note_y = row5_y + btn_h + (18.0 * s).max(10.0);
+            .min(reset_pos_btn.0);
+        let gen_label_w = (min_ctrl_x - gen_label_x - (10.0 * s)).max(60.0);
+        let gen_note_y = body_y + body_h - (12.0 * s).max(7.0);
+
+        // 2B. 场景详情页（BuiltinScene / AppScene）
+        let is_app_scene = matches!(view.nav, SettingsNavTarget::AppScene(_));
+        let scene_hdr_h = if is_app_scene {
+            (72.0 * s).max(46.0)
+        } else {
+            (56.0 * s).max(36.0)
+        };
+        let scene_header_rect = (right_pane_x, body_y, right_pane_w, scene_hdr_h);
+
+        let hdr_pad = (8.0 * s).max(4.5);
+        let (
+            scene_enable_btn,
+            scene_reset_or_del_btn,
+            app_name_field,
+            app_name_paste,
+            app_match_field,
+            app_match_paste,
+            app_bind_front_btn,
+        ) = if is_app_scene {
+            let r1_y = body_y + (6.0 * s).max(3.5);
+            let r1_h = (27.0 * s).max(17.0);
+            let paste_w = (32.0 * s).max(20.0);
+            let bind_w = (76.0 * s).max(46.0);
+            let name_w = (124.0 * s).max(72.0);
+
+            let name_f = (right_pane_x + hdr_pad, r1_y, name_w, r1_h);
+            let name_p = (name_f.0 + name_w + (3.0 * s), r1_y, paste_w, r1_h);
+            let bind_b = (right_edge - hdr_pad - bind_w, r1_y, bind_w, r1_h);
+            let match_p = (bind_b.0 - (5.0 * s) - paste_w, r1_y, paste_w, r1_h);
+            let match_x = name_p.0 + paste_w + (6.0 * s);
+            let match_w = (match_p.0 - (3.0 * s) - match_x).max(60.0);
+            let match_f = (match_x, r1_y, match_w, r1_h);
+
+            let r2_y = r1_y + r1_h + (6.0 * s).max(3.5);
+            let r2_h = (25.0 * s).max(16.0);
+            let act_w = (82.0 * s).max(48.0);
+            let del_b = (right_edge - hdr_pad - act_w, r2_y, act_w, r2_h);
+            let en_b = (del_b.0 - gap - act_w, r2_y, act_w, r2_h);
+            (en_b, del_b, name_f, name_p, match_f, match_p, bind_b)
+        } else {
+            let bh = (32.0 * s).max(20.0);
+            let by = body_y + (scene_hdr_h - bh) * 0.5;
+            let bw = (84.0 * s).max(50.0);
+            let rst_b = (right_edge - hdr_pad - bw, by, bw, bh);
+            let en_b = (rst_b.0 - gap - bw, by, bw, bh);
+            let zero = (0.0, 0.0, 0.0, 0.0);
+            (en_b, rst_b, zero, zero, zero, zero, zero)
+        };
+
+        let cols_y = body_y + scene_hdr_h + (8.0 * s).max(4.5);
+        let cols_h = (body_y + body_h - cols_y).max(140.0);
+        let col_gap = (8.0 * s).max(4.5);
+        let active_col_w = ((right_pane_w - col_gap) * 0.475).round().max(95.0);
+        let active_col_rect = (right_pane_x, cols_y, active_col_w, cols_h);
+        let detail_col_x = right_pane_x + active_col_w + col_gap;
+        let detail_col_w = (right_edge - detail_col_x).max(100.0);
+        let detail_col_rect = (detail_col_x, cols_y, detail_col_w, cols_h);
+
+        // 中栏：已启用轮盘扇区列表
+        let ac_pad = (6.0 * s).max(3.5);
+        let ac_ix = right_pane_x + ac_pad;
+        let ac_iw = (active_col_w - ac_pad * 2.0).max(70.0);
+        let ac_hdr_y = cols_y + (6.0 * s).max(3.5);
+        let step_bw = (24.0 * s).max(15.0);
+        let step_bh = (21.0 * s).max(14.0);
+        let active_scroll_next = (ac_ix + ac_iw - step_bw, ac_hdr_y, step_bw, step_bh);
+        let active_scroll_prev = (
+            active_scroll_next.0 - (3.0 * s).max(2.0) - step_bw,
+            ac_hdr_y,
+            step_bw,
+            step_bh,
+        );
+
+        let add_custom_h = (32.0 * s).max(20.0);
+        let add_custom_item_btn = (
+            ac_ix,
+            cols_y + cols_h - ac_pad - add_custom_h,
+            ac_iw,
+            add_custom_h,
+        );
+
+        let ac_list_top = ac_hdr_y + step_bh + (6.0 * s).max(3.5);
+        let ac_list_bot = add_custom_item_btn.1 - (6.0 * s).max(3.5);
+        let ac_row_gap = (3.5 * s).max(2.0);
+        let ac_row_h = ((ac_list_bot
+            - ac_list_top
+            - ac_row_gap * (SETTINGS_ACTIVE_VISIBLE_ROWS as f64 - 1.0))
+            / SETTINGS_ACTIVE_VISIBLE_ROWS as f64)
+            .max(18.0);
+
+        let active_items = settings_active_items_for_nav(cfg, view.nav);
+        let mut active_slots = Vec::with_capacity(SETTINGS_ACTIVE_VISIBLE_ROWS);
+        let mini_w = (22.0 * s).max(14.0);
+        let mini_gap = (2.5 * s).max(1.5);
+        for r in 0..SETTINGS_ACTIVE_VISIBLE_ROWS {
+            let idx = view.active_scroll + r;
+            if idx >= active_items.len() {
+                break;
+            }
+            let ry = ac_list_top + (r as f64) * (ac_row_h + ac_row_gap);
+            let mini_h = (ac_row_h - (10.0 * s).max(4.0)).max(13.0);
+            let mini_y = ry + (ac_row_h - mini_h) * 0.5;
+            let rm_x = ac_ix + ac_iw - (5.0 * s).max(3.0) - mini_w;
+            let dn_x = rm_x - mini_gap - mini_w;
+            let up_x = dn_x - mini_gap - mini_w;
+            active_slots.push(SettingsActiveSectorSlot {
+                item_idx: idx,
+                row_rect: (ac_ix, ry, ac_iw, ac_row_h),
+                up_rect: (up_x, mini_y, mini_w, mini_h),
+                down_rect: (dn_x, mini_y, mini_w, mini_h),
+                remove_rect: (rm_x, mini_y, mini_w, mini_h),
+            });
+        }
+
+        // 右栏：动作库 / 扇区编辑器
+        let dc_pad = (6.0 * s).max(3.5);
+        let dc_ix = detail_col_x + dc_pad;
+        let dc_iw = (detail_col_w - dc_pad * 2.0).max(80.0);
+        let tab_y = cols_y + dc_pad;
+        let tab_h = (28.0 * s).max(18.0);
+        let tab_w = ((dc_iw - gap) * 0.5).max(36.0);
+        let tab_library_btn = (dc_ix, tab_y, tab_w, tab_h);
+        let tab_editor_btn = (dc_ix + tab_w + gap, tab_y, dc_iw - tab_w - gap, tab_h);
+
+        let lib_sub_y = tab_y + tab_h + (5.0 * s).max(3.0);
+        let lib_scroll_next = (dc_ix + dc_iw - step_bw, lib_sub_y, step_bw, step_bh);
+        let lib_scroll_prev = (
+            lib_scroll_next.0 - (3.0 * s).max(2.0) - step_bw,
+            lib_sub_y,
+            step_bw,
+            step_bh,
+        );
+
+        let lib_list_top = lib_sub_y + step_bh + (5.0 * s).max(3.0);
+        let lib_list_bot = cols_y + cols_h - dc_pad;
+        let lib_gap = (3.5 * s).max(2.0);
+        let lib_row_h = ((lib_list_bot
+            - lib_list_top
+            - lib_gap * (SETTINGS_LIB_VISIBLE_ROWS as f64 - 1.0))
+            / SETTINGS_LIB_VISIBLE_ROWS as f64)
+            .max(18.0);
+
+        let lib_items = settings_library_for_nav(view.nav);
+        let mut lib_rows = Vec::with_capacity(SETTINGS_LIB_VISIBLE_ROWS);
+        for r in 0..SETTINGS_LIB_VISIBLE_ROWS {
+            let c_idx = view.lib_scroll + r;
+            if c_idx >= lib_items.len() {
+                break;
+            }
+            let ry = lib_list_top + (r as f64) * (lib_row_h + lib_gap);
+            lib_rows.push((c_idx, (dc_ix, ry, dc_iw, lib_row_h)));
+        }
+
+        // 右栏编辑器字段与按钮
+        let ed_top = tab_y + tab_h + (8.0 * s).max(4.5);
+        let ed_paste_w = (46.0 * s).max(28.0);
+        let ed_field_h = (30.0 * s).max(18.0);
+        let ed_field_w = (dc_iw - ed_paste_w - (4.0 * s)).max(50.0);
+
+        let f1_y = ed_top + (15.0 * s).max(9.0);
+        let item_label_field = (dc_ix, f1_y, ed_field_w, ed_field_h);
+        let item_label_paste = (
+            dc_ix + ed_field_w + (4.0 * s),
+            f1_y,
+            ed_paste_w,
+            ed_field_h,
+        );
+
+        let f2_y = f1_y + ed_field_h + (20.0 * s).max(12.0);
+        let item_action_field = (dc_ix, f2_y, ed_field_w, ed_field_h);
+        let item_action_paste = (
+            dc_ix + ed_field_w + (4.0 * s),
+            f2_y,
+            ed_paste_w,
+            ed_field_h,
+        );
+
+        let tpl_top = f2_y + ed_field_h + (19.0 * s).max(11.0);
+        let tpl_gap = (4.0 * s).max(2.2);
+        let tpl_w = ((dc_iw - tpl_gap * 3.0) / 4.0).max(18.0);
+        let tpl_h = (25.0 * s).max(15.0);
+        let mut template_btns = [(0.0, 0.0, 0.0, 0.0); 8];
+        for (i, slot) in template_btns.iter_mut().enumerate() {
+            let col = (i % 4) as f64;
+            let row = (i / 4) as f64;
+            *slot = (
+                dc_ix + col * (tpl_w + tpl_gap),
+                tpl_top + row * (tpl_h + tpl_gap),
+                tpl_w,
+                tpl_h,
+            );
+        }
+
+        let sty_top = tpl_top + tpl_h * 2.0 + tpl_gap + (19.0 * s).max(11.0);
+        let sty_w = ((dc_iw - tpl_gap * 2.0) / 3.0).max(24.0);
+        let sty_h = (25.0 * s).max(15.0);
+        let mut style_btns = [(0.0, 0.0, 0.0, 0.0); 6];
+        for (i, slot) in style_btns.iter_mut().enumerate() {
+            let col = (i % 3) as f64;
+            let row = (i / 3) as f64;
+            *slot = (
+                dc_ix + col * (sty_w + tpl_gap),
+                sty_top + row * (sty_h + tpl_gap),
+                sty_w,
+                sty_h,
+            );
+        }
+
+        let ed_bot_h = (31.0 * s).max(19.0);
+        let ed_bot_y = cols_y + cols_h - dc_pad - ed_bot_h;
+        let clr_w = (82.0 * s).max(48.0);
+        let fin_w = (dc_iw - clr_w - gap).max(50.0);
+        let editor_finish_btn = (dc_ix, ed_bot_y, fin_w, ed_bot_h);
+        let editor_clear_btn = (dc_ix + fin_w + gap, ed_bot_y, clr_w, ed_bot_h);
+        let editor_delete_btn = (dc_ix, ed_bot_y, dc_iw, ed_bot_h);
 
         Self {
             scale: s,
@@ -3570,6 +4880,16 @@ impl SettingsUiLayout {
             height,
             header_h,
             close_btn,
+            sidebar_rect,
+            nav_general_btn,
+            nav_section_y,
+            nav_scroll_prev,
+            nav_scroll_next,
+            nav_scene_rows,
+            add_app_scene_btn,
+            right_pane_x,
+            right_pane_w,
+            detail_col_x,
             toggle_mouse,
             toggle_kb,
             toggle_agent,
@@ -3578,53 +4898,245 @@ impl SettingsUiLayout {
             restore_off,
             tap_last,
             tap_cycle,
+            smart_ctx_toggle,
+            smart_ctx_pos_ball,
+            smart_ctx_pos_cursor,
+            ctx_scale_out,
+            ctx_scale_reset,
+            ctx_scale_in,
             agent_config_btn,
+            reset_pos_btn,
             quit_btn,
-            label_x: label_left,
-            label_w,
-            row1_y,
-            row2_y,
-            row3_y,
-            row4_y,
-            row5_y,
-            note_y,
+            gen_label_x,
+            gen_label_w,
+            gen_rows_y,
+            gen_note_y,
+            scene_header_rect,
+            scene_enable_btn,
+            scene_reset_or_del_btn,
+            app_name_field,
+            app_name_paste,
+            app_match_field,
+            app_match_paste,
+            app_bind_front_btn,
+            active_col_rect,
+            active_scroll_prev,
+            active_scroll_next,
+            active_slots,
+            add_custom_item_btn,
+            detail_col_rect,
+            tab_library_btn,
+            tab_editor_btn,
+            lib_scroll_prev,
+            lib_scroll_next,
+            lib_rows,
+            item_label_field,
+            item_label_paste,
+            item_action_field,
+            item_action_paste,
+            template_btns,
+            style_btns,
+            editor_finish_btn,
+            editor_clear_btn,
+            editor_delete_btn,
         }
     }
 
-    pub fn hit_test(&self, lx: f64, ly: f64) -> SettingsHit {
+    pub fn hit_test(&self, lx: f64, ly: f64, view: &SettingsCenterViewState, has_active_item: bool) -> SettingsHit {
         if point_in_rect(lx, ly, self.close_btn) {
             return SettingsHit::CloseBtn;
         }
-        if point_in_rect(lx, ly, self.toggle_mouse) {
-            return SettingsHit::ToggleMousePanel;
+        // 1. 左侧导航栏命中
+        if point_in_rect(lx, ly, self.nav_general_btn) {
+            return SettingsHit::SelectNav(SettingsNavTarget::General);
         }
-        if point_in_rect(lx, ly, self.toggle_kb) {
-            return SettingsHit::ToggleKeyboardPanel;
+        if point_in_rect(lx, ly, self.nav_scroll_prev) {
+            return SettingsHit::NavScrollPrev;
         }
-        if point_in_rect(lx, ly, self.toggle_agent) {
-            return SettingsHit::ToggleAgentPanel;
+        if point_in_rect(lx, ly, self.nav_scroll_next) {
+            return SettingsHit::NavScrollNext;
         }
-        if point_in_rect(lx, ly, self.retile_btn) {
-            return SettingsHit::RetileLayout;
+        for &(target, rect) in &self.nav_scene_rows {
+            if point_in_rect(lx, ly, rect) {
+                return SettingsHit::SelectNav(target);
+            }
         }
-        if point_in_rect(lx, ly, self.restore_on) {
-            return SettingsHit::RestoreOn;
+        if point_in_rect(lx, ly, self.add_app_scene_btn) {
+            return SettingsHit::AddAppScene;
         }
-        if point_in_rect(lx, ly, self.restore_off) {
-            return SettingsHit::RestoreOff;
+
+        // 2. 右侧主内容区命中
+        match view.nav {
+            SettingsNavTarget::General => {
+                if point_in_rect(lx, ly, self.toggle_mouse) {
+                    return SettingsHit::ToggleMousePanel;
+                }
+                if point_in_rect(lx, ly, self.toggle_kb) {
+                    return SettingsHit::ToggleKeyboardPanel;
+                }
+                if point_in_rect(lx, ly, self.toggle_agent) {
+                    return SettingsHit::ToggleAgentPanel;
+                }
+                if point_in_rect(lx, ly, self.retile_btn) {
+                    return SettingsHit::RetileLayout;
+                }
+                if point_in_rect(lx, ly, self.restore_on) {
+                    return SettingsHit::RestoreOn;
+                }
+                if point_in_rect(lx, ly, self.restore_off) {
+                    return SettingsHit::RestoreOff;
+                }
+                if point_in_rect(lx, ly, self.tap_last) {
+                    return SettingsHit::TapLast;
+                }
+                if point_in_rect(lx, ly, self.tap_cycle) {
+                    return SettingsHit::TapCycle;
+                }
+                if point_in_rect(lx, ly, self.smart_ctx_toggle) {
+                    return SettingsHit::ToggleSmartContext;
+                }
+                if point_in_rect(lx, ly, self.smart_ctx_pos_ball) {
+                    return SettingsHit::SmartContextPosBall;
+                }
+                if point_in_rect(lx, ly, self.smart_ctx_pos_cursor) {
+                    return SettingsHit::SmartContextPosCursor;
+                }
+                if point_in_rect(lx, ly, self.ctx_scale_out) {
+                    return SettingsHit::ContextScaleOut;
+                }
+                if point_in_rect(lx, ly, self.ctx_scale_reset) {
+                    return SettingsHit::ContextScaleReset;
+                }
+                if point_in_rect(lx, ly, self.ctx_scale_in) {
+                    return SettingsHit::ContextScaleIn;
+                }
+                if point_in_rect(lx, ly, self.agent_config_btn) {
+                    return SettingsHit::OpenAgentConfig;
+                }
+                if point_in_rect(lx, ly, self.reset_pos_btn) {
+                    return SettingsHit::ResetAllPositions;
+                }
+                if point_in_rect(lx, ly, self.quit_btn) {
+                    return SettingsHit::QuitApp;
+                }
+            }
+            SettingsNavTarget::BuiltinScene(_) | SettingsNavTarget::AppScene(_) => {
+                let is_app = matches!(view.nav, SettingsNavTarget::AppScene(_));
+                if point_in_rect(lx, ly, self.scene_enable_btn) {
+                    return SettingsHit::ToggleSceneEnabled;
+                }
+                if point_in_rect(lx, ly, self.scene_reset_or_del_btn) {
+                    return if is_app {
+                        SettingsHit::DeleteAppScene
+                    } else {
+                        SettingsHit::ResetCurrentScene
+                    };
+                }
+                if is_app {
+                    if point_in_rect(lx, ly, self.app_name_field) {
+                        return SettingsHit::EditField(SettingsEditField::AppSceneName);
+                    }
+                    if point_in_rect(lx, ly, self.app_name_paste) {
+                        return SettingsHit::PasteField(SettingsEditField::AppSceneName);
+                    }
+                    if point_in_rect(lx, ly, self.app_match_field) {
+                        return SettingsHit::EditField(SettingsEditField::AppSceneMatch);
+                    }
+                    if point_in_rect(lx, ly, self.app_match_paste) {
+                        return SettingsHit::PasteField(SettingsEditField::AppSceneMatch);
+                    }
+                    if point_in_rect(lx, ly, self.app_bind_front_btn) {
+                        return SettingsHit::BindFrontmostApp;
+                    }
+                }
+
+                // 中栏：已启用轮盘扇区
+                if point_in_rect(lx, ly, self.active_scroll_prev) {
+                    return SettingsHit::ActiveScrollPrev;
+                }
+                if point_in_rect(lx, ly, self.active_scroll_next) {
+                    return SettingsHit::ActiveScrollNext;
+                }
+                for slot in &self.active_slots {
+                    if point_in_rect(lx, ly, slot.up_rect) {
+                        return SettingsHit::MoveActivePrev(slot.item_idx);
+                    }
+                    if point_in_rect(lx, ly, slot.down_rect) {
+                        return SettingsHit::MoveActiveNext(slot.item_idx);
+                    }
+                    if point_in_rect(lx, ly, slot.remove_rect) {
+                        return SettingsHit::RemoveActiveItem(slot.item_idx);
+                    }
+                    if point_in_rect(lx, ly, slot.row_rect) {
+                        return SettingsHit::SelectActiveItem(slot.item_idx);
+                    }
+                }
+                if point_in_rect(lx, ly, self.add_custom_item_btn) {
+                    return SettingsHit::AddCustomItem;
+                }
+
+                // 右栏：动作库 / 扇区编辑器
+                if point_in_rect(lx, ly, self.tab_library_btn) {
+                    return SettingsHit::SwitchRightTab(SettingsRightTab::Library);
+                }
+                if point_in_rect(lx, ly, self.tab_editor_btn) {
+                    return SettingsHit::SwitchRightTab(SettingsRightTab::Editor);
+                }
+
+                match view.right_tab {
+                    SettingsRightTab::Library => {
+                        if point_in_rect(lx, ly, self.lib_scroll_prev) {
+                            return SettingsHit::LibScrollPrev;
+                        }
+                        if point_in_rect(lx, ly, self.lib_scroll_next) {
+                            return SettingsHit::LibScrollNext;
+                        }
+                        for &(c_idx, rect) in &self.lib_rows {
+                            if point_in_rect(lx, ly, rect) {
+                                return SettingsHit::AddLibraryCandidate(c_idx);
+                            }
+                        }
+                    }
+                    SettingsRightTab::Editor => {
+                        if has_active_item {
+                            if point_in_rect(lx, ly, self.item_label_field) {
+                                return SettingsHit::EditField(SettingsEditField::ItemLabel);
+                            }
+                            if point_in_rect(lx, ly, self.item_label_paste) {
+                                return SettingsHit::PasteField(SettingsEditField::ItemLabel);
+                            }
+                            if point_in_rect(lx, ly, self.item_action_field) {
+                                return SettingsHit::EditField(SettingsEditField::ItemAction);
+                            }
+                            if point_in_rect(lx, ly, self.item_action_paste) {
+                                return SettingsHit::PasteField(SettingsEditField::ItemAction);
+                            }
+                            for (i, &r) in self.template_btns.iter().enumerate() {
+                                if point_in_rect(lx, ly, r) {
+                                    return SettingsHit::ApplyActionTemplate(i);
+                                }
+                            }
+                            for (i, &r) in self.style_btns.iter().enumerate() {
+                                if point_in_rect(lx, ly, r) {
+                                    return SettingsHit::SetItemStyle(i);
+                                }
+                            }
+                            if view.editing.is_some() {
+                                if point_in_rect(lx, ly, self.editor_finish_btn) {
+                                    return SettingsHit::FinishFieldEdit;
+                                }
+                                if point_in_rect(lx, ly, self.editor_clear_btn) {
+                                    return SettingsHit::ClearEditingField;
+                                }
+                            } else if point_in_rect(lx, ly, self.editor_delete_btn) {
+                                return SettingsHit::RemoveActiveItem(view.selected_item_idx);
+                            }
+                        }
+                    }
+                }
+            }
         }
-        if point_in_rect(lx, ly, self.tap_last) {
-            return SettingsHit::TapLast;
-        }
-        if point_in_rect(lx, ly, self.tap_cycle) {
-            return SettingsHit::TapCycle;
-        }
-        if point_in_rect(lx, ly, self.agent_config_btn) {
-            return SettingsHit::OpenAgentConfig;
-        }
-        if point_in_rect(lx, ly, self.quit_btn) {
-            return SettingsHit::QuitApp;
-        }
+
         if ly <= self.header_h {
             return SettingsHit::HeaderDrag;
         }
@@ -3632,17 +5144,113 @@ impl SettingsUiLayout {
     }
 }
 
-/// 渲染统一设置面板
+#[allow(clippy::too_many_arguments)]
+fn draw_settings_input_box(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    hs: f32,
+    rect: (f64, f64, f64, f64),
+    value: &str,
+    placeholder: &str,
+    editing: bool,
+    palette: &ResolvedPalette,
+    font: &FontRenderer,
+) {
+    let (x, y, w, h) = scale_rect(rect, out_scale);
+    let r = 6.0 * hs * out_scale;
+    let fill = if editing {
+        palette.accent.with_alpha(38)
+    } else {
+        palette.fg.with_alpha(16)
+    };
+    let border = if editing {
+        palette.accent.with_alpha(245)
+    } else {
+        palette.fg.with_alpha(72)
+    };
+    fill_rounded_rect(pixmap, x, y, w, h, r, fill);
+    stroke_rounded_rect(
+        pixmap,
+        x,
+        y,
+        w,
+        h,
+        r,
+        if editing { 1.7 } else { 1.05 } * out_scale,
+        border,
+    );
+    let disp = if editing {
+        format!("{}|", value)
+    } else if value.trim().is_empty() {
+        placeholder.to_string()
+    } else {
+        value.to_string()
+    };
+    let col = if editing {
+        palette.accent
+    } else if value.trim().is_empty() {
+        palette.fg.with_alpha(115)
+    } else {
+        palette.fg.with_alpha(245)
+    };
+    font.draw_text_fitted(
+        &mut pixmap.as_mut(),
+        &disp,
+        x + w * 0.5,
+        y + h * 0.52,
+        10.4 * hs * out_scale,
+        (w - 10.0 * hs * out_scale).max(20.0),
+        col,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_danger_chip(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    hs: f32,
+    rect: (f64, f64, f64, f64),
+    label: &str,
+    font_px: f32,
+    palette: &ResolvedPalette,
+    font: &FontRenderer,
+) {
+    let (bx, by, bw, bh) = scale_rect(rect, out_scale);
+    let pad_px = 1.2 * out_scale;
+    let rx = bx + pad_px;
+    let ry = by + pad_px;
+    let rw = (bw - pad_px * 2.0).max(8.0);
+    let rh = (bh - pad_px * 2.0).max(8.0);
+    let (fill, border, bw_px, fg, _) =
+        resolve_agent_card_colors(AgentCardStyle::Danger, false, out_scale, palette);
+    fill_rounded_rect(pixmap, rx, ry, rw, rh, 6.0 * hs * out_scale, fill);
+    stroke_rounded_rect(pixmap, rx, ry, rw, rh, 6.0 * hs * out_scale, bw_px, border);
+    font.draw_text_fitted(
+        &mut pixmap.as_mut(),
+        label,
+        rx + rw * 0.5,
+        ry + rh * 0.52,
+        font_px,
+        (rw - 6.0 * out_scale).max(12.0),
+        fg,
+    );
+}
+
+/// 渲染统一可扩展设置中心
 #[allow(clippy::too_many_arguments)]
 pub fn draw_settings(
     pixmap: &mut Pixmap,
     out_scale: f32,
     layout: &SettingsUiLayout,
+    view: &SettingsCenterViewState,
+    smart_cfg: &SmartContextConfig,
     mouse_open: bool,
     keyboard_open: bool,
     agent_open: bool,
     restore_last_mode: bool,
     ball_tap_mode: &str,
+    front_app_hint: Option<&str>,
+    saved_flash: bool,
     palette: &ResolvedPalette,
     font: &FontRenderer,
 ) {
@@ -3650,8 +5258,10 @@ pub fn draw_settings(
     let w = (layout.width as f32) * out_scale;
     let h = (layout.height as f32) * out_scale;
     let s = layout.scale as f32;
-    let hs = s.clamp(0.70, 1.28);
+    let hs = s.clamp(0.68, 1.26);
+    let green = RgbaColor::new(52, 211, 153, 255);
 
+    // 外框底板
     let card_r = 16.0 * s.clamp(0.78, 1.20) * out_scale;
     fill_rounded_rect(
         pixmap,
@@ -3670,29 +5280,41 @@ pub fn draw_settings(
         h - 3.0 * out_scale,
         card_r,
         1.8 * out_scale,
-        palette.accent.with_alpha(150),
+        palette.accent.with_alpha(155),
     );
 
+    // 顶部拖拽标题栏
     let header_h = (layout.header_h as f32) * out_scale;
-    let grip_x = 14.0 * hs * out_scale;
-    let grip_w = 24.0 * hs * out_scale;
     fill_rounded_rect(
         pixmap,
-        grip_x,
+        14.0 * hs * out_scale,
         header_h * 0.5 - 2.0 * out_scale,
-        grip_w,
+        24.0 * hs * out_scale,
         4.0 * out_scale,
         2.0 * out_scale,
         palette.fg.with_alpha(110),
     );
+    let header_title = if saved_flash {
+        "GestureGear 设置中心  ·  ✓ 已实时保存"
+    } else if view.editing.is_some() {
+        "GestureGear 设置中心  ·  正在通过软键盘输入（按 Enter 完成）"
+    } else {
+        "GestureGear 设置中心"
+    };
     font.draw_text_fitted(
         &mut pixmap.as_mut(),
-        "统一设置",
+        header_title,
         w * 0.5,
         header_h * 0.52,
-        13.0 * hs * out_scale,
-        (w - 120.0 * hs * out_scale).max(40.0),
-        palette.fg.with_alpha(235),
+        12.8 * hs * out_scale,
+        (w - 120.0 * hs * out_scale).max(60.0),
+        if saved_flash {
+            green
+        } else if view.editing.is_some() {
+            palette.accent
+        } else {
+            palette.fg.with_alpha(238)
+        },
     );
     draw_header_chip(
         pixmap,
@@ -3706,191 +5328,1172 @@ pub fn draw_settings(
         font,
     );
 
-    draw_settings_row(
+    // ==================== 1. 左侧分类与可滚动场景导航栏 ====================
+    {
+        let (sx, sy, sw, sh) = scale_rect(layout.sidebar_rect, out_scale);
+        let sr = 11.0 * hs * out_scale;
+        fill_rounded_rect(pixmap, sx, sy, sw, sh, sr, palette.fg.with_alpha(11));
+        stroke_rounded_rect(
+            pixmap,
+            sx,
+            sy,
+            sw,
+            sh,
+            sr,
+            1.0 * out_scale,
+            palette.fg.with_alpha(40),
+        );
+
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs * out_scale,
+            layout.nav_general_btn,
+            "⚙  通用与面板设置",
+            10.8 * hs * out_scale,
+            view.nav == SettingsNavTarget::General,
+            palette,
+            font,
+        );
+
+        let total_scenes = ALL_CONTEXT_SCENES.len() + smart_cfg.app_scenes.len();
+        let sec_txt = format!("感应场景 ({})", total_scenes);
+        let sec_x = (layout.nav_general_btn.0 + 4.0 * layout.scale) as f32 * out_scale;
+        let sec_w =
+            (layout.nav_scroll_prev.0 - layout.nav_general_btn.0 - 6.0 * layout.scale).max(30.0)
+                as f32
+                * out_scale;
+        let sec_cy =
+            (layout.nav_section_y + layout.nav_scroll_prev.3 * 0.5) as f32 * out_scale;
+        font.draw_text_fitted(
+            &mut pixmap.as_mut(),
+            &sec_txt,
+            sec_x + sec_w * 0.5,
+            sec_cy,
+            9.6 * hs * out_scale,
+            sec_w,
+            palette.fg.with_alpha(145),
+        );
+        if total_scenes > SETTINGS_NAV_VISIBLE_ROWS {
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.nav_scroll_prev,
+                "▲",
+                9.2 * hs * out_scale,
+                false,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.nav_scroll_next,
+                "▼",
+                9.2 * hs * out_scale,
+                false,
+                palette,
+                font,
+            );
+        }
+
+        for &(target, rect) in &layout.nav_scene_rows {
+            let selected = view.nav == target;
+            let (title_str, is_on, count) = match target {
+                SettingsNavTarget::BuiltinScene(idx) => {
+                    let sc = ALL_CONTEXT_SCENES[idx];
+                    let on = smart_cfg.enabled && is_builtin_scene_enabled(smart_cfg, sc);
+                    let cnt = resolved_builtin_scene_items(smart_cfg, sc).len();
+                    (sc.tab_label().to_string(), on, cnt)
+                }
+                SettingsNavTarget::AppScene(idx) => {
+                    if let Some(app) = smart_cfg.app_scenes.get(idx) {
+                        let name = if app.name.trim().is_empty() {
+                            "未命名应用"
+                        } else {
+                            app.name.as_str()
+                        };
+                        let icon = app.icon.chars().next().unwrap_or('✦');
+                        (
+                            format!("{} {}", icon, name),
+                            smart_cfg.enabled && app.enabled,
+                            app.items.len(),
+                        )
+                    } else {
+                        ("✦ 应用".to_string(), false, 0)
+                    }
+                }
+                SettingsNavTarget::General => continue,
+            };
+
+            let (rx, ry, rw, rh) = scale_rect(rect, out_scale);
+            let rr = 7.0 * hs * out_scale;
+            let fill = if selected {
+                palette.accent.with_alpha(232)
+            } else {
+                palette.fg.with_alpha(14)
+            };
+            let border = if selected {
+                palette.accent
+            } else {
+                palette.fg.with_alpha(44)
+            };
+            fill_rounded_rect(pixmap, rx, ry, rw, rh, rr, fill);
+            stroke_rounded_rect(
+                pixmap,
+                rx,
+                ry,
+                rw,
+                rh,
+                rr,
+                if selected { 1.5 } else { 0.95 } * out_scale,
+                border,
+            );
+
+            let badge_w = 34.0 * hs * out_scale;
+            let name_w = (rw - badge_w - 10.0 * hs * out_scale).max(24.0);
+            let name_col = if selected {
+                palette.bg.with_alpha(255)
+            } else if is_on {
+                palette.fg.with_alpha(242)
+            } else {
+                palette.fg.with_alpha(132)
+            };
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                &title_str,
+                rx + 6.0 * hs * out_scale + name_w * 0.5,
+                ry + rh * 0.52,
+                10.4 * hs * out_scale,
+                name_w,
+                name_col,
+            );
+
+            let status_txt = if is_on {
+                format!("{}", count)
+            } else {
+                "关".to_string()
+            };
+            let status_col = if selected {
+                palette.bg.with_alpha(235)
+            } else if is_on {
+                green
+            } else {
+                palette.fg.with_alpha(110)
+            };
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                &status_txt,
+                rx + rw - badge_w * 0.52,
+                ry + rh * 0.52,
+                9.6 * hs * out_scale,
+                badge_w - 4.0 * out_scale,
+                status_col,
+            );
+        }
+
+        let add_lbl = match front_app_hint.filter(|s| !s.trim().is_empty()) {
+            Some(app) => format!("+ 新增应用 ({})", app),
+            None => "+ 按 App 新增场景".to_string(),
+        };
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs * out_scale,
+            layout.add_app_scene_btn,
+            &add_lbl,
+            10.2 * hs * out_scale,
+            true,
+            palette,
+            font,
+        );
+    }
+
+    // ==================== 2. 右侧主内容区 ====================
+    match view.nav {
+        SettingsNavTarget::General => {
+            draw_settings_row(
+                pixmap,
+                out_scale,
+                layout,
+                layout.gen_rows_y[0],
+                "同屏平铺面板",
+                "点选可同时展开多面板，点「重排」自动无重叠平铺",
+                font,
+                palette,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.toggle_mouse,
+                "触控板",
+                10.6 * hs * out_scale,
+                mouse_open,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.toggle_kb,
+                "87键",
+                10.6 * hs * out_scale,
+                keyboard_open,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.toggle_agent,
+                "Agent",
+                10.6 * hs * out_scale,
+                agent_open,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.retile_btn,
+                "重排",
+                10.6 * hs * out_scale,
+                false,
+                palette,
+                font,
+            );
+
+            draw_settings_row(
+                pixmap,
+                out_scale,
+                layout,
+                layout.gen_rows_y[1],
+                "启动恢复上次布局",
+                "重启后自动恢复上次展开的面板组合与位置",
+                font,
+                palette,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.restore_on,
+                "开启",
+                10.8 * hs * out_scale,
+                restore_last_mode,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.restore_off,
+                "关闭",
+                10.8 * hs * out_scale,
+                !restore_last_mode,
+                palette,
+                font,
+            );
+
+            draw_settings_row(
+                pixmap,
+                out_scale,
+                layout,
+                layout.gen_rows_y[2],
+                "单击悬浮球",
+                "整体收起/恢复上次布局，或按顺序循环切换布局",
+                font,
+                palette,
+            );
+            let tap_last_active = !ball_tap_mode.eq_ignore_ascii_case("cycle");
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.tap_last,
+                "直达上次",
+                10.8 * hs * out_scale,
+                tap_last_active,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.tap_cycle,
+                "循环切换",
+                10.8 * hs * out_scale,
+                !tap_last_active,
+                palette,
+                font,
+            );
+
+            draw_settings_row(
+                pixmap,
+                out_scale,
+                layout,
+                layout.gen_rows_y[3],
+                "智能情境感应",
+                "自动感应文件/文本/输入框/窗口标题栏与专属应用",
+                font,
+                palette,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.smart_ctx_toggle,
+                if smart_cfg.enabled { "已开启" } else { "已关闭" },
+                10.4 * hs * out_scale,
+                smart_cfg.enabled,
+                palette,
+                font,
+            );
+            let pos_cursor = smart_cfg.position_mode.eq_ignore_ascii_case("cursor");
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.smart_ctx_pos_ball,
+                "贴浮球",
+                10.4 * hs * out_scale,
+                smart_cfg.enabled && !pos_cursor,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.smart_ctx_pos_cursor,
+                "随点击",
+                10.4 * hs * out_scale,
+                smart_cfg.enabled && pos_cursor,
+                palette,
+                font,
+            );
+
+            draw_settings_row(
+                pixmap,
+                out_scale,
+                layout,
+                layout.gen_rows_y[4],
+                "智能感应环尺寸",
+                "调整感应环状轮盘整体缩放倍率 (75% ~ 150%)",
+                font,
+                palette,
+            );
+            let pct_lbl = format!("{}%", (smart_cfg.scale * 100.0).round() as i32);
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.ctx_scale_out,
+                "−",
+                13.0 * hs * out_scale,
+                false,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.ctx_scale_reset,
+                &pct_lbl,
+                10.6 * hs * out_scale,
+                (smart_cfg.scale - 1.0).abs() < 0.02,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.ctx_scale_in,
+                "+",
+                13.0 * hs * out_scale,
+                false,
+                palette,
+                font,
+            );
+
+            draw_settings_row(
+                pixmap,
+                out_scale,
+                layout,
+                layout.gen_rows_y[5],
+                "Agent 键盘卡片",
+                "自定义 AI Agent 分区、卡片、预设与语音按键",
+                font,
+                palette,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.agent_config_btn,
+                "打开 Agent 卡片配置…",
+                10.6 * hs * out_scale,
+                true,
+                palette,
+                font,
+            );
+
+            draw_settings_row(
+                pixmap,
+                out_scale,
+                layout,
+                layout.gen_rows_y[6],
+                "位置重置与程序退出",
+                "复位所有浮窗默认坐标，或安全退出 GestureGear",
+                font,
+                palette,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.reset_pos_btn,
+                "重置所有位置",
+                10.4 * hs * out_scale,
+                false,
+                palette,
+                font,
+            );
+            draw_danger_chip(
+                pixmap,
+                out_scale,
+                hs,
+                layout.quit_btn,
+                "退出程序",
+                10.8 * hs * out_scale,
+                palette,
+                font,
+            );
+
+            let note_cx = (layout.right_pane_x + layout.right_pane_w * 0.5) as f32 * out_scale;
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                "← 点击左侧任意场景（或底部「+ 按 App 新增场景」）即可自定义环状扇区与快捷键命令",
+                note_cx,
+                (layout.gen_note_y as f32) * out_scale,
+                9.8 * hs * out_scale,
+                (layout.right_pane_w as f32 - 20.0 * s) * out_scale,
+                palette.accent.with_alpha(215),
+            );
+        }
+
+        SettingsNavTarget::BuiltinScene(b_idx) => {
+            let scene = ALL_CONTEXT_SCENES[b_idx.min(ALL_CONTEXT_SCENES.len() - 1)];
+            let scene_on = is_builtin_scene_enabled(smart_cfg, scene);
+            let (hx, hy, hw, hh) = scale_rect(layout.scene_header_rect, out_scale);
+            let hr = 10.0 * hs * out_scale;
+            fill_rounded_rect(pixmap, hx, hy, hw, hh, hr, palette.fg.with_alpha(12));
+            stroke_rounded_rect(
+                pixmap,
+                hx,
+                hy,
+                hw,
+                hh,
+                hr,
+                1.05 * out_scale,
+                palette.accent.with_alpha(90),
+            );
+
+            let txt_w = ((layout.scene_enable_btn.0 - layout.scene_header_rect.0 - 18.0 * layout.scale)
+                .max(60.0) as f32)
+                * out_scale;
+            let txt_cx = hx + 10.0 * hs * out_scale + txt_w * 0.5;
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                scene.tab_label(),
+                txt_cx,
+                hy + hh * 0.35,
+                12.4 * hs * out_scale,
+                txt_w,
+                palette.fg.with_alpha(248),
+            );
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                scene.subtitle(),
+                txt_cx,
+                hy + hh * 0.72,
+                9.6 * hs * out_scale,
+                txt_w,
+                palette.fg.with_alpha(160),
+            );
+
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.scene_enable_btn,
+                if scene_on { "✓ 已启用" } else { "已停用" },
+                10.4 * hs * out_scale,
+                scene_on,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.scene_reset_or_del_btn,
+                "恢复默认",
+                10.4 * hs * out_scale,
+                false,
+                palette,
+                font,
+            );
+
+            draw_scene_columns(pixmap, out_scale, hs, layout, view, smart_cfg, palette, font);
+        }
+
+        SettingsNavTarget::AppScene(a_idx) => {
+            let (hx, hy, hw, hh) = scale_rect(layout.scene_header_rect, out_scale);
+            let hr = 10.0 * hs * out_scale;
+            fill_rounded_rect(pixmap, hx, hy, hw, hh, hr, palette.fg.with_alpha(12));
+            stroke_rounded_rect(
+                pixmap,
+                hx,
+                hy,
+                hw,
+                hh,
+                hr,
+                1.05 * out_scale,
+                palette.accent.with_alpha(95),
+            );
+
+            let app_cfg = smart_cfg.app_scenes.get(a_idx);
+            let raw_name = app_cfg.map(|a| a.name.as_str()).unwrap_or("");
+            let raw_match = app_cfg.map(|a| a.app_match.as_str()).unwrap_or("");
+            let app_on = app_cfg.map(|a| a.enabled).unwrap_or(false);
+
+            let (editing_name, name_val) = match &view.editing {
+                Some((SettingsEditField::AppSceneName, buf)) => (true, buf.as_str()),
+                _ => (false, raw_name),
+            };
+            let (editing_match, match_val) = match &view.editing {
+                Some((SettingsEditField::AppSceneMatch, buf)) => (true, buf.as_str()),
+                _ => (false, raw_match),
+            };
+
+            draw_settings_input_box(
+                pixmap,
+                out_scale,
+                hs,
+                layout.app_name_field,
+                name_val,
+                "场景名称 (如 Safari)",
+                editing_name,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.app_name_paste,
+                "粘",
+                9.6 * hs * out_scale,
+                false,
+                palette,
+                font,
+            );
+            draw_settings_input_box(
+                pixmap,
+                out_scale,
+                hs,
+                layout.app_match_field,
+                match_val,
+                "Bundle ID 或应用名 (如 safari)",
+                editing_match,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.app_match_paste,
+                "粘",
+                9.6 * hs * out_scale,
+                false,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.app_bind_front_btn,
+                "拾取前台",
+                9.8 * hs * out_scale,
+                false,
+                palette,
+                font,
+            );
+
+            let hint_w = ((layout.scene_enable_btn.0 - layout.scene_header_rect.0 - 16.0 * layout.scale)
+                .max(60.0) as f32)
+                * out_scale;
+            let hint_cx = hx + 8.0 * hs * out_scale + hint_w * 0.5;
+            let hint_cy =
+                (layout.scene_enable_btn.1 + layout.scene_enable_btn.3 * 0.52) as f32 * out_scale;
+            let hint_str = match front_app_hint.filter(|s| !s.trim().is_empty()) {
+                Some(f) => format!("当前底层应用: {}（点「拾取前台」一键填入匹配规则）", f),
+                None => "匹配 Bundle ID 或应用名子串（支持英文逗号分隔多个应用）".to_string(),
+            };
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                &hint_str,
+                hint_cx,
+                hint_cy,
+                9.2 * hs * out_scale,
+                hint_w,
+                palette.fg.with_alpha(150),
+            );
+
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.scene_enable_btn,
+                if app_on { "✓ 已启用" } else { "已停用" },
+                10.0 * hs * out_scale,
+                app_on,
+                palette,
+                font,
+            );
+            draw_danger_chip(
+                pixmap,
+                out_scale,
+                hs,
+                layout.scene_reset_or_del_btn,
+                "删除场景",
+                10.0 * hs * out_scale,
+                palette,
+                font,
+            );
+
+            draw_scene_columns(pixmap, out_scale, hs, layout, view, smart_cfg, palette, font);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_scene_columns(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    hs: f32,
+    layout: &SettingsUiLayout,
+    view: &SettingsCenterViewState,
+    smart_cfg: &SmartContextConfig,
+    palette: &ResolvedPalette,
+    font: &FontRenderer,
+) {
+    let green = RgbaColor::new(52, 211, 153, 255);
+    let red = RgbaColor::new(248, 113, 113, 255);
+    let amber = RgbaColor::new(251, 191, 36, 255);
+
+    // 1. 中栏：当前轮盘已启用扇区（可滚动 + 排序 + 移除 + 新建自定义动作）
+    let (ax, ay, aw, ah) = scale_rect(layout.active_col_rect, out_scale);
+    let cr = 10.0 * hs * out_scale;
+    fill_rounded_rect(pixmap, ax, ay, aw, ah, cr, palette.fg.with_alpha(10));
+    stroke_rounded_rect(
         pixmap,
-        out_scale,
-        layout,
-        layout.row1_y,
-        "同屏平铺面板",
-        "点选可同时展开多个面板，点「重排」自动无重叠平铺",
-        font,
-        palette,
-    );
-    draw_header_chip(
-        pixmap,
-        out_scale,
-        hs * out_scale,
-        layout.toggle_mouse,
-        "触控板",
-        10.8 * hs * out_scale,
-        mouse_open,
-        palette,
-        font,
-    );
-    draw_header_chip(
-        pixmap,
-        out_scale,
-        hs * out_scale,
-        layout.toggle_kb,
-        "87键",
-        10.8 * hs * out_scale,
-        keyboard_open,
-        palette,
-        font,
-    );
-    draw_header_chip(
-        pixmap,
-        out_scale,
-        hs * out_scale,
-        layout.toggle_agent,
-        "Agent",
-        10.8 * hs * out_scale,
-        agent_open,
-        palette,
-        font,
-    );
-    draw_header_chip(
-        pixmap,
-        out_scale,
-        hs * out_scale,
-        layout.retile_btn,
-        "重排",
-        10.8 * hs * out_scale,
-        false,
-        palette,
-        font,
+        ax,
+        ay,
+        aw,
+        ah,
+        cr,
+        1.0 * out_scale,
+        palette.fg.with_alpha(38),
     );
 
-    draw_settings_row(
-        pixmap,
-        out_scale,
-        layout,
-        layout.row2_y,
-        "启动恢复上次布局",
-        "重启后自动恢复上次展开的面板组合与位置",
-        font,
-        palette,
+    let active_items = settings_active_items_for_nav(smart_cfg, view.nav);
+    let ac_title = format!("当前轮盘扇区 ({})", active_items.len());
+    let ac_title_w =
+        ((layout.active_scroll_prev.0 - layout.active_col_rect.0 - 12.0 * layout.scale).max(40.0)
+            as f32)
+            * out_scale;
+    let ac_title_cy =
+        (layout.active_scroll_prev.1 + layout.active_scroll_prev.3 * 0.52) as f32 * out_scale;
+    font.draw_text_fitted(
+        &mut pixmap.as_mut(),
+        &ac_title,
+        ax + 8.0 * hs * out_scale + ac_title_w * 0.5,
+        ac_title_cy,
+        10.6 * hs * out_scale,
+        ac_title_w,
+        palette.fg.with_alpha(225),
     );
-    draw_header_chip(
-        pixmap,
-        out_scale,
-        hs * out_scale,
-        layout.restore_on,
-        "开启",
-        11.2 * hs * out_scale,
-        restore_last_mode,
-        palette,
-        font,
-    );
-    draw_header_chip(
-        pixmap,
-        out_scale,
-        hs * out_scale,
-        layout.restore_off,
-        "关闭",
-        11.2 * hs * out_scale,
-        !restore_last_mode,
-        palette,
-        font,
-    );
+    if active_items.len() > SETTINGS_ACTIVE_VISIBLE_ROWS {
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs * out_scale,
+            layout.active_scroll_prev,
+            "▲",
+            9.2 * hs * out_scale,
+            false,
+            palette,
+            font,
+        );
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs * out_scale,
+            layout.active_scroll_next,
+            "▼",
+            9.2 * hs * out_scale,
+            false,
+            palette,
+            font,
+        );
+    }
 
-    draw_settings_row(
-        pixmap,
-        out_scale,
-        layout,
-        layout.row3_y,
-        "单击悬浮球",
-        "整体收起/恢复上次布局，或按顺序循环切换布局",
-        font,
-        palette,
-    );
-    let tap_last_active = !ball_tap_mode.eq_ignore_ascii_case("cycle");
-    draw_header_chip(
-        pixmap,
-        out_scale,
-        hs * out_scale,
-        layout.tap_last,
-        "直达上次",
-        11.0 * hs * out_scale,
-        tap_last_active,
-        palette,
-        font,
-    );
-    draw_header_chip(
-        pixmap,
-        out_scale,
-        hs * out_scale,
-        layout.tap_cycle,
-        "循环切换",
-        11.0 * hs * out_scale,
-        !tap_last_active,
-        palette,
-        font,
-    );
+    if active_items.is_empty() {
+        font.draw_text_fitted(
+            &mut pixmap.as_mut(),
+            "暂无扇区，可从右侧动作库添加",
+            ax + aw * 0.5,
+            ay + ah * 0.46,
+            10.2 * hs * out_scale,
+            aw - 20.0 * hs * out_scale,
+            palette.fg.with_alpha(125),
+        );
+    } else {
+        for slot in &layout.active_slots {
+            let Some(item) = active_items.get(slot.item_idx) else {
+                continue;
+            };
+            let is_sel = slot.item_idx == view.selected_item_idx;
+            let (rx, ry, rw, rh) = scale_rect(slot.row_rect, out_scale);
+            let rr = 7.0 * hs * out_scale;
+            let fill = if is_sel {
+                palette.accent.with_alpha(38)
+            } else {
+                palette.fg.with_alpha(15)
+            };
+            let border = if is_sel {
+                palette.accent.with_alpha(235)
+            } else {
+                palette.fg.with_alpha(48)
+            };
+            fill_rounded_rect(pixmap, rx, ry, rw, rh, rr, fill);
+            stroke_rounded_rect(
+                pixmap,
+                rx,
+                ry,
+                rw,
+                rh,
+                rr,
+                if is_sel { 1.55 } else { 0.95 } * out_scale,
+                border,
+            );
 
-    draw_settings_row(
-        pixmap,
-        out_scale,
-        layout,
-        layout.row4_y,
-        "Agent 键盘卡片",
-        "自定义分区、卡片、预设与语音按键",
-        font,
-        palette,
-    );
+            let style_dot = match CapsuleActionStyle::from_config_str(&item.style) {
+                CapsuleActionStyle::Danger => red,
+                CapsuleActionStyle::Success => green,
+                CapsuleActionStyle::Warning => amber,
+                CapsuleActionStyle::Primary | CapsuleActionStyle::Accent => palette.accent,
+                _ => palette.fg.with_alpha(150),
+            };
+            fill_circle(
+                pixmap,
+                rx + 9.0 * hs * out_scale,
+                ry + rh * 0.5,
+                3.2 * hs * out_scale,
+                style_dot,
+            );
+
+            let text_left = rx + 16.0 * hs * out_scale;
+            let up_x_px = (slot.up_rect.0 as f32) * out_scale;
+            let text_w = (up_x_px - text_left - 4.0 * hs * out_scale).max(24.0);
+            let top_lbl = format!("#{}  {}", slot.item_idx + 1, item.label);
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                &top_lbl,
+                text_left + text_w * 0.5,
+                ry + rh * 0.36,
+                10.6 * hs * out_scale,
+                text_w,
+                palette.fg.with_alpha(248),
+            );
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                &item.action,
+                text_left + text_w * 0.5,
+                ry + rh * 0.74,
+                8.8 * hs * out_scale,
+                text_w,
+                palette.fg.with_alpha(140),
+            );
+
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                slot.up_rect,
+                "↑",
+                9.6 * hs * out_scale,
+                false,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                slot.down_rect,
+                "↓",
+                9.6 * hs * out_scale,
+                false,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                slot.remove_rect,
+                "✕",
+                9.4 * hs * out_scale,
+                false,
+                palette,
+                font,
+            );
+        }
+    }
+
     draw_header_chip(
         pixmap,
         out_scale,
         hs * out_scale,
-        layout.agent_config_btn,
-        "打开卡片配置",
-        11.0 * hs * out_scale,
+        layout.add_custom_item_btn,
+        "+ 新建自定义动作 (快捷键 / 命令)",
+        10.2 * hs * out_scale,
         true,
         palette,
         font,
     );
 
-    draw_settings_row(
+    // 2. 右栏：动作库 / 扇区属性编辑器
+    let (dx, dy, dw, dh) = scale_rect(layout.detail_col_rect, out_scale);
+    fill_rounded_rect(pixmap, dx, dy, dw, dh, cr, palette.fg.with_alpha(10));
+    stroke_rounded_rect(
+        pixmap,
+        dx,
+        dy,
+        dw,
+        dh,
+        cr,
+        1.0 * out_scale,
+        palette.fg.with_alpha(38),
+    );
+
+    let lib_items = settings_library_for_nav(view.nav);
+    let lib_tab_lbl = format!("+ 动作库 ({})", lib_items.len());
+    draw_header_chip(
         pixmap,
         out_scale,
-        layout,
-        layout.row5_y,
-        "退出程序",
-        "关闭桌面悬浮球与所有已展开面板",
-        font,
+        hs * out_scale,
+        layout.tab_library_btn,
+        &lib_tab_lbl,
+        10.2 * hs * out_scale,
+        view.right_tab == SettingsRightTab::Library,
         palette,
+        font,
     );
-    {
-        let (bx, by, bw, bh) = scale_rect(layout.quit_btn, out_scale);
-        let pad_px = 1.5 * out_scale;
-        let rx = bx + pad_px;
-        let ry = by + pad_px;
-        let rw = (bw - pad_px * 2.0).max(8.0);
-        let rh = (bh - pad_px * 2.0).max(8.0);
-        let (fill, border, bw_px, fg, _) =
-            resolve_agent_card_colors(AgentCardStyle::Danger, false, out_scale, palette);
-        fill_rounded_rect(pixmap, rx, ry, rw, rh, 6.5 * hs * out_scale, fill);
-        stroke_rounded_rect(pixmap, rx, ry, rw, rh, 6.5 * hs * out_scale, bw_px, border);
-        font.draw_text_fitted(
-            &mut pixmap.as_mut(),
-            "退出程序",
-            rx + rw * 0.5,
-            ry + rh * 0.52,
-            11.0 * hs * out_scale,
-            rw - 6.0 * out_scale,
-            fg,
-        );
-    }
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs * out_scale,
+        layout.tab_editor_btn,
+        "✎ 编辑选中项",
+        10.2 * hs * out_scale,
+        view.right_tab == SettingsRightTab::Editor,
+        palette,
+        font,
+    );
 
-    font.draw_text_fitted(
-        &mut pixmap.as_mut(),
-        "每套布局的位置与缩放自动独立记忆 · 长按悬浮球「布局」可一键切换预设组合",
-        w * 0.5,
-        (layout.note_y as f32) * out_scale,
-        10.0 * hs * out_scale,
-        w - 40.0 * s * out_scale,
-        palette.fg.with_alpha(150),
-    );
+    match view.right_tab {
+        SettingsRightTab::Library => {
+            let sub_w = ((layout.lib_scroll_prev.0 - layout.detail_col_rect.0 - 12.0 * layout.scale)
+                .max(40.0) as f32)
+                * out_scale;
+            let sub_cy =
+                (layout.lib_scroll_prev.1 + layout.lib_scroll_prev.3 * 0.52) as f32 * out_scale;
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                "点击条目一键加入当前轮盘",
+                dx + 8.0 * hs * out_scale + sub_w * 0.5,
+                sub_cy,
+                9.4 * hs * out_scale,
+                sub_w,
+                palette.fg.with_alpha(148),
+            );
+            if lib_items.len() > SETTINGS_LIB_VISIBLE_ROWS {
+                draw_header_chip(
+                    pixmap,
+                    out_scale,
+                    hs * out_scale,
+                    layout.lib_scroll_prev,
+                    "▲",
+                    9.2 * hs * out_scale,
+                    false,
+                    palette,
+                    font,
+                );
+                draw_header_chip(
+                    pixmap,
+                    out_scale,
+                    hs * out_scale,
+                    layout.lib_scroll_next,
+                    "▼",
+                    9.2 * hs * out_scale,
+                    false,
+                    palette,
+                    font,
+                );
+            }
+
+            for &(c_idx, rect) in &layout.lib_rows {
+                let Some(cand) = lib_items.get(c_idx) else {
+                    continue;
+                };
+                let already = active_items.iter().any(|a| a.action == cand.action);
+                let (rx, ry, rw, rh) = scale_rect(rect, out_scale);
+                let rr = 7.0 * hs * out_scale;
+                let fill = if already {
+                    green.with_alpha(20)
+                } else {
+                    palette.fg.with_alpha(15)
+                };
+                let border = if already {
+                    green.with_alpha(130)
+                } else {
+                    palette.fg.with_alpha(48)
+                };
+                fill_rounded_rect(pixmap, rx, ry, rw, rh, rr, fill);
+                stroke_rounded_rect(pixmap, rx, ry, rw, rh, rr, 1.0 * out_scale, border);
+
+                let tag_w = 42.0 * hs * out_scale;
+                let txt_w = (rw - tag_w - 10.0 * hs * out_scale).max(30.0);
+                let txt_cx = rx + 6.0 * hs * out_scale + txt_w * 0.5;
+                font.draw_text_fitted(
+                    &mut pixmap.as_mut(),
+                    cand.label,
+                    txt_cx,
+                    ry + rh * 0.36,
+                    10.5 * hs * out_scale,
+                    txt_w,
+                    palette.fg.with_alpha(if already { 205 } else { 246 }),
+                );
+                font.draw_text_fitted(
+                    &mut pixmap.as_mut(),
+                    cand.desc,
+                    txt_cx,
+                    ry + rh * 0.74,
+                    8.8 * hs * out_scale,
+                    txt_w,
+                    palette.fg.with_alpha(135),
+                );
+                font.draw_text_fitted(
+                    &mut pixmap.as_mut(),
+                    if already { "✓ 已加" } else { "+ 添加" },
+                    rx + rw - tag_w * 0.52,
+                    ry + rh * 0.52,
+                    9.6 * hs * out_scale,
+                    tag_w - 4.0 * out_scale,
+                    if already { green } else { palette.accent },
+                );
+            }
+        }
+
+        SettingsRightTab::Editor => {
+            let Some(cur_item) = active_items.get(view.selected_item_idx) else {
+                font.draw_text_fitted(
+                    &mut pixmap.as_mut(),
+                    "请先在左侧选择扇区或点「+ 新建自定义动作」",
+                    dx + dw * 0.5,
+                    dy + dh * 0.5,
+                    10.2 * hs * out_scale,
+                    dw - 20.0 * hs * out_scale,
+                    palette.fg.with_alpha(135),
+                );
+                return;
+            };
+
+            let (ed_lbl, lbl_val) = match &view.editing {
+                Some((SettingsEditField::ItemLabel, buf)) => (true, buf.as_str()),
+                _ => (false, cur_item.label.as_str()),
+            };
+            let (ed_act, act_val) = match &view.editing {
+                Some((SettingsEditField::ItemAction, buf)) => (true, buf.as_str()),
+                _ => (false, cur_item.action.as_str()),
+            };
+
+            let cap_w = (dw - 14.0 * hs * out_scale).max(40.0);
+            let cap_cx = dx + dw * 0.5;
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                "扇区显示名称（点击用软键盘编辑，或复制中文后点「粘贴」）",
+                cap_cx,
+                (layout.item_label_field.1 as f32 - 7.5 * hs) * out_scale,
+                9.0 * hs * out_scale,
+                cap_w,
+                palette.fg.with_alpha(160),
+            );
+            draw_settings_input_box(
+                pixmap,
+                out_scale,
+                hs,
+                layout.item_label_field,
+                lbl_val,
+                "输入扇区名称",
+                ed_lbl,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.item_label_paste,
+                "粘贴",
+                9.6 * hs * out_scale,
+                false,
+                palette,
+                font,
+            );
+
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                "触发动作（key:CMD+R / exec:脚本命令 / submit:文本）",
+                cap_cx,
+                (layout.item_action_field.1 as f32 - 7.5 * hs) * out_scale,
+                9.0 * hs * out_scale,
+                cap_w,
+                palette.fg.with_alpha(160),
+            );
+            draw_settings_input_box(
+                pixmap,
+                out_scale,
+                hs,
+                layout.item_action_field,
+                act_val,
+                "如 key:CMD+SHIFT+.",
+                ed_act,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.item_action_paste,
+                "粘贴",
+                9.6 * hs * out_scale,
+                false,
+                palette,
+                font,
+            );
+
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                "快捷动作模板",
+                cap_cx,
+                (layout.template_btns[0].1 as f32 - 7.0 * hs) * out_scale,
+                9.0 * hs * out_scale,
+                cap_w,
+                palette.fg.with_alpha(150),
+            );
+            for (i, &(tlbl, tact, _)) in SETTINGS_ACTION_TEMPLATES.iter().enumerate() {
+                draw_header_chip(
+                    pixmap,
+                    out_scale,
+                    hs * out_scale,
+                    layout.template_btns[i],
+                    tlbl,
+                    9.2 * hs * out_scale,
+                    cur_item.action == tact,
+                    palette,
+                    font,
+                );
+            }
+
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                "扇区语义配色",
+                cap_cx,
+                (layout.style_btns[0].1 as f32 - 7.0 * hs) * out_scale,
+                9.0 * hs * out_scale,
+                cap_w,
+                palette.fg.with_alpha(150),
+            );
+            let cur_style_key = CapsuleActionStyle::from_config_str(&cur_item.style).to_config_str();
+            for (i, &(skey, slbl)) in SETTINGS_ITEM_STYLES.iter().enumerate() {
+                draw_header_chip(
+                    pixmap,
+                    out_scale,
+                    hs * out_scale,
+                    layout.style_btns[i],
+                    slbl,
+                    9.6 * hs * out_scale,
+                    cur_style_key == skey,
+                    palette,
+                    font,
+                );
+            }
+
+            if view.editing.is_some() {
+                draw_header_chip(
+                    pixmap,
+                    out_scale,
+                    hs * out_scale,
+                    layout.editor_finish_btn,
+                    "✓ 完成输入",
+                    10.2 * hs * out_scale,
+                    true,
+                    palette,
+                    font,
+                );
+                draw_header_chip(
+                    pixmap,
+                    out_scale,
+                    hs * out_scale,
+                    layout.editor_clear_btn,
+                    "清空字段",
+                    9.8 * hs * out_scale,
+                    false,
+                    palette,
+                    font,
+                );
+            } else {
+                draw_danger_chip(
+                    pixmap,
+                    out_scale,
+                    hs,
+                    layout.editor_delete_btn,
+                    "从当前轮盘移除此扇区",
+                    10.0 * hs * out_scale,
+                    palette,
+                    font,
+                );
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3905,27 +6508,27 @@ fn draw_settings_row(
     palette: &ResolvedPalette,
 ) {
     let s = layout.scale as f32;
-    let hs = s.clamp(0.70, 1.28);
-    let cx = (layout.label_x + layout.label_w * 0.5) as f32 * out_scale;
-    let max_w = layout.label_w as f32 * out_scale;
-    let y = (row_y + 17.0 * layout.scale) as f32 * out_scale;
+    let hs = s.clamp(0.68, 1.26);
+    let cx = (layout.gen_label_x + layout.gen_label_w * 0.5) as f32 * out_scale;
+    let max_w = layout.gen_label_w as f32 * out_scale;
+    let y = (row_y + 16.5 * layout.scale) as f32 * out_scale;
     font.draw_text_fitted(
         &mut pixmap.as_mut(),
         title,
         cx,
         y - 6.0 * hs * out_scale,
-        12.2 * hs * out_scale,
+        11.8 * hs * out_scale,
         max_w,
-        palette.fg.with_alpha(235),
+        palette.fg.with_alpha(238),
     );
     font.draw_text_fitted(
         &mut pixmap.as_mut(),
         sub,
         cx,
-        y + 9.0 * hs * out_scale,
-        9.6 * hs * out_scale,
+        y + 8.5 * hs * out_scale,
+        9.4 * hs * out_scale,
         max_w,
-        palette.fg.with_alpha(135),
+        palette.fg.with_alpha(138),
     );
 }
 
@@ -4019,30 +6622,85 @@ mod tests {
 
     #[test]
     fn unified_settings_layout_hits_all_controls() {
-        let l = SettingsUiLayout::compute(1696, 1200);
-        assert_eq!(l.hit_test(l.close_btn.0 + 5.0, l.close_btn.1 + 5.0), SettingsHit::CloseBtn);
+        let cfg = SmartContextConfig::default();
+        let view = SettingsCenterViewState::default();
+        let l = SettingsUiLayout::compute(1696, 1200, &cfg, &view);
         assert_eq!(
-            l.hit_test(l.toggle_mouse.0 + 5.0, l.toggle_mouse.1 + 5.0),
+            l.hit_test(l.close_btn.0 + 5.0, l.close_btn.1 + 5.0, &view, false),
+            SettingsHit::CloseBtn
+        );
+        assert_eq!(
+            l.hit_test(
+                l.nav_scene_rows[0].1 .0 + 10.0,
+                l.nav_scene_rows[0].1 .1 + 10.0,
+                &view,
+                false
+            ),
+            SettingsHit::SelectNav(SettingsNavTarget::BuiltinScene(0))
+        );
+        assert_eq!(
+            l.hit_test(
+                l.add_app_scene_btn.0 + 10.0,
+                l.add_app_scene_btn.1 + 10.0,
+                &view,
+                false
+            ),
+            SettingsHit::AddAppScene
+        );
+        assert_eq!(
+            l.hit_test(l.toggle_mouse.0 + 5.0, l.toggle_mouse.1 + 5.0, &view, false),
             SettingsHit::ToggleMousePanel
         );
         assert_eq!(
-            l.hit_test(l.toggle_kb.0 + 5.0, l.toggle_kb.1 + 5.0),
+            l.hit_test(l.toggle_kb.0 + 5.0, l.toggle_kb.1 + 5.0, &view, false),
             SettingsHit::ToggleKeyboardPanel
         );
         assert_eq!(
-            l.hit_test(l.toggle_agent.0 + 5.0, l.toggle_agent.1 + 5.0),
+            l.hit_test(l.toggle_agent.0 + 5.0, l.toggle_agent.1 + 5.0, &view, false),
             SettingsHit::ToggleAgentPanel
         );
         assert_eq!(
-            l.hit_test(l.retile_btn.0 + 5.0, l.retile_btn.1 + 5.0),
+            l.hit_test(l.retile_btn.0 + 5.0, l.retile_btn.1 + 5.0, &view, false),
             SettingsHit::RetileLayout
         );
         assert_eq!(
-            l.hit_test(l.agent_config_btn.0 + 5.0, l.agent_config_btn.1 + 5.0),
+            l.hit_test(
+                l.smart_ctx_toggle.0 + 5.0,
+                l.smart_ctx_toggle.1 + 5.0,
+                &view,
+                false
+            ),
+            SettingsHit::ToggleSmartContext
+        );
+        assert_eq!(
+            l.hit_test(
+                l.smart_ctx_pos_ball.0 + 5.0,
+                l.smart_ctx_pos_ball.1 + 5.0,
+                &view,
+                false
+            ),
+            SettingsHit::SmartContextPosBall
+        );
+        assert_eq!(
+            l.hit_test(
+                l.smart_ctx_pos_cursor.0 + 5.0,
+                l.smart_ctx_pos_cursor.1 + 5.0,
+                &view,
+                false
+            ),
+            SettingsHit::SmartContextPosCursor
+        );
+        assert_eq!(
+            l.hit_test(
+                l.agent_config_btn.0 + 5.0,
+                l.agent_config_btn.1 + 5.0,
+                &view,
+                false
+            ),
             SettingsHit::OpenAgentConfig
         );
         assert_eq!(
-            l.hit_test(l.quit_btn.0 + 5.0, l.quit_btn.1 + 5.0),
+            l.hit_test(l.quit_btn.0 + 5.0, l.quit_btn.1 + 5.0, &view, false),
             SettingsHit::QuitApp
         );
     }
@@ -4139,21 +6797,29 @@ mod tests {
             false,
             false,
             1.0,
+            None,
             &palette,
             &font,
         );
         assert!(ball_px.data().chunks_exact(4).any(|px| px[3] > 0));
 
+        let orb = BallOrbVisual {
+            center_icon: Some('🪟'),
+            tint: Some(ContextThemeTint::Window),
+            badge_text: Some("🪟".into()),
+            badge_clickable_to_expand: true,
+        };
         let mut multi_ball_px = Pixmap::new(136, 136).unwrap();
         draw_ball(
             &mut multi_ball_px,
             2.0,
             54.0,
-            ModeId::Agent,
-            true,
+            ModeId::Ball,
+            false,
             false,
             true,
             1.0,
+            Some(&orb),
             &palette,
             &font,
         );
@@ -4198,7 +6864,8 @@ mod tests {
         let white = RgbaColor::new(255, 255, 255, 255);
         let icons = [
             '✓', '⚡', '✕', '⏹', '↵', '⇄', '␣', '✦', '▲', '▼', '↑', '↓', '←', '→', '−', '×', '📋',
-            '🎤', '⚙', '⌘', '确', '复',
+            '🎤', '⚙', '⌘', '确', '复', '🪟', '📄', '📁', '📦', '🗑', '👁', '✎', '☑', '☐', '↶',
+            '↩', '⏏', '◧', '◨', '⬒', '⬓', '⛶', '❐', '⊡', '🔍', '⌨', '✂', '🧹', '↗', '⋯', '‹', '›',
         ];
         for ch in icons {
             let mut px = Pixmap::new(64, 64).unwrap();
@@ -4213,5 +6880,134 @@ mod tests {
                 lit_pixels
             );
         }
+    }
+
+    #[test]
+    fn context_ring_and_scene_config_ui_render_and_hit_test_cleanly() {
+        use crate::config::AppConfig;
+        use crate::context::RingSectorItem;
+
+        let cfg = AppConfig::default();
+        let palette = cfg.resolve_palette();
+        let font = FontRenderer::load_system_cjk();
+        let model = ContextRingModel {
+            center_icon: '📄',
+            tag: "文件".into(),
+            tint: ContextThemeTint::Content,
+            items: vec![
+                RingSectorItem::new("👁 预览", "key:SPACE", CapsuleActionStyle::Primary),
+                RingSectorItem::new("打开", "key:CMD+O", CapsuleActionStyle::Normal),
+                RingSectorItem::new("☐ 多选", "ctx:toggle_multiselect", CapsuleActionStyle::Normal),
+                RingSectorItem::new("✎ 改名", "key:ENTER", CapsuleActionStyle::Normal),
+                RingSectorItem::new("🗑 删除", "ctx:finder_delete", CapsuleActionStyle::Danger),
+                RingSectorItem::new("🪟 窗口", "ctx:flip_window", CapsuleActionStyle::Subtle),
+            ],
+            anchor_click: Some((400.0, 300.0)),
+        };
+
+        // 浮球靠右边缘 -> 自动切为 180° 内向半环，零越界零重叠
+        let ball = (1618, 520, 68u32);
+        let layout = ContextRingLayout::compute(&model, 1.0, 1696, 1200, ball, "ball");
+        assert!(!layout.radial.full_circle);
+        assert_eq!(
+            layout.hit_test(
+                layout.radial.center_local_x as f64,
+                layout.radial.center_local_y as f64
+            ),
+            RadialHit::Center
+        );
+
+        let mut px = Pixmap::new(layout.radial.surf_w * 2, layout.radial.surf_h * 2).unwrap();
+        draw_context_ring(
+            &mut px,
+            2.0,
+            &layout,
+            &model,
+            Some(0),
+            Some(4),
+            None,
+            false,
+            &palette,
+            &font,
+        );
+        assert!(px.data().chunks_exact(4).any(|p| p[3] > 0));
+
+        // 测试可扩展统一设置中心（场景页 + 自定义 App 场景页 + 编辑器页）渲染与命中检测
+        let mut custom_cfg = cfg.smart_context.clone();
+        custom_cfg.app_scenes.push(crate::config::CustomAppSceneConfig {
+            name: "Safari".into(),
+            app_match: "com.apple.safari".into(),
+            enabled: true,
+            icon: "✦".into(),
+            items: vec![ContextActionItemConfig::new("刷新 ⌘R", "key:CMD+R", "primary")],
+        });
+        let mut view = SettingsCenterViewState {
+            nav: SettingsNavTarget::BuiltinScene(0),
+            right_tab: SettingsRightTab::Editor,
+            ..SettingsCenterViewState::default()
+        };
+        let sc_layout = SettingsUiLayout::compute(1696, 1200, &custom_cfg, &view);
+        assert_eq!(
+            sc_layout.hit_test(
+                sc_layout.active_slots[0].down_rect.0 + 4.0,
+                sc_layout.active_slots[0].down_rect.1 + 4.0,
+                &view,
+                true
+            ),
+            SettingsHit::MoveActiveNext(0)
+        );
+        assert_eq!(
+            sc_layout.hit_test(
+                sc_layout.item_action_field.0 + 12.0,
+                sc_layout.item_action_field.1 + 10.0,
+                &view,
+                true
+            ),
+            SettingsHit::EditField(SettingsEditField::ItemAction)
+        );
+
+        let mut cpx = Pixmap::new(
+            (sc_layout.width * 2.0) as u32,
+            (sc_layout.height * 2.0) as u32,
+        )
+        .unwrap();
+        draw_settings(
+            &mut cpx,
+            2.0,
+            &sc_layout,
+            &view,
+            &custom_cfg,
+            false,
+            false,
+            false,
+            true,
+            "last",
+            Some("Safari"),
+            true,
+            &palette,
+            &font,
+        );
+        assert!(cpx.data().chunks_exact(4).any(|p| p[3] > 0));
+
+        view.nav = SettingsNavTarget::AppScene(0);
+        view.right_tab = SettingsRightTab::Library;
+        let app_layout = SettingsUiLayout::compute(1696, 1200, &custom_cfg, &view);
+        draw_settings(
+            &mut cpx,
+            2.0,
+            &app_layout,
+            &view,
+            &custom_cfg,
+            false,
+            false,
+            false,
+            true,
+            "last",
+            Some("Safari"),
+            false,
+            &palette,
+            &font,
+        );
+        assert!(cpx.data().chunks_exact(4).any(|p| p[3] > 0));
     }
 }
