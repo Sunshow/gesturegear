@@ -26,6 +26,8 @@ pub struct AppConfig {
     pub modes: Vec<ModeId>,
     /// 启动时自动恢复上次打开的面板形态（由 state.toml 中的 last_mode 记忆）
     pub restore_last_mode: bool,
+    /// 启动与后台是否自动检查 GitHub Releases 新版本（默认 true：启动 8 秒后及每 6 小时静默检查）
+    pub auto_check_updates: bool,
     /// 单击悬浮球的行为：
     /// - "last"（默认）: 悬浮球态下单击直接打开上次使用的面板；面板态下单击收起回悬浮球
     /// - "cycle"       : 按 modes 顺序循环切换（旧行为）
@@ -476,6 +478,8 @@ pub struct PersistentState {
     /// 统一设置面板位置
     pub settings_x: Option<i32>,
     pub settings_y: Option<i32>,
+    /// 上次退出或切换时面板是否处于展开状态（false/None 表示已收起回纯悬浮球，重启时不再强行弹出面板）
+    pub panels_open: Option<bool>,
     /// 旧版单形态记忆字段（向后兼容自动迁移到 last_layout）
     pub last_mode: Option<ModeId>,
     /// 上次打开的布局标识（如 "agent+keyboard"、"agent" 或自定义布局名）
@@ -505,6 +509,7 @@ impl Default for AppConfig {
                 ModeId::Agent,
             ],
             restore_last_mode: true,
+            auto_check_updates: true,
             ball_tap_mode: "last".into(),
             default_keyboard: "agent".into(),
             trackpad: TrackpadConfig::default(),

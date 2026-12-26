@@ -2,6 +2,7 @@ use std::collections::HashMap;
 #[cfg(target_os = "linux")]
 use std::os::fd::BorrowedFd;
 use std::ptr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tiny_skia::Pixmap;
@@ -78,6 +79,7 @@ use crate::render::{
     SettingsNavTarget, SettingsRightTab, SettingsUiLayout, TrackpadHit, TrackpadZones,
     SETTINGS_ACTION_TEMPLATES, SETTINGS_ITEM_STYLES, TRACKPAD_MIN_SCALE,
 };
+use crate::updater::UpdaterHandle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SurfaceRole {
@@ -844,6 +846,9 @@ pub struct AppState {
     pub input_engine: VirtualInputEngine,
     /// 当前实际加载的配置文件路径（配置界面修改后写回该文件）
     pub config_path: std::path::PathBuf,
+    pub updater: UpdaterHandle,
+    #[allow(dead_code)]
+    last_tray_update_label: String,
 
     // Wayland 全局对象
     #[cfg(target_os = "linux")]
@@ -923,6 +928,11 @@ impl AppState {
             PersistentState::load()
         };
         let font = FontRenderer::load_system_cjk();
+        let updater = UpdaterHandle::new(
+            config.auto_check_updates,
+            Arc::new(|| crate::wake_event_loop()),
+            Arc::new(|| crate::request_stop()),
+        );
 
         Self {
             running: true,
@@ -934,6 +944,8 @@ impl AppState {
             font,
             input_engine: VirtualInputEngine::new(),
             config_path,
+            updater,
+            last_tray_update_label: String::new(),
             #[cfg(target_os = "linux")]
             compositor: None,
             #[cfg(target_os = "linux")]
@@ -1096,8 +1108,9 @@ impl AppState {
             bsize,
         );
 
-        // 记住上次打开的多面板平铺布局：启动时直接恢复，省去重复展开与摆放
-        if self.config.restore_last_mode {
+        // 仅当上次退出前确实有面板处于展开态（panels_open == Some(true)）时才在启动时自动恢复展开；
+        // 若用户之前已点 × 或点悬浮球收起了键盘/面板，重启时保持清爽的纯悬浮球状态。
+        if self.config.restore_last_mode && self.persist.panels_open.unwrap_or(false) {
             if let Some((key, panels)) = self.resolve_saved_last_layout() {
                 self.apply_layout(&key, &panels, qh);
             }
@@ -1487,6 +1500,27 @@ impl AppState {
             self.sync_context_ui(qh);
         }
 
+        // 5b. 检查后台自动更新状态变更（同步 macOS 状态栏文案并重绘设置面板）
+        if self.updater.take_ui_dirty() {
+            let st_snap = self.updater.status();
+            #[cfg(target_os = "macos")]
+            {
+                let lbl = st_snap.tray_menu_label();
+                if lbl != self.last_tray_update_label {
+                    self.last_tray_update_label = lbl.clone();
+                    unsafe {
+                        crate::macos::gg_macos_set_tray_update_label(lbl.as_ptr(), lbl.len());
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = &st_snap;
+
+            if let Some(st) = &mut self.settings_state {
+                st.window.needs_redraw = true;
+            }
+        }
+
         // 6. 检查悬浮球闲置半透明
         if !self.is_idle_dimmed
             && !self.has_any_open_panel()
@@ -1752,6 +1786,8 @@ impl AppState {
                 let view = st.view.clone();
                 let smart_cfg = self.config.smart_context.clone();
                 let restore_last = self.config.restore_last_mode;
+                let auto_upd = self.config.auto_check_updates;
+                let upd_status = self.updater.status();
                 let tap_mode = self.config.ball_tap_mode.clone();
                 let saved_flash = st.saved_flash_until.is_some();
                 let front_hint = if !self.context_engine.last_snapshot.is_finder
@@ -1774,6 +1810,8 @@ impl AppState {
                         kb_open,
                         agent_open,
                         restore_last,
+                        auto_upd,
+                        &upd_status,
                         &tap_mode,
                         front_hint.as_deref(),
                         saved_flash,
@@ -2630,6 +2668,10 @@ impl AppState {
 
         self.active_layout_key = None;
         self.modes.set_mode(ModeId::Ball);
+        if self.persist.panels_open != Some(false) {
+            self.persist.panels_open = Some(false);
+            self.persist.save();
+        }
         self.mark_all_open_panels_dirty();
     }
 
@@ -2720,6 +2762,7 @@ impl AppState {
             self.modes.set_mode(first);
         }
 
+        self.persist.panels_open = Some(true);
         self.persist.last_layout = Some(clean_key.clone());
         self.persist.last_panels = target_panels.clone();
         self.persist.layouts.insert(clean_key, resolved_geom.clone());
@@ -3651,15 +3694,25 @@ impl AppState {
         } else {
             self.last_settings_nav
         };
+        self.open_settings_at_nav(qh, desired_nav, focus_active_scene);
+    }
 
+    fn open_settings_at_nav(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        desired_nav: SettingsNavTarget,
+        force_switch_nav: bool,
+    ) {
         if let Some(st) = &mut self.settings_state {
-            if focus_active_scene {
+            if force_switch_nav {
                 st.view.editing = None;
                 st.view.nav = desired_nav;
                 st.view.selected_item_idx = 0;
                 st.view.active_scroll = 0;
                 st.view.lib_scroll = 0;
+                st.view.notes_scroll = 0;
                 st.view.ensure_nav_visible(&self.config.smart_context);
+                self.last_settings_nav = st.view.nav;
                 st.layout = SettingsUiLayout::compute(
                     self.screen_w,
                     self.screen_h,
@@ -3816,7 +3869,7 @@ impl AppState {
         F: FnOnce(&mut Vec<ContextActionItemConfig>) -> bool,
     {
         match nav {
-            SettingsNavTarget::General => false,
+            SettingsNavTarget::General | SettingsNavTarget::Updates => false,
             SettingsNavTarget::BuiltinScene(idx) => {
                 let sc = ALL_CONTEXT_SCENES[idx.min(ALL_CONTEXT_SCENES.len() - 1)];
                 let mut list = resolved_builtin_scene_items(&self.config.smart_context, sc);
@@ -3976,11 +4029,13 @@ impl AppState {
 
     pub fn reset_all_positions(&mut self, conn: &Connection, qh: &QueueHandle<Self>) {
         self.close_radial_menu();
+        let panels_open = Some(self.has_any_open_panel());
         let last_mode = self.persist.last_mode;
         let last_layout = self.persist.last_layout.clone();
         let last_panels = self.persist.last_panels.clone();
         let profile_idx = self.persist.agent_profile_idx;
         self.persist = PersistentState {
+            panels_open,
             last_mode,
             last_layout,
             last_panels,
@@ -4017,8 +4072,11 @@ impl AppState {
             .as_ref()
             .map(|st| !settings_active_items_for_nav(&self.config.smart_context, st.view.nav).is_empty())
             .unwrap_or(false);
+        let upd_status = self.updater.status();
         if let Some(st) = &mut self.settings_state {
-            let hit = st.layout.hit_test(lx, ly, &st.view, has_active_item);
+            let hit = st
+                .layout
+                .hit_test(lx, ly, &st.view, has_active_item, &upd_status);
             if hit == SettingsHit::HeaderDrag {
                 st.header_grab = Some((st.window.pos.active_x, st.window.pos.active_y, lx, ly));
             }
@@ -4148,6 +4206,7 @@ impl AppState {
                         st.view.selected_item_idx = 0;
                         st.view.active_scroll = 0;
                         st.view.lib_scroll = 0;
+                        st.view.notes_scroll = 0;
                         st.view.right_tab = SettingsRightTab::Library;
                     }
                 }
@@ -4304,6 +4363,45 @@ impl AppState {
                 SettingsHit::ResetAllPositions => {
                     self.reset_all_positions(conn, qh);
                 }
+                SettingsHit::AutoUpdateOn => {
+                    if !self.config.auto_check_updates {
+                        self.config.auto_check_updates = true;
+                        self.updater.set_auto_check_enabled(true);
+                        config_changed = true;
+                    }
+                }
+                SettingsHit::AutoUpdateOff => {
+                    if self.config.auto_check_updates {
+                        self.config.auto_check_updates = false;
+                        self.updater.set_auto_check_enabled(false);
+                        config_changed = true;
+                    }
+                }
+                SettingsHit::CheckUpdatesNow => {
+                    if let Some(st) = &mut self.settings_state {
+                        st.view.notes_scroll = 0;
+                    }
+                    self.updater.check_for_updates_async();
+                }
+                SettingsHit::StartOrRetryUpdate => {
+                    self.updater.start_download_and_install();
+                }
+                SettingsHit::CancelUpdateDownload => {
+                    self.updater.cancel_download();
+                }
+                SettingsHit::OpenReleasePage => {
+                    self.updater.open_release_page();
+                }
+                SettingsHit::NotesScrollPrev => {
+                    if let Some(st) = &mut self.settings_state {
+                        st.view.notes_scroll = st.view.notes_scroll.saturating_sub(1);
+                    }
+                }
+                SettingsHit::NotesScrollNext => {
+                    if let Some(st) = &mut self.settings_state {
+                        st.view.notes_scroll = st.view.notes_scroll.saturating_add(1);
+                    }
+                }
                 SettingsHit::ToggleSceneEnabled => match cur_nav {
                     SettingsNavTarget::BuiltinScene(idx) => {
                         let sc = ALL_CONTEXT_SCENES[idx.min(ALL_CONTEXT_SCENES.len() - 1)];
@@ -4319,7 +4417,7 @@ impl AppState {
                             context_changed = true;
                         }
                     }
-                    SettingsNavTarget::General => {}
+                    SettingsNavTarget::General | SettingsNavTarget::Updates => {}
                 },
                 SettingsHit::ResetCurrentScene => {
                     if let SettingsNavTarget::BuiltinScene(idx) = cur_nav {
@@ -6779,9 +6877,9 @@ impl AppState {
         use crate::macos::{
             GG_EV_CONTEXT_CHANGED, GG_EV_EXTERNAL_MOUSE_DOWN, GG_EV_MOUSE_DOWN,
             GG_EV_MOUSE_DRAGGED, GG_EV_MOUSE_MOVED, GG_EV_MOUSE_UP, GG_EV_RIGHT_MOUSE_DOWN,
-            GG_EV_SCREEN_CHANGED, GG_EV_SCROLL_WHEEL, GG_EV_TRAY_OPEN_AGENT_CONFIG,
-            GG_EV_TRAY_OPEN_CONTEXT_CONFIG, GG_EV_TRAY_OPEN_SETTINGS, GG_EV_TRAY_RESET_POS,
-            GG_EV_TRAY_TOGGLE_PANEL,
+            GG_EV_SCREEN_CHANGED, GG_EV_SCROLL_WHEEL, GG_EV_TRAY_CHECK_UPDATE,
+            GG_EV_TRAY_OPEN_AGENT_CONFIG, GG_EV_TRAY_OPEN_CONTEXT_CONFIG,
+            GG_EV_TRAY_OPEN_SETTINGS, GG_EV_TRAY_RESET_POS, GG_EV_TRAY_TOGGLE_PANEL,
         };
 
         match ev.kind {
@@ -6796,6 +6894,11 @@ impl AppState {
             GG_EV_TRAY_OPEN_CONTEXT_CONFIG => {
                 self.close_radial_menu();
                 self.open_settings_center(qh, true);
+            }
+            GG_EV_TRAY_CHECK_UPDATE => {
+                self.close_radial_menu();
+                self.open_settings_at_nav(qh, SettingsNavTarget::Updates, true);
+                self.updater.check_for_updates_async();
             }
             GG_EV_TRAY_OPEN_AGENT_CONFIG => {
                 self.close_radial_menu();
@@ -7065,6 +7168,15 @@ impl AppState {
                                             .view
                                             .nav_scroll
                                             .saturating_sub((-steps) as usize);
+                                    }
+                                    scrolled = true;
+                                } else if st.view.nav == SettingsNavTarget::Updates {
+                                    if steps > 0 {
+                                        st.view.notes_scroll =
+                                            st.view.notes_scroll.saturating_add(steps as usize);
+                                    } else {
+                                        st.view.notes_scroll =
+                                            st.view.notes_scroll.saturating_sub((-steps) as usize);
                                     }
                                     scrolled = true;
                                 } else if st.view.nav != SettingsNavTarget::General {
@@ -8443,5 +8555,11 @@ mod tests {
         assert!(picker
             .iter()
             .any(|i| i.action == "layout:mouse+agent+keyboard"));
+
+        // 收起面板后应持久化 panels_open = Some(false)，避免重启时误弹已关闭的键盘，同时保留单击浮球记忆的 last_layout
+        app.persist.panels_open = Some(true);
+        app.collapse_all_panels();
+        assert_eq!(app.persist.panels_open, Some(false));
+        assert_eq!(app.persist.last_layout.as_deref(), Some("agent+keyboard"));
     }
 }

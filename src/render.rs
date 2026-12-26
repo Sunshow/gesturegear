@@ -28,6 +28,7 @@ use crate::context::{
 use crate::input::KEY_SPACE;
 use crate::keyboard::{KeyKind, KeyboardLayout, ModifierBank, StickyState, KEYS_87};
 use crate::modes::ModeId;
+use crate::updater::{UpdateState, UpdateStatus};
 
 pub struct FontRenderer {
     fonts: Vec<FontArc>,
@@ -278,6 +279,29 @@ impl FontRenderer {
             }
         }
         self.draw_centered_text(pixmap, text, cx, cy, final_px, color);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_left_text_fitted(
+        &self,
+        pixmap: &mut PixmapMut,
+        text: &str,
+        left_x: f32,
+        cy: f32,
+        px_size: f32,
+        max_width_px: f32,
+        color: RgbaColor,
+    ) {
+        if text.is_empty() || color.a == 0 {
+            return;
+        }
+        let mut final_px = px_size;
+        let mut w = self.measure_text_width(text, px_size);
+        if max_width_px > 4.0 && w > max_width_px {
+            final_px = (px_size * (max_width_px / w)).max(6.5);
+            w = self.measure_text_width(text, final_px);
+        }
+        self.draw_centered_text(pixmap, text, left_x + w * 0.5, cy, final_px, color);
     }
 
     /// 在物理像素坐标系 (cx, cy) 居中绘制抗锯齿文本（支持跨字体符号回退与内置矢量图标兜底）
@@ -4195,9 +4219,10 @@ fn draw_style_chip(
 
 pub const SETTINGS_BASE_W: f64 = 768.0;
 pub const SETTINGS_BASE_H: f64 = 540.0;
-pub const SETTINGS_NAV_VISIBLE_ROWS: usize = 10;
+pub const SETTINGS_NAV_VISIBLE_ROWS: usize = 9;
 pub const SETTINGS_ACTIVE_VISIBLE_ROWS: usize = 7;
 pub const SETTINGS_LIB_VISIBLE_ROWS: usize = 7;
+pub const SETTINGS_NOTES_VISIBLE_ROWS: usize = 8;
 
 pub const SETTINGS_ACTION_TEMPLATES: [(&str, &str, bool); 8] = [
     ("快捷键", "key:CMD+", true),
@@ -4222,6 +4247,7 @@ pub const SETTINGS_ITEM_STYLES: [(&str, &str); 6] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsNavTarget {
     General,
+    Updates,
     BuiltinScene(usize),
     AppScene(usize),
 }
@@ -4246,6 +4272,7 @@ pub struct SettingsCenterViewState {
     pub nav_scroll: usize,
     pub active_scroll: usize,
     pub lib_scroll: usize,
+    pub notes_scroll: usize,
     pub selected_item_idx: usize,
     pub right_tab: SettingsRightTab,
     pub editing: Option<(SettingsEditField, String)>,
@@ -4258,6 +4285,7 @@ impl Default for SettingsCenterViewState {
             nav_scroll: 0,
             active_scroll: 0,
             lib_scroll: 0,
+            notes_scroll: 0,
             selected_item_idx: 0,
             right_tab: SettingsRightTab::Library,
             editing: None,
@@ -4300,7 +4328,7 @@ impl SettingsCenterViewState {
 
     pub fn ensure_nav_visible(&mut self, cfg: &SmartContextConfig) {
         let idx = match self.nav {
-            SettingsNavTarget::General => return,
+            SettingsNavTarget::General | SettingsNavTarget::Updates => return,
             SettingsNavTarget::BuiltinScene(i) => i.min(ALL_CONTEXT_SCENES.len() - 1),
             SettingsNavTarget::AppScene(i) => ALL_CONTEXT_SCENES.len() + i,
         };
@@ -4333,7 +4361,7 @@ pub fn settings_active_items_for_nav(
     nav: SettingsNavTarget,
 ) -> Vec<ContextActionItemConfig> {
     match nav {
-        SettingsNavTarget::General => Vec::new(),
+        SettingsNavTarget::General | SettingsNavTarget::Updates => Vec::new(),
         SettingsNavTarget::BuiltinScene(idx) => {
             let sc = ALL_CONTEXT_SCENES[idx.min(ALL_CONTEXT_SCENES.len() - 1)];
             resolved_builtin_scene_items(cfg, sc)
@@ -4348,7 +4376,7 @@ pub fn settings_active_items_for_nav(
 
 pub fn settings_library_for_nav(nav: SettingsNavTarget) -> Vec<ActionCandidate> {
     match nav {
-        SettingsNavTarget::General => Vec::new(),
+        SettingsNavTarget::General | SettingsNavTarget::Updates => Vec::new(),
         SettingsNavTarget::BuiltinScene(idx) => {
             let sc = ALL_CONTEXT_SCENES[idx.min(ALL_CONTEXT_SCENES.len() - 1)];
             library_candidates_for_builtin_scene(sc)
@@ -4393,6 +4421,15 @@ pub enum SettingsHit {
     OpenAgentConfig,
     ResetAllPositions,
     QuitApp,
+    // 版本与自动更新页
+    AutoUpdateOn,
+    AutoUpdateOff,
+    CheckUpdatesNow,
+    StartOrRetryUpdate,
+    CancelUpdateDownload,
+    OpenReleasePage,
+    NotesScrollPrev,
+    NotesScrollNext,
     // 场景顶栏与自定义 App 场景属性
     ToggleSceneEnabled,
     ResetCurrentScene,
@@ -4430,6 +4467,7 @@ pub struct SettingsUiLayout {
     // 左侧导航几何
     pub sidebar_rect: (f64, f64, f64, f64),
     pub nav_general_btn: (f64, f64, f64, f64),
+    pub nav_updates_btn: (f64, f64, f64, f64),
     pub nav_section_y: f64,
     pub nav_scroll_prev: (f64, f64, f64, f64),
     pub nav_scroll_next: (f64, f64, f64, f64),
@@ -4461,6 +4499,18 @@ pub struct SettingsUiLayout {
     pub gen_label_w: f64,
     pub gen_rows_y: [f64; 7],
     pub gen_note_y: f64,
+    // 版本与自动更新页几何（Updates 视图）
+    pub upd_auto_row_y: f64,
+    pub upd_auto_on: (f64, f64, f64, f64),
+    pub upd_auto_off: (f64, f64, f64, f64),
+    pub upd_status_card_rect: (f64, f64, f64, f64),
+    pub upd_progress_rect: (f64, f64, f64, f64),
+    pub upd_check_btn: (f64, f64, f64, f64),
+    pub upd_primary_btn: (f64, f64, f64, f64),
+    pub upd_open_page_btn: (f64, f64, f64, f64),
+    pub upd_notes_card_rect: (f64, f64, f64, f64),
+    pub upd_notes_scroll_prev: (f64, f64, f64, f64),
+    pub upd_notes_scroll_next: (f64, f64, f64, f64),
     // 场景配置页几何（BuiltinScene / AppScene 视图）
     pub scene_header_rect: (f64, f64, f64, f64),
     pub scene_enable_btn: (f64, f64, f64, f64),
@@ -4524,13 +4574,20 @@ impl SettingsUiLayout {
         let sb_inner_x = pad + (6.0 * s).max(3.5);
         let sb_inner_w = (sidebar_w - (12.0 * s).max(7.0)).max(80.0);
 
+        let nav_btn_h = (31.0 * s).max(19.0);
         let nav_general_btn = (
             sb_inner_x,
             body_y + (6.0 * s).max(3.5),
             sb_inner_w,
-            (33.0 * s).max(20.0),
+            nav_btn_h,
         );
-        let nav_section_y = nav_general_btn.1 + nav_general_btn.3 + (7.0 * s).max(4.0);
+        let nav_updates_btn = (
+            sb_inner_x,
+            nav_general_btn.1 + nav_general_btn.3 + (4.5 * s).max(2.5),
+            sb_inner_w,
+            nav_btn_h,
+        );
+        let nav_section_y = nav_updates_btn.1 + nav_updates_btn.3 + (7.0 * s).max(4.0);
         let nav_step_w = (22.0 * s).max(14.0);
         let nav_step_h = (19.0 * s).max(13.0);
         let nav_scroll_next = (
@@ -4657,6 +4714,59 @@ impl SettingsUiLayout {
             .min(reset_pos_btn.0);
         let gen_label_w = (min_ctrl_x - gen_label_x - (10.0 * s)).max(60.0);
         let gen_note_y = body_y + body_h - (12.0 * s).max(7.0);
+
+        // 2A-2. 版本与自动更新页几何（Updates 视图）
+        let upd_auto_row_y = body_y + (6.0 * s).max(3.5);
+        let upd_auto_off = (gen_right - w72, upd_auto_row_y, w72, gen_btn_h);
+        let upd_auto_on = (
+            upd_auto_off.0 - gap_std - w72,
+            upd_auto_row_y,
+            w72,
+            gen_btn_h,
+        );
+        let upd_card_y = upd_auto_row_y + (52.0 * s).max(32.0);
+        let upd_card_h = (138.0 * s).max(88.0);
+        let upd_status_card_rect = (right_pane_x, upd_card_y, right_pane_w, upd_card_h);
+        let upd_pad = (12.0 * s).max(7.0);
+        let upd_progress_rect = (
+            right_pane_x + upd_pad,
+            upd_card_y + (62.0 * s).max(38.0),
+            (right_pane_w - upd_pad * 2.0).max(80.0),
+            (11.0 * s).max(7.0),
+        );
+        let upd_btn_h = (32.0 * s).max(20.0);
+        let upd_btn_y = upd_card_y + upd_card_h - upd_pad - upd_btn_h;
+        let upd_check_w = (114.0 * s).max(68.0);
+        let upd_page_w = (126.0 * s).max(74.0);
+        let upd_check_btn = (right_pane_x + upd_pad, upd_btn_y, upd_check_w, upd_btn_h);
+        let upd_open_page_btn = (
+            right_edge - upd_pad - upd_page_w,
+            upd_btn_y,
+            upd_page_w,
+            upd_btn_h,
+        );
+        let upd_prim_x = upd_check_btn.0 + upd_check_w + gap_std;
+        let upd_prim_w = (upd_open_page_btn.0 - gap_std - upd_prim_x).max(72.0);
+        let upd_primary_btn = (upd_prim_x, upd_btn_y, upd_prim_w, upd_btn_h);
+
+        let upd_notes_y = upd_card_y + upd_card_h + (10.0 * s).max(6.0);
+        let upd_notes_h = (body_y + body_h - upd_notes_y).max(96.0);
+        let upd_notes_card_rect = (right_pane_x, upd_notes_y, right_pane_w, upd_notes_h);
+        let upd_nstep_w = (24.0 * s).max(15.0);
+        let upd_nstep_h = (21.0 * s).max(14.0);
+        let upd_nhdr_y = upd_notes_y + (7.0 * s).max(4.0);
+        let upd_notes_scroll_next = (
+            right_edge - upd_pad - upd_nstep_w,
+            upd_nhdr_y,
+            upd_nstep_w,
+            upd_nstep_h,
+        );
+        let upd_notes_scroll_prev = (
+            upd_notes_scroll_next.0 - (3.0 * s).max(2.0) - upd_nstep_w,
+            upd_nhdr_y,
+            upd_nstep_w,
+            upd_nstep_h,
+        );
 
         // 2B. 场景详情页（BuiltinScene / AppScene）
         let is_app_scene = matches!(view.nav, SettingsNavTarget::AppScene(_));
@@ -4882,6 +4992,7 @@ impl SettingsUiLayout {
             close_btn,
             sidebar_rect,
             nav_general_btn,
+            nav_updates_btn,
             nav_section_y,
             nav_scroll_prev,
             nav_scroll_next,
@@ -4911,6 +5022,17 @@ impl SettingsUiLayout {
             gen_label_w,
             gen_rows_y,
             gen_note_y,
+            upd_auto_row_y,
+            upd_auto_on,
+            upd_auto_off,
+            upd_status_card_rect,
+            upd_progress_rect,
+            upd_check_btn,
+            upd_primary_btn,
+            upd_open_page_btn,
+            upd_notes_card_rect,
+            upd_notes_scroll_prev,
+            upd_notes_scroll_next,
             scene_header_rect,
             scene_enable_btn,
             scene_reset_or_del_btn,
@@ -4942,13 +5064,23 @@ impl SettingsUiLayout {
         }
     }
 
-    pub fn hit_test(&self, lx: f64, ly: f64, view: &SettingsCenterViewState, has_active_item: bool) -> SettingsHit {
+    pub fn hit_test(
+        &self,
+        lx: f64,
+        ly: f64,
+        view: &SettingsCenterViewState,
+        has_active_item: bool,
+        update_status: &UpdateStatus,
+    ) -> SettingsHit {
         if point_in_rect(lx, ly, self.close_btn) {
             return SettingsHit::CloseBtn;
         }
         // 1. 左侧导航栏命中
         if point_in_rect(lx, ly, self.nav_general_btn) {
             return SettingsHit::SelectNav(SettingsNavTarget::General);
+        }
+        if point_in_rect(lx, ly, self.nav_updates_btn) {
+            return SettingsHit::SelectNav(SettingsNavTarget::Updates);
         }
         if point_in_rect(lx, ly, self.nav_scroll_prev) {
             return SettingsHit::NavScrollPrev;
@@ -5018,6 +5150,37 @@ impl SettingsUiLayout {
                 }
                 if point_in_rect(lx, ly, self.quit_btn) {
                     return SettingsHit::QuitApp;
+                }
+            }
+            SettingsNavTarget::Updates => {
+                if point_in_rect(lx, ly, self.upd_auto_on) {
+                    return SettingsHit::AutoUpdateOn;
+                }
+                if point_in_rect(lx, ly, self.upd_auto_off) {
+                    return SettingsHit::AutoUpdateOff;
+                }
+                if point_in_rect(lx, ly, self.upd_check_btn) {
+                    return SettingsHit::CheckUpdatesNow;
+                }
+                if point_in_rect(lx, ly, self.upd_open_page_btn) {
+                    return SettingsHit::OpenReleasePage;
+                }
+                if point_in_rect(lx, ly, self.upd_primary_btn) {
+                    if update_status.state == UpdateState::Downloading {
+                        return SettingsHit::CancelUpdateDownload;
+                    } else if update_status.has_newer_version() {
+                        return if update_status.can_auto_install {
+                            SettingsHit::StartOrRetryUpdate
+                        } else {
+                            SettingsHit::OpenReleasePage
+                        };
+                    }
+                }
+                if point_in_rect(lx, ly, self.upd_notes_scroll_prev) {
+                    return SettingsHit::NotesScrollPrev;
+                }
+                if point_in_rect(lx, ly, self.upd_notes_scroll_next) {
+                    return SettingsHit::NotesScrollNext;
                 }
             }
             SettingsNavTarget::BuiltinScene(_) | SettingsNavTarget::AppScene(_) => {
@@ -5248,6 +5411,8 @@ pub fn draw_settings(
     keyboard_open: bool,
     agent_open: bool,
     restore_last_mode: bool,
+    auto_check_updates: bool,
+    update_status: &UpdateStatus,
     ball_tap_mode: &str,
     front_app_hint: Option<&str>,
     saved_flash: bool,
@@ -5350,11 +5515,66 @@ pub fn draw_settings(
             hs * out_scale,
             layout.nav_general_btn,
             "⚙  通用与面板设置",
-            10.8 * hs * out_scale,
+            10.6 * hs * out_scale,
             view.nav == SettingsNavTarget::General,
             palette,
             font,
         );
+
+        let upd_nav_label = match update_status.state {
+            UpdateState::Available if !update_status.latest_version.is_empty() => {
+                format!("↑  版本更新 (新 v{})", update_status.latest_version)
+            }
+            UpdateState::Downloading => {
+                format!("↑  正在下载更新 ({}%)", update_status.progress_percent)
+            }
+            UpdateState::Verifying | UpdateState::Installing => "↑  正在安装更新…".to_string(),
+            _ => format!("↑  版本更新 (v{})", update_status.current_version),
+        };
+        if view.nav != SettingsNavTarget::Updates && update_status.state == UpdateState::Available {
+            let (ux, uy, uw, uh) = scale_rect(layout.nav_updates_btn, out_scale);
+            let pad_px = 1.2 * out_scale;
+            fill_rounded_rect(
+                pixmap,
+                ux + pad_px,
+                uy + pad_px,
+                (uw - pad_px * 2.0).max(8.0),
+                (uh - pad_px * 2.0).max(8.0),
+                6.0 * hs * out_scale,
+                green.with_alpha(38),
+            );
+            stroke_rounded_rect(
+                pixmap,
+                ux + pad_px,
+                uy + pad_px,
+                (uw - pad_px * 2.0).max(8.0),
+                (uh - pad_px * 2.0).max(8.0),
+                6.0 * hs * out_scale,
+                1.6 * out_scale,
+                green.with_alpha(230),
+            );
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                &upd_nav_label,
+                ux + uw * 0.5,
+                uy + uh * 0.52,
+                10.4 * hs * out_scale,
+                (uw - 8.0 * out_scale).max(20.0),
+                green,
+            );
+        } else {
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.nav_updates_btn,
+                &upd_nav_label,
+                10.4 * hs * out_scale,
+                view.nav == SettingsNavTarget::Updates,
+                palette,
+                font,
+            );
+        }
 
         let total_scenes = ALL_CONTEXT_SCENES.len() + smart_cfg.app_scenes.len();
         let sec_txt = format!("感应场景 ({})", total_scenes);
@@ -5425,7 +5645,7 @@ pub fn draw_settings(
                         ("✦ 应用".to_string(), false, 0)
                     }
                 }
-                SettingsNavTarget::General => continue,
+                SettingsNavTarget::General | SettingsNavTarget::Updates => continue,
             };
 
             let (rx, ry, rw, rh) = scale_rect(rect, out_scale);
@@ -5792,6 +6012,20 @@ pub fn draw_settings(
             );
         }
 
+        SettingsNavTarget::Updates => {
+            draw_updates_pane(
+                pixmap,
+                out_scale,
+                hs,
+                layout,
+                view,
+                auto_check_updates,
+                update_status,
+                palette,
+                font,
+            );
+        }
+
         SettingsNavTarget::BuiltinScene(b_idx) => {
             let scene = ALL_CONTEXT_SCENES[b_idx.min(ALL_CONTEXT_SCENES.len() - 1)];
             let scene_on = is_builtin_scene_enabled(smart_cfg, scene);
@@ -5986,6 +6220,520 @@ pub fn draw_settings(
             );
 
             draw_scene_columns(pixmap, out_scale, hs, layout, view, smart_cfg, palette, font);
+        }
+    }
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    if bytes == 0 {
+        return "未知大小".into();
+    }
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= MIB {
+        format!("{:.1} MB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} KB", b / KIB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+fn wrap_release_notes_lines(
+    font: &FontRenderer,
+    raw_notes: &str,
+    px_size: f32,
+    max_width_px: f32,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let trimmed = raw_notes.trim();
+    if trimmed.is_empty() {
+        return lines;
+    }
+
+    for raw_line in trimmed.lines() {
+        let mut cleaned = raw_line.trim().replace("**", "").replace('`', "");
+        while let Some(rest) = cleaned.strip_prefix('#') {
+            cleaned = rest.trim_start().to_string();
+        }
+        if let Some(rest) = cleaned
+            .strip_prefix("- ")
+            .or_else(|| cleaned.strip_prefix("* "))
+        {
+            cleaned = format!("• {}", rest.trim());
+        }
+        if cleaned.is_empty() {
+            if !lines.last().map(|l: &String| l.is_empty()).unwrap_or(true) {
+                lines.push(String::new());
+            }
+            continue;
+        }
+
+        let mut cur = String::new();
+        for ch in cleaned.chars() {
+            let mut probe = cur.clone();
+            probe.push(ch);
+            if !cur.is_empty() && max_width_px > 24.0 && font.measure_text_width(&probe, px_size) > max_width_px {
+                lines.push(cur);
+                cur = ch.to_string();
+            } else {
+                cur.push(ch);
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+    }
+    lines
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_success_chip(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    hs: f32,
+    rect: (f64, f64, f64, f64),
+    label: &str,
+    font_px: f32,
+    palette: &ResolvedPalette,
+    font: &FontRenderer,
+) {
+    let (bx, by, bw, bh) = scale_rect(rect, out_scale);
+    let pad_px = 1.2 * out_scale;
+    let rx = bx + pad_px;
+    let ry = by + pad_px;
+    let rw = (bw - pad_px * 2.0).max(8.0);
+    let rh = (bh - pad_px * 2.0).max(8.0);
+    let (fill, border, bw_px, fg, _) =
+        resolve_agent_card_colors(AgentCardStyle::Success, true, out_scale, palette);
+    fill_rounded_rect(pixmap, rx, ry, rw, rh, 6.0 * hs * out_scale, fill);
+    stroke_rounded_rect(pixmap, rx, ry, rw, rh, 6.0 * hs * out_scale, bw_px, border);
+    font.draw_text_fitted(
+        &mut pixmap.as_mut(),
+        label,
+        rx + rw * 0.5,
+        ry + rh * 0.52,
+        font_px,
+        (rw - 8.0 * out_scale).max(12.0),
+        fg,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_updates_pane(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    hs: f32,
+    layout: &SettingsUiLayout,
+    view: &SettingsCenterViewState,
+    auto_check_updates: bool,
+    status: &UpdateStatus,
+    palette: &ResolvedPalette,
+    font: &FontRenderer,
+) {
+    let green = RgbaColor::new(52, 211, 153, 255);
+    let red = RgbaColor::new(248, 113, 113, 255);
+    let amber = RgbaColor::new(251, 191, 36, 255);
+
+    // 1. 顶部自动检查更新开关行
+    draw_settings_row(
+        pixmap,
+        out_scale,
+        layout,
+        layout.upd_auto_row_y,
+        "自动检查版本更新",
+        "启动 8 秒后及后台每 6 小时静默检查 GitHub Releases 最新版",
+        font,
+        palette,
+    );
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs * out_scale,
+        layout.upd_auto_on,
+        "开启",
+        10.8 * hs * out_scale,
+        auto_check_updates,
+        palette,
+        font,
+    );
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs * out_scale,
+        layout.upd_auto_off,
+        "关闭",
+        10.8 * hs * out_scale,
+        !auto_check_updates,
+        palette,
+        font,
+    );
+
+    // 2. 版本状态、进度条与一键安装卡片
+    let (cx, cy, cw, ch) = scale_rect(layout.upd_status_card_rect, out_scale);
+    let cr = 11.0 * hs * out_scale;
+    let card_border = match status.state {
+        UpdateState::Available | UpdateState::Verifying | UpdateState::Installing => {
+            green.with_alpha(190)
+        }
+        UpdateState::Downloading => palette.accent.with_alpha(205),
+        UpdateState::Error => red.with_alpha(190),
+        _ => palette.accent.with_alpha(95),
+    };
+    fill_rounded_rect(pixmap, cx, cy, cw, ch, cr, palette.fg.with_alpha(12));
+    stroke_rounded_rect(pixmap, cx, cy, cw, ch, cr, 1.25 * out_scale, card_border);
+
+    let pad_x = 13.0 * hs * out_scale;
+    let inner_left = cx + pad_x;
+    let inner_w = (cw - pad_x * 2.0).max(60.0);
+
+    let ver_headline = if status.has_newer_version() {
+        let pkg_info = if !status.asset_name.is_empty() {
+            format!("  ·  {} ({})", status.asset_name, format_byte_size(status.asset_size))
+        } else {
+            String::new()
+        };
+        format!(
+            "当前版本 v{}   →   最新版本 v{}{}",
+            status.current_version, status.latest_version, pkg_info
+        )
+    } else {
+        let pub_part = if !status.published_at.is_empty() {
+            let date_only = status
+                .published_at
+                .split('T')
+                .next()
+                .unwrap_or(&status.published_at);
+            format!("  ·  最近发布 {}", date_only)
+        } else {
+            String::new()
+        };
+        format!(
+            "当前版本: v{}  ({} / {}){}",
+            status.current_version,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            pub_part
+        )
+    };
+    font.draw_left_text_fitted(
+        &mut pixmap.as_mut(),
+        &ver_headline,
+        inner_left,
+        cy + 20.0 * hs * out_scale,
+        11.6 * hs * out_scale,
+        inner_w,
+        palette.fg.with_alpha(248),
+    );
+
+    let (state_text, state_col) = match status.state {
+        UpdateState::Idle => (
+            "尚未检查更新，点击下方「立即检查更新」获取最新版本状态".to_string(),
+            palette.fg.with_alpha(158),
+        ),
+        UpdateState::Checking => (
+            "正在连接 GitHub Releases 检查最新版本…".to_string(),
+            palette.accent,
+        ),
+        UpdateState::UpToDate => (
+            format!("✓ 当前已是最新版本 (v{})", status.current_version),
+            green,
+        ),
+        UpdateState::Available => {
+            if status.can_auto_install {
+                (
+                    format!(
+                        "★ 发现新版本 v{}，支持 SHA-256 与代码签名校验后一键无缝覆盖重启",
+                        status.latest_version
+                    ),
+                    green,
+                )
+            } else if status.asset_name.is_empty() {
+                (
+                    format!(
+                        "★ 发现新版本 v{}（未匹配到当前架构安装包，请前往发布页下载）",
+                        status.latest_version
+                    ),
+                    amber,
+                )
+            } else {
+                (
+                    format!("★ 发现新版本 v{}（{}）", status.latest_version, status.install_mode_hint),
+                    amber,
+                )
+            }
+        }
+        UpdateState::Downloading => {
+            let dl_str = format_byte_size(status.downloaded_bytes);
+            let tot_str = if status.total_bytes > 0 {
+                format_byte_size(status.total_bytes)
+            } else {
+                "未知".into()
+            };
+            (
+                format!(
+                    "↓ 正在下载更新包 {}%  ({} / {})",
+                    status.progress_percent, dl_str, tot_str
+                ),
+                palette.accent,
+            )
+        }
+        UpdateState::Verifying => (
+            "✓ 下载完成，正在校验 SHA-256 摘要与代码签名完整性…".to_string(),
+            green,
+        ),
+        UpdateState::Installing => (
+            "✓ 校验通过，正在挂载解包并无缝覆盖重启 GestureGear…".to_string(),
+            green,
+        ),
+        UpdateState::Error => (
+            format!("! {}", status.last_error),
+            red,
+        ),
+    };
+    font.draw_left_text_fitted(
+        &mut pixmap.as_mut(),
+        &state_text,
+        inner_left,
+        cy + 42.0 * hs * out_scale,
+        10.2 * hs * out_scale,
+        inner_w,
+        state_col,
+    );
+
+    if matches!(
+        status.state,
+        UpdateState::Downloading | UpdateState::Verifying | UpdateState::Installing
+    ) {
+        let (px, py, pw, ph) = scale_rect(layout.upd_progress_rect, out_scale);
+        let pr = ph * 0.5;
+        fill_rounded_rect(pixmap, px, py, pw, ph, pr, palette.fg.with_alpha(26));
+        let pct = if matches!(status.state, UpdateState::Verifying | UpdateState::Installing) {
+            1.0
+        } else {
+            (status.progress_percent as f32 / 100.0).clamp(0.03, 1.0)
+        };
+        let fill_w = (pw * pct).max(ph);
+        let bar_col = if matches!(status.state, UpdateState::Verifying | UpdateState::Installing) {
+            green
+        } else {
+            palette.accent
+        };
+        fill_rounded_rect(pixmap, px, py, fill_w, ph, pr, bar_col);
+    } else if !status.install_mode_hint.is_empty() {
+        font.draw_left_text_fitted(
+            &mut pixmap.as_mut(),
+            &format!("更新方式: {}", status.install_mode_hint),
+            inner_left,
+            cy + 64.0 * hs * out_scale,
+            9.2 * hs * out_scale,
+            inner_w,
+            palette.fg.with_alpha(132),
+        );
+    }
+
+    let check_busy = matches!(
+        status.state,
+        UpdateState::Checking
+            | UpdateState::Downloading
+            | UpdateState::Verifying
+            | UpdateState::Installing
+    );
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs * out_scale,
+        layout.upd_check_btn,
+        if status.state == UpdateState::Checking {
+            "正在检查…"
+        } else {
+            "立即检查更新"
+        },
+        10.2 * hs * out_scale,
+        !check_busy && status.state == UpdateState::Idle,
+        palette,
+        font,
+    );
+
+    if status.state == UpdateState::Downloading {
+        draw_danger_chip(
+            pixmap,
+            out_scale,
+            hs,
+            layout.upd_primary_btn,
+            "取消下载",
+            10.4 * hs * out_scale,
+            palette,
+            font,
+        );
+    } else if matches!(status.state, UpdateState::Verifying | UpdateState::Installing) {
+        draw_success_chip(
+            pixmap,
+            out_scale,
+            hs,
+            layout.upd_primary_btn,
+            "正在自动安装并重启…",
+            10.4 * hs * out_scale,
+            palette,
+            font,
+        );
+    } else if status.has_newer_version() {
+        if status.can_auto_install {
+            let lbl = if status.state == UpdateState::Error {
+                format!("重试下载并更新 v{}", status.latest_version)
+            } else {
+                format!("一键下载并更新重启 (v{})", status.latest_version)
+            };
+            draw_success_chip(
+                pixmap,
+                out_scale,
+                hs,
+                layout.upd_primary_btn,
+                &lbl,
+                10.4 * hs * out_scale,
+                palette,
+                font,
+            );
+        } else {
+            let lbl = format!("手动下载 v{} 安装包 ↗", status.latest_version);
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.upd_primary_btn,
+                &lbl,
+                10.2 * hs * out_scale,
+                true,
+                palette,
+                font,
+            );
+        }
+    }
+
+    draw_header_chip(
+        pixmap,
+        out_scale,
+        hs * out_scale,
+        layout.upd_open_page_btn,
+        "GitHub 发布页 ↗",
+        10.2 * hs * out_scale,
+        false,
+        palette,
+        font,
+    );
+
+    // 3. 更新日志（Release Notes）可滚动预览卡片
+    let (nx, ny, nw, nh) = scale_rect(layout.upd_notes_card_rect, out_scale);
+    fill_rounded_rect(pixmap, nx, ny, nw, nh, cr, palette.fg.with_alpha(10));
+    stroke_rounded_rect(
+        pixmap,
+        nx,
+        ny,
+        nw,
+        nh,
+        cr,
+        1.0 * out_scale,
+        palette.fg.with_alpha(38),
+    );
+
+    let notes_title = if !status.latest_version.is_empty() {
+        format!("v{} 版本更新说明", status.latest_version)
+    } else {
+        "版本更新说明 (Release Notes)".to_string()
+    };
+    let nhdr_cy =
+        (layout.upd_notes_scroll_prev.1 + layout.upd_notes_scroll_prev.3 * 0.52) as f32 * out_scale;
+    let ntitle_max_w = ((layout.upd_notes_scroll_prev.0 - layout.upd_notes_card_rect.0 - 18.0)
+        .max(60.0) as f32)
+        * out_scale;
+    font.draw_left_text_fitted(
+        &mut pixmap.as_mut(),
+        &notes_title,
+        nx + pad_x,
+        nhdr_cy,
+        10.6 * hs * out_scale,
+        ntitle_max_w,
+        palette.fg.with_alpha(228),
+    );
+
+    let line_px = 9.8 * hs * out_scale;
+    let content_w = (nw - pad_x * 2.0).max(60.0);
+    let wrapped = wrap_release_notes_lines(font, &status.release_notes, line_px, content_w);
+
+    if wrapped.len() > SETTINGS_NOTES_VISIBLE_ROWS {
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs * out_scale,
+            layout.upd_notes_scroll_prev,
+            "▲",
+            9.2 * hs * out_scale,
+            false,
+            palette,
+            font,
+        );
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs * out_scale,
+            layout.upd_notes_scroll_next,
+            "▼",
+            9.2 * hs * out_scale,
+            false,
+            palette,
+            font,
+        );
+    }
+
+    if wrapped.is_empty() {
+        let placeholder = if status.state == UpdateState::Checking {
+            "正在拉取版本更新日志…"
+        } else {
+            "点击上方「立即检查更新」可拉取最新版本的 Release Notes 详情"
+        };
+        font.draw_text_fitted(
+            &mut pixmap.as_mut(),
+            placeholder,
+            nx + nw * 0.5,
+            ny + nh * 0.56,
+            10.0 * hs * out_scale,
+            content_w,
+            palette.fg.with_alpha(122),
+        );
+    } else {
+        let max_scroll = wrapped.len().saturating_sub(SETTINGS_NOTES_VISIBLE_ROWS);
+        let start = view.notes_scroll.min(max_scroll);
+        let top_y = (layout.upd_notes_scroll_prev.1 + layout.upd_notes_scroll_prev.3) as f32
+            * out_scale
+            + 13.0 * hs * out_scale;
+        let avail_h = (ny + nh - 8.0 * hs * out_scale - top_y).max(32.0);
+        let step_y = (avail_h / SETTINGS_NOTES_VISIBLE_ROWS as f32).max(12.0 * hs * out_scale);
+
+        for (i, line) in wrapped
+            .iter()
+            .skip(start)
+            .take(SETTINGS_NOTES_VISIBLE_ROWS)
+            .enumerate()
+        {
+            if line.is_empty() {
+                continue;
+            }
+            let ly = top_y + (i as f32) * step_y;
+            let col = if line.starts_with("• ") {
+                palette.fg.with_alpha(228)
+            } else {
+                palette.accent.with_alpha(232)
+            };
+            font.draw_left_text_fitted(
+                &mut pixmap.as_mut(),
+                line,
+                nx + pad_x,
+                ly,
+                line_px,
+                content_w,
+                col,
+            );
         }
     }
 }
@@ -6624,17 +7372,29 @@ mod tests {
     fn unified_settings_layout_hits_all_controls() {
         let cfg = SmartContextConfig::default();
         let view = SettingsCenterViewState::default();
+        let upd = UpdateStatus::default();
         let l = SettingsUiLayout::compute(1696, 1200, &cfg, &view);
         assert_eq!(
-            l.hit_test(l.close_btn.0 + 5.0, l.close_btn.1 + 5.0, &view, false),
+            l.hit_test(l.close_btn.0 + 5.0, l.close_btn.1 + 5.0, &view, false, &upd),
             SettingsHit::CloseBtn
+        );
+        assert_eq!(
+            l.hit_test(
+                l.nav_updates_btn.0 + 10.0,
+                l.nav_updates_btn.1 + 10.0,
+                &view,
+                false,
+                &upd
+            ),
+            SettingsHit::SelectNav(SettingsNavTarget::Updates)
         );
         assert_eq!(
             l.hit_test(
                 l.nav_scene_rows[0].1 .0 + 10.0,
                 l.nav_scene_rows[0].1 .1 + 10.0,
                 &view,
-                false
+                false,
+                &upd
             ),
             SettingsHit::SelectNav(SettingsNavTarget::BuiltinScene(0))
         );
@@ -6643,24 +7403,25 @@ mod tests {
                 l.add_app_scene_btn.0 + 10.0,
                 l.add_app_scene_btn.1 + 10.0,
                 &view,
-                false
+                false,
+                &upd
             ),
             SettingsHit::AddAppScene
         );
         assert_eq!(
-            l.hit_test(l.toggle_mouse.0 + 5.0, l.toggle_mouse.1 + 5.0, &view, false),
+            l.hit_test(l.toggle_mouse.0 + 5.0, l.toggle_mouse.1 + 5.0, &view, false, &upd),
             SettingsHit::ToggleMousePanel
         );
         assert_eq!(
-            l.hit_test(l.toggle_kb.0 + 5.0, l.toggle_kb.1 + 5.0, &view, false),
+            l.hit_test(l.toggle_kb.0 + 5.0, l.toggle_kb.1 + 5.0, &view, false, &upd),
             SettingsHit::ToggleKeyboardPanel
         );
         assert_eq!(
-            l.hit_test(l.toggle_agent.0 + 5.0, l.toggle_agent.1 + 5.0, &view, false),
+            l.hit_test(l.toggle_agent.0 + 5.0, l.toggle_agent.1 + 5.0, &view, false, &upd),
             SettingsHit::ToggleAgentPanel
         );
         assert_eq!(
-            l.hit_test(l.retile_btn.0 + 5.0, l.retile_btn.1 + 5.0, &view, false),
+            l.hit_test(l.retile_btn.0 + 5.0, l.retile_btn.1 + 5.0, &view, false, &upd),
             SettingsHit::RetileLayout
         );
         assert_eq!(
@@ -6668,7 +7429,8 @@ mod tests {
                 l.smart_ctx_toggle.0 + 5.0,
                 l.smart_ctx_toggle.1 + 5.0,
                 &view,
-                false
+                false,
+                &upd
             ),
             SettingsHit::ToggleSmartContext
         );
@@ -6677,7 +7439,8 @@ mod tests {
                 l.smart_ctx_pos_ball.0 + 5.0,
                 l.smart_ctx_pos_ball.1 + 5.0,
                 &view,
-                false
+                false,
+                &upd
             ),
             SettingsHit::SmartContextPosBall
         );
@@ -6686,7 +7449,8 @@ mod tests {
                 l.smart_ctx_pos_cursor.0 + 5.0,
                 l.smart_ctx_pos_cursor.1 + 5.0,
                 &view,
-                false
+                false,
+                &upd
             ),
             SettingsHit::SmartContextPosCursor
         );
@@ -6695,12 +7459,13 @@ mod tests {
                 l.agent_config_btn.0 + 5.0,
                 l.agent_config_btn.1 + 5.0,
                 &view,
-                false
+                false,
+                &upd
             ),
             SettingsHit::OpenAgentConfig
         );
         assert_eq!(
-            l.hit_test(l.quit_btn.0 + 5.0, l.quit_btn.1 + 5.0, &view, false),
+            l.hit_test(l.quit_btn.0 + 5.0, l.quit_btn.1 + 5.0, &view, false, &upd),
             SettingsHit::QuitApp
         );
     }
@@ -6946,13 +7711,15 @@ mod tests {
             right_tab: SettingsRightTab::Editor,
             ..SettingsCenterViewState::default()
         };
+        let dummy_upd = UpdateStatus::default();
         let sc_layout = SettingsUiLayout::compute(1696, 1200, &custom_cfg, &view);
         assert_eq!(
             sc_layout.hit_test(
                 sc_layout.active_slots[0].down_rect.0 + 4.0,
                 sc_layout.active_slots[0].down_rect.1 + 4.0,
                 &view,
-                true
+                true,
+                &dummy_upd,
             ),
             SettingsHit::MoveActiveNext(0)
         );
@@ -6961,7 +7728,8 @@ mod tests {
                 sc_layout.item_action_field.0 + 12.0,
                 sc_layout.item_action_field.1 + 10.0,
                 &view,
-                true
+                true,
+                &dummy_upd,
             ),
             SettingsHit::EditField(SettingsEditField::ItemAction)
         );
@@ -6981,6 +7749,8 @@ mod tests {
             false,
             false,
             true,
+            true,
+            &dummy_upd,
             "last",
             Some("Safari"),
             true,
@@ -7002,8 +7772,64 @@ mod tests {
             false,
             false,
             true,
+            true,
+            &dummy_upd,
             "last",
             Some("Safari"),
+            false,
+            &palette,
+            &font,
+        );
+        assert!(cpx.data().chunks_exact(4).any(|p| p[3] > 0));
+
+        // 测试新增的「版本与自动更新」设置页渲染与一键更新按钮命中检测
+        view.nav = SettingsNavTarget::Updates;
+        let upd_avail = UpdateStatus {
+            state: UpdateState::Available,
+            current_version: "0.2.0".into(),
+            latest_version: "0.3.0".into(),
+            release_notes: "## 新特性\n- 内置跨平台自动检查更新与 SHA-256 校验\n- 支持一键无缝覆盖重启".into(),
+            asset_name: "GestureGear_0.3.0_darwin_arm64.dmg".into(),
+            asset_size: 2_516_582,
+            can_auto_install: true,
+            install_mode_hint: "macOS 应用包无缝覆盖并自动重启".into(),
+            ..UpdateStatus::default()
+        };
+        let upd_layout = SettingsUiLayout::compute(1696, 1200, &custom_cfg, &view);
+        assert_eq!(
+            upd_layout.hit_test(
+                upd_layout.nav_updates_btn.0 + 10.0,
+                upd_layout.nav_updates_btn.1 + 10.0,
+                &view,
+                false,
+                &upd_avail,
+            ),
+            SettingsHit::SelectNav(SettingsNavTarget::Updates)
+        );
+        assert_eq!(
+            upd_layout.hit_test(
+                upd_layout.upd_primary_btn.0 + 12.0,
+                upd_layout.upd_primary_btn.1 + 10.0,
+                &view,
+                false,
+                &upd_avail,
+            ),
+            SettingsHit::StartOrRetryUpdate
+        );
+        draw_settings(
+            &mut cpx,
+            2.0,
+            &upd_layout,
+            &view,
+            &custom_cfg,
+            false,
+            false,
+            false,
+            true,
+            true,
+            &upd_avail,
+            "last",
+            None,
             false,
             &palette,
             &font,

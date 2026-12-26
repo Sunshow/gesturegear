@@ -40,6 +40,7 @@ enum {
     GG_EV_TRAY_RESET_POS = 12,
     GG_EV_CONTEXT_CHANGED = 13,
     GG_EV_TRAY_OPEN_CONTEXT_CONFIG = 14,
+    GG_EV_TRAY_CHECK_UPDATE = 15,
 };
 
 enum {
@@ -259,6 +260,7 @@ static dispatch_source_t g_sigint_source = nil;
 static dispatch_source_t g_sigterm_source = nil;
 static CGEventSourceRef g_event_source = NULL;
 static NSStatusItem *g_status_item = nil;
+static NSMenuItem *g_update_menu_item = nil;
 
 // 智能上下文感知与触屏多选全局状态（均在主线程 RunLoop 访问）
 static NSHashTable<NSWindow *> *g_live_panels = nil;
@@ -496,6 +498,7 @@ static CGEventRef gg_multiselect_tap_cb(CGEventTapProxy proxy, CGEventType type,
 - (void)onOpenSettings:(id)sender;
 - (void)onOpenContextConfig:(id)sender;
 - (void)onOpenAgentConfig:(id)sender;
+- (void)onCheckUpdate:(id)sender;
 - (void)onResetPos:(id)sender;
 - (void)onQuit:(id)sender;
 @end
@@ -526,6 +529,13 @@ static CGEventRef gg_multiselect_tap_cb(CGEventTapProxy proxy, CGEventType type,
     (void)sender;
     GgMacRawEvent ev = {0};
     ev.kind = GG_EV_TRAY_OPEN_AGENT_CONFIG;
+    gg_rust_push_macos_event(ev);
+    gg_post_wakeup_event();
+}
+- (void)onCheckUpdate:(id)sender {
+    (void)sender;
+    GgMacRawEvent ev = {0};
+    ev.kind = GG_EV_TRAY_CHECK_UPDATE;
     gg_rust_push_macos_event(ev);
     gg_post_wakeup_event();
 }
@@ -605,6 +615,12 @@ static void gg_setup_status_bar_item(void) {
     [menu addItem:agentCfgItem];
 
     [menu addItem:[NSMenuItem separatorItem]];
+
+    g_update_menu_item = [[NSMenuItem alloc] initWithTitle:@"检查更新…"
+                                                    action:@selector(onCheckUpdate:)
+                                             keyEquivalent:@""];
+    g_update_menu_item.target = g_tray_target;
+    [menu addItem:g_update_menu_item];
 
     NSMenuItem *resetItem = [[NSMenuItem alloc] initWithTitle:@"重置所有面板位置"
                                                        action:@selector(onResetPos:)
@@ -2190,5 +2206,26 @@ size_t gg_macos_clipboard_get_utf8(uint8_t *utf8_buf, size_t utf8_cap) {
             return toCopy;
         }
         return len;
+    }
+}
+
+void gg_macos_post_wakeup(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gg_post_wakeup_event();
+    });
+}
+
+void gg_macos_set_tray_update_label(const uint8_t *utf8_ptr, size_t utf8_len) {
+    @autoreleasepool {
+        if (utf8_ptr == NULL || utf8_len == 0) return;
+        NSString *label = [[NSString alloc] initWithBytes:utf8_ptr
+                                                   length:utf8_len
+                                                 encoding:NSUTF8StringEncoding];
+        if (label == nil || label.length == 0) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (g_update_menu_item != nil && ![g_update_menu_item.title isEqualToString:label]) {
+                g_update_menu_item.title = label;
+            }
+        });
     }
 }

@@ -10,10 +10,13 @@ mod keyboard;
 mod macos;
 mod modes;
 mod render;
+mod updater;
 
 use std::env;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_os = "linux")]
@@ -23,10 +26,30 @@ use crate::app::AppState;
 use crate::config::AppConfig;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+static LINUX_WAKE_FD_W: AtomicI32 = AtomicI32::new(-1);
+
+pub fn wake_event_loop() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        macos::gg_macos_post_wakeup();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let fd = LINUX_WAKE_FD_W.load(Ordering::Relaxed);
+        if fd >= 0 {
+            let byte: u8 = 1;
+            unsafe {
+                let _ = libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
+            }
+        }
+    }
+}
 
 #[allow(dead_code)]
 pub fn request_stop() {
     STOP_REQUESTED.store(true, Ordering::Relaxed);
+    wake_event_loop();
 }
 
 #[cfg(target_os = "linux")]
@@ -136,6 +159,14 @@ fn run_linux(cfg: AppConfig, reset_pos: bool, config_path: std::path::PathBuf) {
     }
     let _ = event_queue.roundtrip(&mut state);
 
+    let mut wake_pipe = [-1i32; 2];
+    unsafe {
+        if libc::pipe2(wake_pipe.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) == 0 {
+            LINUX_WAKE_FD_W.store(wake_pipe[1], Ordering::Relaxed);
+        }
+    }
+    state.updater.start();
+
     while state.running && !STOP_REQUESTED.load(Ordering::Relaxed) {
         if let Err(e) = event_queue.dispatch_pending(&mut state) {
             eprintln!("[gesturegear] 事件派发错误: {}", e);
@@ -151,21 +182,52 @@ fn run_linux(cfg: AppConfig, reset_pos: bool, config_path: std::path::PathBuf) {
 
         if let Some(read_guard) = event_queue.prepare_read() {
             let fd = read_guard.connection_fd().as_raw_fd();
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-            if ret > 0 && (pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
-                if let Err(e) = read_guard.read() {
-                    if !matches!(e, wayland_client::backend::WaylandError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::WouldBlock) {
-                        eprintln!("[gesturegear] Wayland 读取断开: {}", e);
-                        break;
+            let mut pfds = [
+                libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_pipe[0],
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let nfds = if wake_pipe[0] >= 0 { 2 } else { 1 };
+            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+            if ret > 0 {
+                if wake_pipe[0] >= 0 && (pfds[1].revents & libc::POLLIN) != 0 {
+                    let mut drain = [0u8; 64];
+                    unsafe {
+                        while libc::read(
+                            wake_pipe[0],
+                            drain.as_mut_ptr() as *mut libc::c_void,
+                            drain.len(),
+                        ) > 0
+                        {}
+                    }
+                }
+                if (pfds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
+                    if let Err(e) = read_guard.read() {
+                        if !matches!(e, wayland_client::backend::WaylandError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::WouldBlock) {
+                            eprintln!("[gesturegear] Wayland 读取断开: {}", e);
+                            break;
+                        }
                     }
                 }
             }
-            // 若超时或被信号打断，read_guard 离开作用域自动 drop cancel_read
+            // 若超时或被唤醒管道打断，read_guard 离开作用域自动 drop cancel_read
+        }
+    }
+
+    LINUX_WAKE_FD_W.store(-1, Ordering::Relaxed);
+    unsafe {
+        if wake_pipe[0] >= 0 {
+            libc::close(wake_pipe[0]);
+        }
+        if wake_pipe[1] >= 0 {
+            libc::close(wake_pipe[1]);
         }
     }
 }
@@ -205,6 +267,7 @@ fn run_macos(cfg: AppConfig, reset_pos: bool, config_path: std::path::PathBuf) {
     if !state.running {
         std::process::exit(1);
     }
+    state.updater.start();
     state.tick_timers_and_render(&conn, &qh);
 
     while state.running && !STOP_REQUESTED.load(Ordering::Relaxed) {

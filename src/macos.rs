@@ -35,6 +35,7 @@ pub const GG_EV_TRAY_OPEN_AGENT_CONFIG: u32 = 11;
 pub const GG_EV_TRAY_RESET_POS: u32 = 12;
 pub const GG_EV_CONTEXT_CHANGED: u32 = 13;
 pub const GG_EV_TRAY_OPEN_CONTEXT_CONFIG: u32 = 14;
+pub const GG_EV_TRAY_CHECK_UPDATE: u32 = 15;
 
 pub const GG_WIN_ACT_LEFT_HALF: u32 = 1;
 pub const GG_WIN_ACT_RIGHT_HALF: u32 = 2;
@@ -164,6 +165,8 @@ extern "C" {
     pub fn gg_macos_clipboard_set_plain_utf8(utf8_ptr: *const u8, utf8_len: usize) -> bool;
     pub fn gg_macos_clipboard_get_utf8(utf8_buf: *mut u8, utf8_cap: usize) -> usize;
     pub fn gg_macos_open_accessibility_settings();
+    pub fn gg_macos_post_wakeup();
+    pub fn gg_macos_set_tray_update_label(utf8_ptr: *const u8, utf8_len: usize);
 }
 
 #[derive(Default, Clone, Copy)]
