@@ -85,13 +85,12 @@ use crate::t9_engine::{
 #[cfg(target_os = "linux")]
 use crate::render::copy_pixmap_to_argb8888;
 use crate::render::{
-    draw_agent_config, draw_agent_pad, draw_ball, draw_context_ring, draw_edge_swipe_wave,
-    draw_home_bar, draw_home_bar_grab_pill, draw_keyboard, draw_radial_menu,
-    draw_selection_teardrop, draw_settings, draw_trackpad, selection_handle_tip_from_window,
-    selection_handle_window_origin, settings_active_items_for_nav, settings_library_for_nav,
-    ContextRingLayout, FontRenderer, HomeBarVisualState, RadialHit, RadialLayout,
-    SettingsCenterViewState, SettingsEditField, SettingsHit, SettingsNavTarget, SettingsRightTab,
-    SettingsUiLayout, TrackpadHit, TrackpadZones, EDGE_WAVE_WIN_H, EDGE_WAVE_WIN_W,
+    draw_agent_config, draw_agent_pad, draw_ball, draw_context_ring, draw_home_bar,
+    draw_home_bar_grab_pill, draw_keyboard, draw_radial_menu, draw_selection_teardrop,
+    draw_settings, draw_trackpad, selection_handle_tip_from_window, selection_handle_window_origin,
+    settings_active_items_for_nav, settings_library_for_nav, ContextRingLayout, FontRenderer,
+    HomeBarVisualState, RadialHit, RadialLayout, SettingsCenterViewState, SettingsEditField,
+    SettingsHit, SettingsNavTarget, SettingsRightTab, SettingsUiLayout, TrackpadHit, TrackpadZones,
     HOME_BAR_GRAB_H, HOME_BAR_GRAB_W, HOME_BAR_WIN_H, HOME_BAR_WIN_W, SEL_HANDLE_H, SEL_HANDLE_W,
     SETTINGS_ACTION_TEMPLATES, SETTINGS_ITEM_STYLES, TRACKPAD_MIN_SCALE,
 };
@@ -109,7 +108,6 @@ pub enum SurfaceRole {
     SelHandleStart = 8,
     SelHandleEnd = 9,
     HomeBar = 12,
-    EdgeSwipe = 13,
     NineGrid = 14,
     HomeBarHud = 15,
 }
@@ -128,7 +126,6 @@ impl SurfaceRole {
             8 => Some(Self::SelHandleStart),
             9 => Some(Self::SelHandleEnd),
             12 => Some(Self::HomeBar),
-            13 => Some(Self::EdgeSwipe),
             14 => Some(Self::NineGrid),
             15 => Some(Self::HomeBarHud),
             _ => None,
@@ -908,16 +905,6 @@ struct HomeBarState {
     flash_until: Option<Instant>,
 }
 
-struct EdgeSwipeWaveState {
-    window: LayerWindow,
-    is_left: bool,
-    pull_px: f32,
-    ready: bool,
-    points_left: bool,
-    use_ring_icon: bool,
-    visible: bool,
-}
-
 pub struct AppState {
     pub running: bool,
     pub config: AppConfig,
@@ -985,7 +972,6 @@ pub struct AppState {
     selection_handles_state: Option<SelectionHandlesState>,
     home_bar_grabs: Vec<HomeBarGrabSlot>,
     home_bar_state: Option<HomeBarState>,
-    edge_wave_state: Option<EdgeSwipeWaveState>,
     pub voice_tap_recording: bool,
     pub capturing_voice_key: bool,
     pending_context_refresh_at: Option<Instant>,
@@ -1088,7 +1074,6 @@ impl AppState {
             selection_handles_state: None,
             home_bar_grabs: Vec::new(),
             home_bar_state: None,
-            edge_wave_state: None,
             voice_tap_recording: false,
             capturing_voice_key: false,
             pending_context_refresh_at: None,
@@ -1775,9 +1760,6 @@ impl AppState {
         if let Some(hb) = &mut self.home_bar_state {
             hb.window.commit_pending_move();
         }
-        if let Some(ew) = &mut self.edge_wave_state {
-            ew.window.commit_pending_move();
-        }
         self.render_dirty_surfaces(qh);
         let _ = conn.flush();
     }
@@ -2130,22 +2112,6 @@ impl AppState {
                 let font = &self.font;
                 hb.window.render_with(&shm, qh, scale, |pixmap, s| {
                     draw_home_bar(pixmap, s, &vis, idle_op, &palette, font);
-                });
-            }
-        }
-
-        if let Some(ew) = &mut self.edge_wave_state {
-            if ew.visible && ew.window.needs_redraw && ew.window.configured {
-                let is_left = ew.is_left;
-                let pull = ew.pull_px;
-                let ready = ew.ready;
-                let pts_left = ew.points_left;
-                let ring_icon = ew.use_ring_icon;
-                let palette = self.palette;
-                ew.window.render_with(&shm, qh, scale, |pixmap, s| {
-                    draw_edge_swipe_wave(
-                        pixmap, s, is_left, pull, ready, pts_left, ring_icon, &palette,
-                    );
                 });
             }
         }
@@ -6067,29 +6033,6 @@ impl AppState {
                     self.sync_edge_gesture_runtime(qh);
                     config_changed = true;
                 }
-                SettingsHit::EdgeToggleSide => {
-                    self.config.edge_gesture.side_enabled = !self.config.edge_gesture.side_enabled;
-                    self.sync_edge_gesture_runtime(qh);
-                    config_changed = true;
-                }
-                SettingsHit::EdgeSideBackForward => {
-                    self.config.edge_gesture.side_enabled = true;
-                    self.config.edge_gesture.side_mode = "back_forward".into();
-                    self.sync_edge_gesture_runtime(qh);
-                    config_changed = true;
-                }
-                SettingsHit::EdgeSideBothBack => {
-                    self.config.edge_gesture.side_enabled = true;
-                    self.config.edge_gesture.side_mode = "both_back".into();
-                    self.sync_edge_gesture_runtime(qh);
-                    config_changed = true;
-                }
-                SettingsHit::EdgeSideBackRing => {
-                    self.config.edge_gesture.side_enabled = true;
-                    self.config.edge_gesture.side_mode = "back_ring".into();
-                    self.sync_edge_gesture_runtime(qh);
-                    config_changed = true;
-                }
                 SettingsHit::EdgeScopeAll => {
                     self.config.edge_gesture.display_scope = "all".into();
                     self.sync_edge_gesture_runtime(qh);
@@ -8985,7 +8928,6 @@ impl AppState {
                 crate::macos::gg_macos_sync_edge_gesture_config(
                     ec.enabled,
                     ec.bottom_enabled,
-                    ec.side_enabled,
                     ec.touch_only,
                     ec.fullscreen_double_swipe,
                     scope_code,
@@ -9098,10 +9040,6 @@ impl AppState {
                 self.home_bar_grabs.clear();
                 self.home_bar_state = None;
             }
-
-            if !ec.enabled || !ec.side_enabled {
-                self.edge_wave_state = None;
-            }
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -9193,7 +9131,6 @@ impl AppState {
                 return Some((slot.window.pos.active_x, slot.window.pos.active_y));
             }
             SurfaceRole::HomeBarHud => &self.home_bar_state.as_ref()?.window,
-            SurfaceRole::EdgeSwipe => &self.edge_wave_state.as_ref()?.window,
         };
         if win.win_id == win_id {
             Some((win.pos.active_x, win.pos.active_y))
@@ -9210,15 +9147,15 @@ impl AppState {
     ) {
         use crate::macos::{
             GG_EDGE_ROLE_BOTTOM_HORIZ, GG_EDGE_ROLE_BOTTOM_UP, GG_EDGE_ROLE_FS_WAKE_HINT,
-            GG_EDGE_ROLE_SIDE_LEFT, GG_EDGE_ROLE_SIDE_RIGHT, GG_EV_CONTEXT_CHANGED,
-            GG_EV_EDGE_GESTURE_BEGIN, GG_EV_EDGE_GESTURE_CANCEL, GG_EV_EDGE_GESTURE_END,
-            GG_EV_EDGE_GESTURE_HOLD, GG_EV_EDGE_GESTURE_UPDATE, GG_EV_EXTERNAL_MOUSE_DOWN,
-            GG_EV_KEY_CAPTURED, GG_EV_MOUSE_DOWN, GG_EV_MOUSE_DRAGGED, GG_EV_MOUSE_MOVED,
-            GG_EV_MOUSE_UP, GG_EV_RIGHT_MOUSE_DOWN, GG_EV_SCREEN_CHANGED, GG_EV_SCROLL_WHEEL,
-            GG_EV_TOUCH_SELECT_FINISHED, GG_EV_TRAY_CHECK_UPDATE, GG_EV_TRAY_MISSION_CONTROL,
-            GG_EV_TRAY_OPEN_AGENT_CONFIG, GG_EV_TRAY_OPEN_CONTEXT_CONFIG,
-            GG_EV_TRAY_OPEN_EDGE_SETTINGS, GG_EV_TRAY_OPEN_SETTINGS, GG_EV_TRAY_RESET_POS,
-            GG_EV_TRAY_TOGGLE_HIDE_BALL, GG_EV_TRAY_TOGGLE_PANEL,
+            GG_EV_CONTEXT_CHANGED, GG_EV_EDGE_GESTURE_BEGIN, GG_EV_EDGE_GESTURE_CANCEL,
+            GG_EV_EDGE_GESTURE_END, GG_EV_EDGE_GESTURE_HOLD, GG_EV_EDGE_GESTURE_UPDATE,
+            GG_EV_EXTERNAL_MOUSE_DOWN, GG_EV_KEY_CAPTURED, GG_EV_MOUSE_DOWN, GG_EV_MOUSE_DRAGGED,
+            GG_EV_MOUSE_MOVED, GG_EV_MOUSE_UP, GG_EV_RIGHT_MOUSE_DOWN, GG_EV_SCREEN_CHANGED,
+            GG_EV_SCROLL_WHEEL, GG_EV_TOUCH_SELECT_FINISHED, GG_EV_TRAY_CHECK_UPDATE,
+            GG_EV_TRAY_MISSION_CONTROL, GG_EV_TRAY_OPEN_AGENT_CONFIG,
+            GG_EV_TRAY_OPEN_CONTEXT_CONFIG, GG_EV_TRAY_OPEN_EDGE_SETTINGS,
+            GG_EV_TRAY_OPEN_SETTINGS, GG_EV_TRAY_RESET_POS, GG_EV_TRAY_TOGGLE_HIDE_BALL,
+            GG_EV_TRAY_TOGGLE_PANEL,
         };
 
         match ev.kind {
@@ -9423,86 +9360,6 @@ impl AppState {
                             }
                         }
                     }
-                    GG_EDGE_ROLE_SIDE_LEFT | GG_EDGE_ROLE_SIDE_RIGHT => {
-                        let is_left = ev.role == GG_EDGE_ROLE_SIDE_LEFT;
-                        let pull = if is_left {
-                            ev.delta_x.max(0.0)
-                        } else {
-                            (-ev.delta_x).max(0.0)
-                        } as f32;
-                        let ready = pull >= 30.0;
-                        let sm = self
-                            .config
-                            .edge_gesture
-                            .side_mode
-                            .trim()
-                            .to_ascii_lowercase();
-                        let (points_left, use_ring_icon) = if is_left {
-                            (true, false)
-                        } else if sm == "both_back" {
-                            (true, false)
-                        } else if sm == "back_ring" {
-                            (true, true)
-                        } else {
-                            (false, false)
-                        };
-
-                        let wx = if is_left {
-                            sx.round() as i32
-                        } else {
-                            (sx + sw - EDGE_WAVE_WIN_W as f64).round() as i32
-                        };
-                        let wy = (ev.global_y - (EDGE_WAVE_WIN_H as f64) * 0.5)
-                            .clamp(sy + 12.0, (sy + sh - EDGE_WAVE_WIN_H as f64 - 12.0).max(sy + 12.0))
-                            .round() as i32;
-
-                        if let Some(ew) = &mut self.edge_wave_state {
-                            ew.is_left = is_left;
-                            ew.pull_px = pull;
-                            ew.ready = ready;
-                            ew.points_left = points_left;
-                            ew.use_ring_icon = use_ring_icon;
-                            ew.window.request_resize_and_move(
-                                EDGE_WAVE_WIN_W,
-                                EDGE_WAVE_WIN_H,
-                                wx,
-                                wy,
-                            );
-                            if !ew.visible {
-                                unsafe {
-                                    crate::macos::gg_macos_window_set_visible(
-                                        ew.window.handle,
-                                        true,
-                                    );
-                                    crate::macos::gg_macos_window_set_ignores_mouse(
-                                        ew.window.handle,
-                                        true,
-                                    );
-                                }
-                                ew.visible = true;
-                            }
-                            ew.window.needs_redraw = true;
-                        } else if let Some(win) = self.create_overlay_window(
-                            SurfaceRole::EdgeSwipe,
-                            "gesturegear-edge-wave",
-                            qh,
-                            wx,
-                            wy,
-                            EDGE_WAVE_WIN_W,
-                            EDGE_WAVE_WIN_H,
-                        ) {
-                            self.set_window_empty_input(&win, qh);
-                            self.edge_wave_state = Some(EdgeSwipeWaveState {
-                                window: win,
-                                is_left,
-                                pull_px: pull,
-                                ready,
-                                points_left,
-                                use_ring_icon,
-                                visible: true,
-                            });
-                        }
-                    }
                     _ => {}
                 }
             }
@@ -9536,14 +9393,6 @@ impl AppState {
                 }
             }
             GG_EV_EDGE_GESTURE_END | GG_EV_EDGE_GESTURE_CANCEL => {
-                if let Some(ew) = &mut self.edge_wave_state {
-                    if ew.visible {
-                        unsafe {
-                            crate::macos::gg_macos_window_set_visible(ew.window.handle, false);
-                        }
-                        ew.visible = false;
-                    }
-                }
                 let keep_hud_flash = self
                     .home_bar_state
                     .as_ref()
@@ -9589,42 +9438,6 @@ impl AppState {
                                 self.execute_edge_gesture_action(
                                     &act,
                                     (ev.global_x, ev.global_y),
-                                    ev.delta_x,
-                                    conn,
-                                    qh,
-                                );
-                            }
-                        }
-                        GG_EDGE_ROLE_SIDE_LEFT => {
-                            if ev.delta_x >= 30.0 {
-                                self.execute_edge_gesture_action(
-                                    "nav_back",
-                                    (ev.global_x, ev.global_y),
-                                    ev.delta_x,
-                                    conn,
-                                    qh,
-                                );
-                            }
-                        }
-                        GG_EDGE_ROLE_SIDE_RIGHT => {
-                            if ev.delta_x <= -30.0 {
-                                let sm = self
-                                    .config
-                                    .edge_gesture
-                                    .side_mode
-                                    .trim()
-                                    .to_ascii_lowercase();
-                                let act = if sm == "both_back" {
-                                    "nav_back"
-                                } else if sm == "back_ring" {
-                                    "quick_ring"
-                                } else {
-                                    "nav_forward"
-                                };
-                                let ring_x = (ev.global_x - 64.0).max(64.0);
-                                self.execute_edge_gesture_action(
-                                    act,
-                                    (ring_x, ev.global_y),
                                     ev.delta_x,
                                     conn,
                                     qh,
@@ -10177,7 +9990,7 @@ impl AppState {
                             });
                         }
                     }
-                    SurfaceRole::HomeBar | SurfaceRole::HomeBarHud | SurfaceRole::EdgeSwipe => {}
+                    SurfaceRole::HomeBar | SurfaceRole::HomeBarHud => {}
                 }
             }
             GG_EV_MOUSE_DRAGGED => {
@@ -10213,8 +10026,7 @@ impl AppState {
                             | SurfaceRole::SelHandleStart
                             | SurfaceRole::SelHandleEnd
                             | SurfaceRole::HomeBar
-                            | SurfaceRole::HomeBarHud
-                            | SurfaceRole::EdgeSwipe => {}
+                            | SurfaceRole::HomeBarHud => {}
                         }
                     }
                     Some(MacPointerGrab::TrackpadMainPad {
@@ -10342,8 +10154,7 @@ impl AppState {
                         | SurfaceRole::SelHandleStart
                         | SurfaceRole::SelHandleEnd
                         | SurfaceRole::HomeBar
-                        | SurfaceRole::HomeBarHud
-                        | SurfaceRole::EdgeSwipe => {}
+                        | SurfaceRole::HomeBarHud => {}
                     },
                     Some(MacPointerGrab::TrackpadMainPad { .. }) => {
                         self.on_trackpad_touch_up(-100, qh);
@@ -10778,7 +10589,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceRole> for AppState {
                             }
                         }
                     }
-                    SurfaceRole::HomeBar | SurfaceRole::HomeBarHud | SurfaceRole::EdgeSwipe => {}
+                    SurfaceRole::HomeBar | SurfaceRole::HomeBarHud => {}
                 }
                 state.render_dirty_surfaces(qh);
                 if *role == SurfaceRole::Trackpad {
@@ -10859,9 +10670,6 @@ impl Dispatch<wl_callback::WlCallback, CallbackData> for AppState {
                         }
                         SurfaceRole::HomeBarHud => {
                             state.home_bar_state.as_mut().map(|hb| &mut hb.window)
-                        }
-                        SurfaceRole::EdgeSwipe => {
-                            state.edge_wave_state.as_mut().map(|ew| &mut ew.window)
                         }
                     };
                     let _ = (conn, qh);
@@ -10947,11 +10755,6 @@ impl Dispatch<wl_buffer::WlBuffer, (SurfaceRole, usize)> for AppState {
                         hb.window.mark_buffer_released(*slot_id);
                     }
                 }
-                SurfaceRole::EdgeSwipe => {
-                    if let Some(ew) = &mut state.edge_wave_state {
-                        ew.window.mark_buffer_released(*slot_id);
-                    }
-                }
             }
         }
     }
@@ -10996,8 +10799,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                         SurfaceRole::SelHandleStart
                         | SurfaceRole::SelHandleEnd
                         | SurfaceRole::HomeBar
-                        | SurfaceRole::HomeBarHud
-                        | SurfaceRole::EdgeSwipe,
+                        | SurfaceRole::HomeBarHud,
                     )
                     | None => {}
                 }
@@ -11255,8 +11057,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                                     SurfaceRole::SelHandleStart
                                     | SurfaceRole::SelHandleEnd
                                     | SurfaceRole::HomeBar
-                                    | SurfaceRole::HomeBarHud
-                                    | SurfaceRole::EdgeSwipe,
+                                    | SurfaceRole::HomeBarHud,
                                 )
                                 | None => {}
                             }

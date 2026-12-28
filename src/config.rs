@@ -47,7 +47,7 @@ pub struct AppConfig {
     pub radial: RadialConfig,
     /// 智能情境感应浮球与灵动胶囊栏配置（macOS 首期支持）
     pub smart_context: SmartContextConfig,
-    /// 手机式屏幕边缘手势（底部小白条上拉多任务/悬停/横滑 + 左右侧滑水滴返回）
+    /// 手机式底部小白条全局手势（上拉多任务 / 上拉悬停 / 底部左右横滑切桌面）
     pub edge_gesture: EdgeGestureConfig,
     /// 主题配色配置
     pub theme: ThemeConfig,
@@ -56,14 +56,12 @@ pub struct AppConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EdgeGestureConfig {
-    /// 是否启用手机式屏幕边缘手势总开关
+    /// 是否启用手机式底部边缘手势总开关
     pub enabled: bool,
-    /// 是否启用底部边缘手势（上拉多任务 / 上拉悬停 / 底部横滑切桌面）
+    /// 是否启用底部小白条手势（上拉多任务 / 上拉悬停 / 底部横滑切桌面）
     pub bottom_enabled: bool,
     /// 是否在屏幕底边常驻显示 iOS 风格半透明视觉小白条（关闭时仅在滑动过程中浮现反馈）
     pub show_home_bar: bool,
-    /// 是否启用左右屏幕边缘向内侧滑手势（弹性流体水滴箭头）
-    pub side_enabled: bool,
     /// 是否仅响应触屏与手写笔事件（false = 触屏与鼠标拖拽均可触发，普通短按自动无损回放点击）
     pub touch_only: bool,
     /// 全屏应用防误触：开启后在全屏窗口下首次底部上拉仅唤醒高亮小白条，2.2 秒内二次上拉才触发动作
@@ -76,8 +74,6 @@ pub struct EdgeGestureConfig {
     pub swipe_up_hold_action: String,
     /// 底部小白条左右横滑动作："switch_space"（切换左右桌面 Space）| "switch_app"（⌘+Tab 切回上个应用）| "none"（关闭）
     pub bottom_horiz_action: String,
-    /// 左右边缘内滑分工："back_forward"（左滑返回 ⌘[ · 右滑前进 ⌘]）| "both_back"（左右双边皆返回 ⌘[）| "back_ring"（左滑返回 · 右滑呼出快捷圆环）
-    pub side_mode: String,
 }
 
 impl Default for EdgeGestureConfig {
@@ -86,14 +82,12 @@ impl Default for EdgeGestureConfig {
             enabled: true,
             bottom_enabled: true,
             show_home_bar: true,
-            side_enabled: true,
             touch_only: false,
             fullscreen_double_swipe: false,
             display_scope: "all".into(),
             swipe_up_action: "mission_control".into(),
             swipe_up_hold_action: "app_expose".into(),
             bottom_horiz_action: "switch_space".into(),
-            side_mode: "back_forward".into(),
         }
     }
 }
