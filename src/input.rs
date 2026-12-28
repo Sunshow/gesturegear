@@ -850,7 +850,10 @@ impl VirtualInputEngine {
             return true;
         }
 
-        // 每批最多映射 64 个唯一码点（XKB keycode 9..=72，对应 evdev 1..=64）
+        // 每批最多映射 64 个唯一码点（使用高端闲置 XKB keycode 191..=254，对应 evdev 183..=246，
+        // 避开 evdev 1 = ESC 及常规字母/控制键码，防止输入法按底层硬件键码误触发）
+        const BASE_XKB_KC: usize = 191;
+        const BASE_EVDEV_KC: u32 = (BASE_XKB_KC - 8) as u32;
         for chunk in chars.chunks(64) {
             let mut uniq: Vec<char> = Vec::with_capacity(chunk.len());
             let mut seq_evdev: Vec<u32> = Vec::with_capacity(chunk.len());
@@ -862,7 +865,7 @@ impl VirtualInputEngine {
                     uniq.push(ch);
                     idx
                 };
-                seq_evdev.push((1 + pos) as u32);
+                seq_evdev.push(BASE_EVDEV_KC + (pos as u32));
             }
 
             let mut keycodes_sec = String::from(
@@ -872,7 +875,7 @@ impl VirtualInputEngine {
                 "  xkb_types \"ggt9\" {\n    type \"ONE_LEVEL\" { modifiers = none; level_name[Level1] = \"Any\"; };\n  };\n  xkb_compatibility \"ggt9\" { interpret Any + AnyOf(all) { action = NoAction(); }; };\n  xkb_symbols \"ggt9\" {\n",
             );
             for (idx, &ch) in uniq.iter().enumerate() {
-                let xkb_kc = 9 + idx;
+                let xkb_kc = BASE_XKB_KC + idx;
                 keycodes_sec.push_str(&format!("    <K{:02}> = {};\n", idx, xkb_kc));
                 let sym = if ch == ' ' {
                     "space".to_string()

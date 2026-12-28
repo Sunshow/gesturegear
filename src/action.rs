@@ -368,8 +368,8 @@ pub fn execute_action(
 
 /// 九宫格输入法专用的「零按键泄漏 · 零系统输入法冲突」已定稿文本直注接口：
 /// - 绝不向系统发送 `KEY_A..KEY_Z` 普通字母键码，避免唤醒或被系统中文输入法拦截；
-/// - macOS：走 AX 内存直写 -> 0xFF 哑键码 Unicode 直注 -> CJK 输入源下 ASCII 走 TransientType 隐身防竞态粘贴；
-/// - Linux Wayland：非 ASCII 汉字直接走动态 XKB `Uxxxx` Unicode Keysym 零剪贴板注入；纯 ASCII 在检测到 Fcitx5 中文激活态时自动切防竞态粘贴。
+/// - macOS：统一通过单次快照防竞态 + `TransientType` 隐身剪贴板 + `⌘V` 直注，100% 免疫任何输入法拦截并兼容全部桌面/Electron/终端应用；
+/// - Linux Wayland：在中文输入法激活或输入含非 ASCII 汉字时优先走防竞态剪贴板粘贴（`wl-copy` 不可用时自动回退动态高键码 XKB `Uxxxx` 注入）。
 pub fn commit_t9_text(text: &str, engine: &mut VirtualInputEngine, conn: &PlatformConn) {
     if text.is_empty() {
         return;
@@ -377,7 +377,9 @@ pub fn commit_t9_text(text: &str, engine: &mut VirtualInputEngine, conn: &Platfo
 
     #[cfg(target_os = "macos")]
     {
-        let _ = (engine, conn);
+        let _ = conn;
+        // 先释放可能由同屏 87 键软键盘残留粘滞的修饰键，确保 Cmd+V 纯净触发
+        engine.release_all_vk_keys();
         let bytes = text.as_bytes();
         let ok = unsafe { crate::macos::gg_macos_commit_text_utf8(bytes.as_ptr(), bytes.len()) };
         if !ok {
@@ -387,13 +389,15 @@ pub fn commit_t9_text(text: &str, engine: &mut VirtualInputEngine, conn: &Platfo
 
     #[cfg(target_os = "linux")]
     {
+        let has_non_ascii = !text.is_ascii();
         let has_ime_sensitive_ascii = text.bytes().any(|b| (0x21..=0x7E).contains(&b));
-        if has_ime_sensitive_ascii && linux_ime_is_active_cjk() {
-            linux_debounced_paste(text, engine, conn);
-            return;
+        if has_non_ascii || (has_ime_sensitive_ascii && linux_ime_is_active_cjk()) {
+            if linux_debounced_paste(text, engine, conn) {
+                return;
+            }
         }
         if !engine.type_unicode_via_xkb(conn, text) {
-            linux_debounced_paste(text, engine, conn);
+            let _ = linux_debounced_paste(text, engine, conn);
         }
     }
 }
@@ -409,25 +413,25 @@ fn linux_ime_is_active_cjk() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_debounced_paste(text: &str, engine: &mut VirtualInputEngine, conn: &PlatformConn) {
+fn linux_debounced_paste(text: &str, engine: &mut VirtualInputEngine, conn: &PlatformConn) -> bool {
     use std::sync::{Mutex, OnceLock};
 
     static SAVED_CLIP: OnceLock<Mutex<(Option<Option<(String, Vec<u8>)>>, u64)>> = OnceLock::new();
     let cell = SAVED_CLIP.get_or_init(|| Mutex::new((None, 0)));
 
+    let orig_clip = snapshot_wayland_clipboard();
+    if !set_wayland_clipboard("text/plain;charset=utf-8", text.as_bytes()) {
+        return false;
+    }
+
     let my_gen = {
         let mut guard = cell.lock().unwrap();
         if guard.0.is_none() {
-            guard.0 = Some(snapshot_wayland_clipboard());
+            guard.0 = Some(orig_clip);
         }
         guard.1 = guard.1.wrapping_add(1);
         guard.1
     };
-
-    if !set_wayland_clipboard("text/plain;charset=utf-8", text.as_bytes()) {
-        eprintln!("[gesturegear] 调用 wl-copy 上屏失败，请确认已安装 wl-clipboard");
-        return;
-    }
 
     std::thread::sleep(Duration::from_millis(12));
     if active_window_is_terminal() {
@@ -435,9 +439,10 @@ fn linux_debounced_paste(text: &str, engine: &mut VirtualInputEngine, conn: &Pla
     } else {
         engine.send_key_chord(conn, MOD_CTRL, KEY_V);
     }
+    std::thread::sleep(Duration::from_millis(14));
 
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(220));
+        std::thread::sleep(Duration::from_millis(240));
         let to_restore = {
             let mut guard = cell.lock().unwrap();
             if guard.1 != my_gen {
@@ -449,6 +454,7 @@ fn linux_debounced_paste(text: &str, engine: &mut VirtualInputEngine, conn: &Pla
             let _ = set_wayland_clipboard(&mime, &old_bytes);
         }
     });
+    true
 }
 
 /// 零焦点抢占向当前焦点窗口注入任意文本：
