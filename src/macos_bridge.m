@@ -58,8 +58,6 @@ enum {
 enum {
     GG_EDGE_ROLE_BOTTOM_UP = 1,
     GG_EDGE_ROLE_BOTTOM_HORIZ = 2,
-    GG_EDGE_ROLE_SIDE_LEFT = 3,
-    GG_EDGE_ROLE_SIDE_RIGHT = 4,
     GG_EDGE_ROLE_FS_WAKE_HINT = 5,
 };
 
@@ -993,7 +991,7 @@ void *gg_macos_window_create(uint32_t role, uint64_t win_id, int32_t x, int32_t 
         [panel setOpaque:NO];
         [panel setBackgroundColor:[NSColor clearColor]];
         [panel setHasShadow:NO];
-        NSInteger winLevel = (role == 12 || role == 13 || role == 15)
+        NSInteger winLevel = (role == 12 || role == 15)
                                  ? (NSPopUpMenuWindowLevel + 2)
                                  : ((role == 1 || role == 5 || role == 8 || role == 9)
                                         ? (NSPopUpMenuWindowLevel + 1)
@@ -2946,8 +2944,6 @@ typedef struct {
 enum {
     GG_EDGE_CAND_NONE = 0,
     GG_EDGE_CAND_BOTTOM = 1,
-    GG_EDGE_CAND_LEFT = 2,
-    GG_EDGE_CAND_RIGHT = 3,
 };
 
 enum {
@@ -2962,7 +2958,6 @@ static size_t g_edge_screen_count = 0;
 
 static bool g_edge_cfg_enabled = false;
 static bool g_edge_cfg_bottom = true;
-static bool g_edge_cfg_side = true;
 static bool g_edge_cfg_touch_only = false;
 static bool g_edge_cfg_fs_double = false;
 static uint32_t g_edge_cfg_display_scope = 0; // 0: all, 1: external, 2: primary
@@ -3034,7 +3029,7 @@ static int gg_hit_test_edge_zone(CGPoint pt, CGRect *outScreenRect) {
             continue;
         }
 
-        // 1. 屏幕底边居中手势带（覆盖触屏从最底边 0..34pt 直接上划，避开四角 64pt 窗口缩放区与双屏接缝）
+        // 屏幕底边居中手势带（覆盖触屏从最底边 0..34pt 直接上划，避开四角 64pt 窗口缩放区与双屏接缝）
         if (g_edge_cfg_bottom) {
             double bot_y = CGRectGetMaxY(sr);
             if (pt.y >= bot_y - 34.0 && pt.y <= bot_y + 2.0) {
@@ -3047,26 +3042,6 @@ static int gg_hit_test_edge_zone(CGPoint pt, CGRect *outScreenRect) {
                     !gg_point_in_any_other_cached_screen(CGPointMake(pt.x, bot_y + 8.0), i)) {
                     if (outScreenRect) *outScreenRect = sr;
                     return GG_EDGE_CAND_BOTTOM;
-                }
-            }
-        }
-
-        // 2. 屏幕左/右边缘中段向内侧滑带（垂直取 16% ~ 84% 中段，宽 26pt，避开顶栏、Dock 与四角）
-        if (g_edge_cfg_side) {
-            double min_y = sr.origin.y + sr.size.height * 0.16;
-            double max_y = sr.origin.y + sr.size.height * 0.84;
-            if (pt.y >= min_y && pt.y <= max_y) {
-                double left_x = CGRectGetMinX(sr);
-                double right_x = CGRectGetMaxX(sr);
-                if (pt.x >= left_x - 2.0 && pt.x <= left_x + 26.0 &&
-                    !gg_point_in_any_other_cached_screen(CGPointMake(left_x - 8.0, pt.y), i)) {
-                    if (outScreenRect) *outScreenRect = sr;
-                    return GG_EDGE_CAND_LEFT;
-                }
-                if (pt.x >= right_x - 26.0 && pt.x <= right_x + 2.0 &&
-                    !gg_point_in_any_other_cached_screen(CGPointMake(right_x + 8.0, pt.y), i)) {
-                    if (outScreenRect) *outScreenRect = sr;
-                    return GG_EDGE_CAND_RIGHT;
                 }
             }
         }
@@ -3406,19 +3381,6 @@ static CGEventRef gg_edge_track_tap_cb(CGEventTapProxy proxy, CGEventType type, 
                 } else if (dy >= 10.0) {
                     abortToNormalDrag = true;
                 }
-            } else if (g_edge_cand_kind == GG_EDGE_CAND_LEFT) {
-                if (dx >= 12.0 && dx >= fabs(dy) * 0.82) {
-                    committedRole = GG_EDGE_ROLE_SIDE_LEFT;
-                } else if (dx <= -8.0 || (fabs(dy) >= 15.0 && fabs(dy) > fmax(dx, 0.0) * 1.25)) {
-                    abortToNormalDrag = true;
-                }
-            } else if (g_edge_cand_kind == GG_EDGE_CAND_RIGHT) {
-                if (dx <= -12.0 && fabs(dx) >= fabs(dy) * 0.82) {
-                    committedRole = GG_EDGE_ROLE_SIDE_RIGHT;
-                } else if (dx >= 8.0 ||
-                           (fabs(dy) >= 15.0 && fabs(dy) > fmax(-dx, 0.0) * 1.25)) {
-                    abortToNormalDrag = true;
-                }
             }
 
             if (abortToNormalDrag) {
@@ -3510,8 +3472,7 @@ static CGEventRef gg_edge_down_tap_cb(CGEventTapProxy proxy, CGEventType type, C
     (void)proxy;
     (void)refcon;
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-        if (g_edge_cfg_enabled && (g_edge_cfg_bottom || g_edge_cfg_side) &&
-            g_edge_down_tap != NULL) {
+        if (g_edge_cfg_enabled && g_edge_cfg_bottom && g_edge_down_tap != NULL) {
             CGEventTapEnable(g_edge_down_tap, true);
         }
         return event;
@@ -3519,7 +3480,7 @@ static CGEventRef gg_edge_down_tap_cb(CGEventTapProxy proxy, CGEventType type, C
     if (type != kCGEventLeftMouseDown || event == NULL) {
         return event;
     }
-    if (!g_edge_cfg_enabled || (!g_edge_cfg_bottom && !g_edge_cfg_side)) {
+    if (!g_edge_cfg_enabled || !g_edge_cfg_bottom) {
         return event;
     }
     if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == GG_PASS_USER_DATA) {
@@ -3569,9 +3530,7 @@ static CGEventRef gg_edge_down_tap_cb(CGEventTapProxy proxy, CGEventType type, C
                            double mdx = curPt.x - downPt.x;
                            double mdy = curPt.y - downPt.y;
                            bool pullingInward =
-                               (g_edge_cand_kind == GG_EDGE_CAND_BOTTOM && mdy <= -3.0) ||
-                               (g_edge_cand_kind == GG_EDGE_CAND_LEFT && mdx >= 3.0) ||
-                               (g_edge_cand_kind == GG_EDGE_CAND_RIGHT && mdx <= -3.0);
+                               (g_edge_cand_kind == GG_EDGE_CAND_BOTTOM && mdy <= -3.0);
                            if (pullingInward) {
                                return;
                            }
@@ -3587,8 +3546,7 @@ static CGEventRef gg_edge_down_tap_cb(CGEventTapProxy proxy, CGEventType type, C
 }
 
 static void gg_apply_edge_taps_state(void) {
-    bool wantActive =
-        g_edge_cfg_enabled && (g_edge_cfg_bottom || g_edge_cfg_side) && AXIsProcessTrusted();
+    bool wantActive = g_edge_cfg_enabled && g_edge_cfg_bottom && AXIsProcessTrusted();
     if (wantActive) {
         if (g_edge_screen_count == 0) {
             gg_refresh_cached_edge_screens();
@@ -3637,13 +3595,11 @@ static void gg_apply_edge_taps_state(void) {
     }
 }
 
-void gg_macos_sync_edge_gesture_config(bool enabled, bool bottom_enabled, bool side_enabled,
-                                       bool touch_only, bool fullscreen_double_swipe,
-                                       uint32_t display_scope) {
+void gg_macos_sync_edge_gesture_config(bool enabled, bool bottom_enabled, bool touch_only,
+                                       bool fullscreen_double_swipe, uint32_t display_scope) {
     @autoreleasepool {
         g_edge_cfg_enabled = enabled;
         g_edge_cfg_bottom = bottom_enabled;
-        g_edge_cfg_side = side_enabled;
         g_edge_cfg_touch_only = touch_only;
         g_edge_cfg_fs_double = fullscreen_double_swipe;
         g_edge_cfg_display_scope = display_scope;

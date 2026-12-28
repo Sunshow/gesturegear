@@ -49,8 +49,6 @@ pub const GG_EV_TRAY_OPEN_EDGE_SETTINGS: u32 = 25;
 
 pub const GG_EDGE_ROLE_BOTTOM_UP: u32 = 1;
 pub const GG_EDGE_ROLE_BOTTOM_HORIZ: u32 = 2;
-pub const GG_EDGE_ROLE_SIDE_LEFT: u32 = 3;
-pub const GG_EDGE_ROLE_SIDE_RIGHT: u32 = 4;
 pub const GG_EDGE_ROLE_FS_WAKE_HINT: u32 = 5;
 
 pub const GG_WIN_ACT_LEFT_HALF: u32 = 1;
@@ -201,7 +199,6 @@ extern "C" {
     pub fn gg_macos_sync_edge_gesture_config(
         enabled: bool,
         bottom_enabled: bool,
-        side_enabled: bool,
         touch_only: bool,
         fullscreen_double_swipe: bool,
         display_scope: u32,
