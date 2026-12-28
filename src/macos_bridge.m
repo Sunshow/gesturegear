@@ -1,6 +1,5 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
-#import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <IOKit/hidsystem/IOLLEvent.h>
@@ -1360,7 +1359,7 @@ void *gg_macos_clipboard_snapshot(void) {
         NSMutableArray<NSDictionary<NSString *, NSData *> *> *saved =
             [NSMutableArray arrayWithCapacity:items.count];
         size_t totalBytes = 0;
-        const size_t maxBytes = 2 * 1024 * 1024;
+        const size_t maxBytes = 16 * 1024 * 1024;
 
         for (NSPasteboardItem *item in items) {
             NSMutableDictionary<NSString *, NSData *> *dict = [NSMutableDictionary dictionary];
@@ -1455,136 +1454,13 @@ bool gg_macos_clipboard_set_plain_utf8(const uint8_t *utf8_ptr, size_t utf8_len)
 
 // ====================== 零按键泄漏 · 防输入法冲突文本上屏管线 ======================
 
-static NSString *gg_ax_copy_string_attr(AXUIElementRef el, CFStringRef attr);
-
 static NSArray<NSDictionary<NSString *, NSData *> *> *g_t9_saved_clipboard = nil;
 static uint64_t g_t9_clipboard_gen = 0;
 static int64_t g_t9_last_change_count = -1;
 
-static bool gg_macos_current_ime_is_cjk(void) {
-    TISInputSourceRef src = TISCopyCurrentKeyboardInputSource();
-    if (src == NULL) return false;
-    bool is_ime = false;
-    CFStringRef stype = TISGetInputSourceProperty(src, kTISPropertyInputSourceType);
-    if (stype != NULL && !CFEqual(stype, kTISTypeKeyboardLayout)) {
-        is_ime = true;
-    }
-    if (!is_ime) {
-        CFStringRef sid = TISGetInputSourceProperty(src, kTISPropertyInputSourceID);
-        if (sid != NULL) {
-            NSString *nsId = (__bridge NSString *)sid;
-            if ([nsId rangeOfString:@"inputmethod" options:NSCaseInsensitiveSearch].location !=
-                NSNotFound) {
-                is_ime = true;
-            }
-        }
-    }
-    CFRelease(src);
-    return is_ime;
-}
-
-static bool gg_nsstring_has_ime_sensitive_ascii(NSString *str) {
-    NSUInteger len = str.length;
-    for (NSUInteger i = 0; i < len; i++) {
-        unichar c = [str characterAtIndex:i];
-        if (c >= 0x21 && c <= 0x7E) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool gg_macos_try_ax_direct_insert(NSString *str) {
-    if (!AXIsProcessTrusted() || gg_macos_frontmost_is_terminal()) {
-        return false;
-    }
-    NSRunningApplication *app = [[NSWorkspace sharedWorkspace] frontmostApplication];
-    if (app == nil || app.processIdentifier <= 0) return false;
-
-    NSString *bid = app.bundleIdentifier.lowercaseString ?: @"";
-    // Chromium / Electron / Web 视图依赖真实输入事件触发 JS input 回调，跳过 AX 属性直写
-    if ([bid containsString:@"chrome"] || [bid containsString:@"safari"] ||
-        [bid containsString:@"firefox"] || [bid containsString:@"arc"] ||
-        [bid containsString:@"edge"] || [bid containsString:@"code"] ||
-        [bid containsString:@"cursor"] || [bid containsString:@"kettu"] ||
-        [bid containsString:@"electron"] || [bid containsString:@"obsidian"] ||
-        [bid containsString:@"slack"] || [bid containsString:@"discord"]) {
-        return false;
-    }
-
-    AXUIElementRef axApp = AXUIElementCreateApplication(app.processIdentifier);
-    if (axApp == NULL) return false;
-
-    CFTypeRef focVal = NULL;
-    AXError err = AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute, &focVal);
-    CFRelease(axApp);
-    if (err != kAXErrorSuccess || focVal == NULL) {
-        return false;
-    }
-    AXUIElementRef axFocused = (AXUIElementRef)focVal;
-    NSString *role = gg_ax_copy_string_attr(axFocused, kAXRoleAttribute) ?: @"";
-    bool isNativeText = [role isEqualToString:(__bridge NSString *)kAXTextFieldRole] ||
-                        [role isEqualToString:(__bridge NSString *)kAXTextAreaRole] ||
-                        [role isEqualToString:@"AXSearchField"] ||
-                        [role isEqualToString:(__bridge NSString *)kAXComboBoxRole];
-    Boolean settable = false;
-    bool ok = false;
-    if (isNativeText &&
-        AXUIElementIsAttributeSettable(axFocused, kAXSelectedTextAttribute, &settable) ==
-            kAXErrorSuccess &&
-        settable) {
-        if (AXUIElementSetAttributeValue(axFocused, kAXSelectedTextAttribute,
-                                         (__bridge CFTypeRef)str) == kAXErrorSuccess) {
-            ok = true;
-        }
-    }
-    CFRelease(axFocused);
-    return ok;
-}
-
-static void gg_macos_post_unicode_chunks(NSString *str) {
-    NSUInteger total = str.length;
-    if (total == 0) return;
-
-    // 使用 0xFF 非映射哑键码（避开 0x00 = 物理 A 键，防止第三方输入法按 keyCode 误拦截）
-    const CGKeyCode kDummyKeyCode = (CGKeyCode)0xFF;
-    NSUInteger pos = 0;
-    UniChar buf[16];
-
-    while (pos < total) {
-        NSUInteger take = total - pos;
-        if (take > 16) take = 16;
-        // 保护 UTF-16 Surrogate Pair（绝不在高代理项 0xD800..0xDBFF 处截断 Emoji 或扩展汉字）
-        if (pos + take < total) {
-            unichar last = [str characterAtIndex:(pos + take - 1)];
-            if (last >= 0xD800 && last <= 0xDBFF && take > 1) {
-                take -= 1;
-            }
-        }
-        [str getCharacters:buf range:NSMakeRange(pos, take)];
-
-        CGEventRef downEv = CGEventCreateKeyboardEvent(gg_get_event_source(), kDummyKeyCode, true);
-        if (downEv != NULL) {
-            CGEventSetFlags(downEv, (CGEventFlags)0);
-            CGEventKeyboardSetUnicodeString(downEv, (UniCharCount)take, buf);
-            CGEventPost(kCGHIDEventTap, downEv);
-            CFRelease(downEv);
-        }
-
-        CGEventRef upEv = CGEventCreateKeyboardEvent(gg_get_event_source(), kDummyKeyCode, false);
-        if (upEv != NULL) {
-            CGEventSetFlags(upEv, (CGEventFlags)0);
-            CGEventKeyboardSetUnicodeString(upEv, (UniCharCount)take, buf);
-            CGEventPost(kCGHIDEventTap, upEv);
-            CFRelease(upEv);
-        }
-        pos += take;
-    }
-    gg_schedule_context_notify(48);
-}
-
-static void gg_macos_transient_paste(NSString *str) {
+static bool gg_macos_transient_paste(NSString *str) {
     NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    if (pb == nil) return false;
 
     // 仅在当前无未完成的连打还原任务时保存用户真实原剪贴板，彻底消除连打竞态覆盖
     if (g_t9_saved_clipboard == nil) {
@@ -1600,25 +1476,33 @@ static void gg_macos_transient_paste(NSString *str) {
     NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
     [item setString:str forType:NSPasteboardTypeString];
     NSData *empty = [NSData data];
-    // 标准隐身标记：通知 Raycast / Maccy / Paste / Alfred 忽略此次临时上屏写入
+    // 标准隐身标记：通知 Raycast / Maccy / Paste / Alfred / ClipGear 忽略此次临时上屏写入
     [item setData:empty forType:@"org.nspasteboard.TransientType"];
     [item setData:empty forType:@"org.nspasteboard.AutoGeneratedType"];
 
     [pb clearContents];
-    [pb writeObjects:@[ item ]];
+    if (![pb writeObjects:@[ item ]]) {
+        if (![pb setString:str forType:NSPasteboardTypeString]) {
+            return false;
+        }
+    }
     g_t9_last_change_count = (int64_t)pb.changeCount;
 
     usleep(10000);
-    // 发送 Cmd+V（带 Command 修饰键的事件不会被任何中文输入法拦截进拼音编码框）
-    gg_macos_key_event(0x37, true, false, true, kCGEventFlagMaskCommand);
-    gg_macos_key_event(0x09, true, false, false, kCGEventFlagMaskCommand);
+    // 发送硬件级左 Command + V（带 Command 修饰键的事件 100% 绕过所有中英文输入法拦截，
+    // 且通用于原生 Cocoa、Chromium/Electron、WebView、终端及微信/飞书等自绘输入框）
+    const uint64_t cmdFlags = (uint64_t)kCGEventFlagMaskCommand | 0x00000008ULL;
+    gg_macos_key_event(0x37, true, false, true, cmdFlags);
+    gg_macos_key_event(0x09, true, false, false, cmdFlags);
     usleep(8000);
-    gg_macos_key_event(0x09, false, false, false, kCGEventFlagMaskCommand);
+    gg_macos_key_event(0x09, false, false, false, cmdFlags);
     gg_macos_key_event(0x37, false, false, true, 0);
+    // 留出目标应用主线程读取 NSPasteboard 的安全窗口，防止极速连击下一词时提前覆盖
+    usleep(16000);
 
     uint64_t my_gen = ++g_t9_clipboard_gen;
     int64_t expected_cc = g_t9_last_change_count;
-    dispatch_time_t when = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(220 * NSEC_PER_MSEC));
+    dispatch_time_t when = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(260 * NSEC_PER_MSEC));
     dispatch_after(when, dispatch_get_main_queue(), ^{
         @autoreleasepool {
             if (my_gen != g_t9_clipboard_gen) {
@@ -1649,6 +1533,8 @@ static void gg_macos_transient_paste(NSString *str) {
             }
         }
     });
+    gg_schedule_context_notify(48);
+    return true;
 }
 
 bool gg_macos_commit_text_utf8(const uint8_t *utf8_ptr, size_t utf8_len) {
@@ -1659,24 +1545,11 @@ bool gg_macos_commit_text_utf8(const uint8_t *utf8_ptr, size_t utf8_len) {
                                                encoding:NSUTF8StringEncoding];
         if (str == nil || str.length == 0) return false;
 
-        // 1. 原生 Cocoa 输入框优先尝试 AX 内存属性直写（零事件、零剪贴板、100% 免疫任何输入法）
-        if (gg_macos_try_ax_direct_insert(str)) {
-            gg_schedule_context_notify(48);
-            return true;
-        }
-
-        // 2. 若包含可触发中文输入法编码/标点转换的可见 ASCII 且系统当前正处于中文/CJK 输入法态，
-        //    自动切入带 TransientType 隐身标记的防竞态粘贴，杜绝英文/半角标点被系统输入法劫持
-        bool has_sensitive_ascii = gg_nsstring_has_ime_sensitive_ascii(str);
-        if (has_sensitive_ascii && gg_macos_current_ime_is_cjk()) {
-            gg_macos_transient_paste(str);
-            return true;
-        }
-
-        // 3. 其余场景（所有中文汉字/全角标点，或英文 ABC 输入源下的任意文本）：
-        //    直接通过 0xFF 哑键码 + CGEventKeyboardSetUnicodeString 零剪贴板上屏
-        gg_macos_post_unicode_chunks(str);
-        return true;
+        // 统一走单次快照防竞态 + TransientType 隐身标记的 Cmd+V 管线上屏：
+        // 之前中文走 0xFF 非法哑键码 CGEventKeyboardSetUnicodeString 会被处于激活态的输入法
+        // (IMKServer) 或 Chromium / Electron / 终端键盘路由直接丢弃导致无法上屏；
+        // 统一走带 Command 修饰键的隐身粘贴可 100% 免疫任何输入法拦截并兼容全部桌面与终端应用。
+        return gg_macos_transient_paste(str);
     }
 }
 
