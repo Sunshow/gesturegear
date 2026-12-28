@@ -354,6 +354,9 @@ pub struct NineGridConfig {
     pub repeat_interval_ms: u64,
     /// 初始子模式: "zh" (默认中文 T9) | "en" (英文 T9) | "123"
     pub default_sub_mode: String,
+    /// 是否启用键帽上滑快捷输入数字 (1~9 及空格上滑 0)
+    #[serde(default = "default_true")]
+    pub flick_up_number: bool,
 }
 
 impl Default for NineGridConfig {
@@ -364,6 +367,7 @@ impl Default for NineGridConfig {
             repeat_delay_ms: 380,
             repeat_interval_ms: 52,
             default_sub_mode: "zh".into(),
+            flick_up_number: true,
         }
     }
 }

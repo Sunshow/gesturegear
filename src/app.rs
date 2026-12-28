@@ -76,7 +76,7 @@ use crate::modes::{
 };
 use crate::nine_grid::{
     long_press_options_for, LongPressBubble, NineGridGestureState, NineGridHit, NineGridLayout,
-    LONG_PRESS_POPUP_MS, T9_MIN_SCALE,
+    NineGridStroke, LONG_PRESS_POPUP_MS, T9_MIN_SCALE,
 };
 use crate::nine_grid_render::draw_nine_grid;
 use crate::t9_engine::{
@@ -796,13 +796,9 @@ struct KeyboardState {
 #[derive(Debug, Clone)]
 struct NineGridTouchPoint {
     hit: NineGridHit,
-    start_lx: f64,
-    start_ly: f64,
-    last_lx: f64,
-    last_ly: f64,
+    stroke: NineGridStroke,
     start_global_x: f64,
     start_global_y: f64,
-    max_move: f64,
 }
 
 struct NineGridState {
@@ -813,6 +809,8 @@ struct NineGridState {
     header_grab: Option<(i32, i32, f64, f64)>,
     resize_grab: Option<ResizeGrab>,
     scroll_acc: f64,
+    /// 最近一次九宫格文字/候选/空格点击的时间戳（用于高速连打防误触数字上滑）
+    last_typing_input_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -1435,11 +1433,19 @@ impl AppState {
                 let rem = rep_at.saturating_duration_since(now);
                 min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
             }
-            if ng.gesture.bubble.is_none() {
+            if ng.gesture.bubble.is_none() && ng.gesture.flick_preview.is_none() {
                 if let (Some(NineGridHit::DigitKey(d)), Some(press_at)) =
                     (ng.gesture.pressed_hit, ng.gesture.press_at)
                 {
-                    if (1..=9).contains(&d) {
+                    let moved = ((ng.gesture.last_pos.0 - ng.gesture.press_origin.0).powi(2)
+                        + (ng.gesture.last_pos.1 - ng.gesture.press_origin.1).powi(2))
+                    .sqrt();
+                    let max_moved = ng
+                        .touches
+                        .values()
+                        .map(|t| t.stroke.max_move)
+                        .fold(moved, f64::max);
+                    if (1..=9).contains(&d) && max_moved < 13.0 * (ng.layout.scale as f64) {
                         let sub = self
                             .t9_engine
                             .as_ref()
@@ -3658,6 +3664,7 @@ impl AppState {
                 header_grab: None,
                 resize_grab: None,
                 scroll_acc: 0.0,
+                last_typing_input_at: None,
             });
         }
 
@@ -3810,15 +3817,20 @@ impl AppState {
             .unwrap_or(T9SubMode::ZhT9);
         if matches!(sub_mode, T9SubMode::ZhT9 | T9SubMode::EnT9) {
             if let Some(ng) = &mut self.nine_grid_state {
-                if ng.gesture.bubble.is_none() {
+                if ng.gesture.bubble.is_none() && ng.gesture.flick_preview.is_none() {
                     if let (Some(NineGridHit::DigitKey(d)), Some(press_at)) =
                         (ng.gesture.pressed_hit, ng.gesture.press_at)
                     {
                         let moved = ((ng.gesture.last_pos.0 - ng.gesture.press_origin.0).powi(2)
                             + (ng.gesture.last_pos.1 - ng.gesture.press_origin.1).powi(2))
                         .sqrt();
+                        let max_moved = ng
+                            .touches
+                            .values()
+                            .map(|t| t.stroke.max_move)
+                            .fold(moved, f64::max);
                         if (1..=9).contains(&d)
-                            && moved < 13.0 * (ng.layout.scale as f64)
+                            && max_moved < 13.0 * (ng.layout.scale as f64)
                             && now.saturating_duration_since(press_at)
                                 >= Duration::from_millis(LONG_PRESS_POPUP_MS)
                         {
@@ -3862,8 +3874,75 @@ impl AppState {
         let rep_delay = Duration::from_millis(self.config.nine_grid.repeat_delay_ms.max(180));
         let mut bksp_fire_now = false;
 
+        // 多指交替快打叠按（Rollover）：若上一指按在数字键/空格上尚未抬起且未进入气泡/上滑/滑光标态，
+        // 在第二指按下瞬间先把上一指按时序立即落键，既避免字母顺序倒置，也杜绝上一指收尾漂移误触发数字上滑。
+        let mut rollover_hits: Vec<(Instant, NineGridHit)> = Vec::new();
+        if let Some(ng) = &mut self.nine_grid_state {
+            let incoming_hit = ng.layout.hit_test(lx, ly);
+            let is_typing_target = !matches!(
+                incoming_hit,
+                NineGridHit::HeaderDrag | NineGridHit::ResizeHandle | NineGridHit::Background
+            );
+            if is_typing_target
+                && ng.gesture.bubble.is_none()
+                && ng.gesture.flick_preview.is_none()
+                && !ng.gesture.space_cursor_sliding
+                && !ng.gesture.cand_drag_scrolling
+            {
+                let stale_ids: Vec<i32> = ng
+                    .touches
+                    .iter()
+                    .filter_map(|(&old_id, pt)| {
+                        if old_id != id
+                            && matches!(
+                                pt.hit,
+                                NineGridHit::DigitKey(0..=9) | NineGridHit::SpaceBtn
+                            )
+                        {
+                            Some(old_id)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for old_id in stale_ids {
+                    if let Some(old_pt) = ng.touches.remove(&old_id) {
+                        rollover_hits.push((old_pt.stroke.down_at, old_pt.hit));
+                    }
+                }
+            }
+        }
+        if !rollover_hits.is_empty() {
+            rollover_hits.sort_by_key(|&(t, _)| t);
+            for (_, r_hit) in rollover_hits {
+                let out = match r_hit {
+                    NineGridHit::DigitKey(0) => T9Output::CommitText("0".into()),
+                    NineGridHit::DigitKey(d) => self.ensure_t9_engine().on_digit_key(d, now),
+                    NineGridHit::SpaceBtn => self.ensure_t9_engine().on_space(),
+                    _ => T9Output::None,
+                };
+                if out != T9Output::None {
+                    self.dispatch_t9_output(out, conn, qh);
+                }
+            }
+            if let Some(ng) = &mut self.nine_grid_state {
+                ng.last_typing_input_at = Some(now);
+            }
+            self.refresh_nine_grid_layout();
+        }
+
+        let composing_at_down = self
+            .t9_engine
+            .as_ref()
+            .map(|e| e.is_composing())
+            .unwrap_or(false);
+
         if let Some(ng) = &mut self.nine_grid_state {
             let hit = ng.layout.hit_test(lx, ly);
+            let key_rect = ng.layout.key_rect_for_hit(hit);
+            let ms_since_prev_input = ng
+                .last_typing_input_at
+                .map(|t| now.saturating_duration_since(t).as_millis() as u64);
             let gx = ng.window.pos.active_x as f64 + lx;
             let gy = ng.window.pos.active_y as f64 + ly;
 
@@ -3883,6 +3962,7 @@ impl AppState {
                 }
                 NineGridHit::BackspaceBtn => {
                     bksp_fire_now = true;
+                    ng.last_typing_input_at = Some(now);
                     ng.gesture.repeat_backspace_next = Some(now + rep_delay);
                 }
                 _ => {}
@@ -3893,6 +3973,7 @@ impl AppState {
             ng.gesture.last_pos = (lx, ly);
             ng.gesture.press_at = Some(now);
             ng.gesture.bubble = None;
+            ng.gesture.flick_preview = None;
             ng.gesture.space_cursor_sliding = false;
             ng.gesture.space_accum_dx = 0.0;
             ng.gesture.cand_drag_scrolling = false;
@@ -3902,13 +3983,16 @@ impl AppState {
                 id,
                 NineGridTouchPoint {
                     hit,
-                    start_lx: lx,
-                    start_ly: ly,
-                    last_lx: lx,
-                    last_ly: ly,
+                    stroke: NineGridStroke::new(
+                        lx,
+                        ly,
+                        now,
+                        composing_at_down,
+                        ms_since_prev_input,
+                        key_rect,
+                    ),
                     start_global_x: gx,
                     start_global_y: gy,
-                    max_move: 0.0,
                 },
             );
             ng.window.needs_redraw = true;
@@ -3929,6 +4013,15 @@ impl AppState {
         conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        let now = Instant::now();
+        let flick_enabled = self.config.nine_grid.flick_up_number
+            && matches!(
+                self.t9_engine
+                    .as_ref()
+                    .map(|e| e.sub_mode)
+                    .unwrap_or(T9SubMode::ZhT9),
+                T9SubMode::ZhT9 | T9SubMode::EnT9
+            );
         let mut new_move_pos: Option<(i32, i32, u32, u32)> = None;
         let mut target_resize_w: Option<f64> = None;
         let mut cursor_arrows: Vec<u32> = Vec::new();
@@ -3939,28 +4032,31 @@ impl AppState {
             let active_y = ng.window.pos.active_y;
             let lw = ng.layout.width;
             let lh = ng.layout.height;
-            let sc = ng.layout.scale as f64;
+            let scale_f32 = ng.layout.scale;
+            let sc = scale_f32 as f64;
             let header_grab = ng.header_grab;
             let resize_grab = ng.resize_grab;
 
             let Some(pt) = ng.touches.get_mut(&id) else {
                 return;
             };
-            let step_dx = lx - pt.last_lx;
-            pt.last_lx = lx;
-            pt.last_ly = ly;
+            let step_dx = lx - pt.stroke.last_lx;
+            pt.stroke.record_motion(lx, ly);
             ng.gesture.last_pos = (lx, ly);
 
-            let dist = match pt.hit {
+            match pt.hit {
                 NineGridHit::HeaderDrag => {
                     if let Some((ox_w, oy_w, _, _)) = header_grab {
                         let bx = if id >= 0 { ox_w } else { active_x };
                         let by = if id >= 0 { oy_w } else { active_y };
                         let gx = bx as f64 + lx;
                         let gy = by as f64 + ly;
-                        ((gx - pt.start_global_x).powi(2) + (gy - pt.start_global_y).powi(2)).sqrt()
-                    } else {
-                        ((lx - pt.start_lx).powi(2) + (ly - pt.start_ly).powi(2)).sqrt()
+                        let gdist =
+                            ((gx - pt.start_global_x).powi(2) + (gy - pt.start_global_y).powi(2))
+                                .sqrt();
+                        if gdist > pt.stroke.max_move {
+                            pt.stroke.max_move = gdist;
+                        }
                     }
                 }
                 NineGridHit::ResizeHandle => {
@@ -3969,20 +4065,20 @@ impl AppState {
                         let by = if id >= 0 { grab.orig_win_y } else { active_y };
                         let gx = bx as f64 + lx;
                         let gy = by as f64 + ly;
-                        ((gx - pt.start_global_x).powi(2) + (gy - pt.start_global_y).powi(2)).sqrt()
-                    } else {
-                        0.0
+                        let gdist =
+                            ((gx - pt.start_global_x).powi(2) + (gy - pt.start_global_y).powi(2))
+                                .sqrt();
+                        if gdist > pt.stroke.max_move {
+                            pt.stroke.max_move = gdist;
+                        }
                     }
                 }
-                _ => ((lx - pt.start_lx).powi(2) + (ly - pt.start_ly).powi(2)).sqrt(),
-            };
-            if dist > pt.max_move {
-                pt.max_move = dist;
+                _ => {}
             }
 
             // 若长按气泡已激活，水平滑动实时切换选中字母/标点
             if let Some(ref mut bubble) = ng.gesture.bubble {
-                if bubble.update_selection(lx, lw, ng.layout.scale) {
+                if bubble.update_selection(lx, lw, scale_f32) {
                     ng.window.needs_redraw = true;
                 }
                 return;
@@ -4010,10 +4106,26 @@ impl AppState {
                             Some((grab.start_w as f64 + (cur_gx - start_gx)).max(190.0));
                     }
                 }
+                NineGridHit::DigitKey(d) if (1..=9).contains(&d) => {
+                    if ng.gesture.pressed_hit == Some(NineGridHit::DigitKey(d)) {
+                        let want_preview = if flick_enabled
+                            && pt.stroke.is_valid_number_flick(now, scale_f32, false)
+                        {
+                            Some(d)
+                        } else {
+                            None
+                        };
+                        if ng.gesture.flick_preview != want_preview {
+                            ng.gesture.flick_preview = want_preview;
+                            ng.window.needs_redraw = true;
+                        }
+                    }
+                }
                 NineGridHit::SpaceBtn => {
-                    let dx_total = lx - pt.start_lx;
-                    let dy_total = ly - pt.start_ly;
+                    let dx_total = lx - pt.stroke.start_lx;
+                    let dy_total = ly - pt.stroke.start_ly;
                     if !ng.gesture.space_cursor_sliding
+                        && ng.gesture.flick_preview.is_none()
                         && dx_total.abs() >= 11.5 * sc
                         && dx_total.abs() > dy_total.abs() * 1.15
                     {
@@ -4024,6 +4136,9 @@ impl AppState {
                         ng.gesture.space_accum_dx += step_dx;
                     }
                     if ng.gesture.space_cursor_sliding {
+                        if ng.gesture.flick_preview.take().is_some() {
+                            ng.window.needs_redraw = true;
+                        }
                         let step_unit = (13.5 * sc).max(8.0);
                         while ng.gesture.space_accum_dx >= step_unit {
                             ng.gesture.space_accum_dx -= step_unit;
@@ -4033,10 +4148,22 @@ impl AppState {
                             ng.gesture.space_accum_dx += step_unit;
                             cursor_arrows.push(KEY_LEFT);
                         }
+                    } else if ng.gesture.pressed_hit == Some(NineGridHit::SpaceBtn) {
+                        let want_preview = if flick_enabled
+                            && pt.stroke.is_valid_number_flick(now, scale_f32, true)
+                        {
+                            Some(0)
+                        } else {
+                            None
+                        };
+                        if ng.gesture.flick_preview != want_preview {
+                            ng.gesture.flick_preview = want_preview;
+                            ng.window.needs_redraw = true;
+                        }
                     }
                 }
                 NineGridHit::Candidate(_) | NineGridHit::CandidateBarArea => {
-                    let dx_total = lx - pt.start_lx;
+                    let dx_total = lx - pt.stroke.start_lx;
                     if !ng.gesture.cand_drag_scrolling && dx_total.abs() >= 10.0 * sc {
                         ng.gesture.cand_drag_scrolling = true;
                         ng.gesture.cand_drag_accum_dx = dx_total;
@@ -4081,6 +4208,7 @@ impl AppState {
         self.touch_activity();
         let step = self.config.nine_grid.scale_step.clamp(0.05, 0.35);
         let default_scale = self.config.nine_grid.scale;
+        let flick_enabled = self.config.nine_grid.flick_up_number;
 
         let mut close_panel = false;
         let mut toggle_panel: Option<ModeId> = None;
@@ -4088,7 +4216,7 @@ impl AppState {
         let mut scale_request: Option<f32> = None;
         let mut save_geom = false;
         let mut bubble_pick: Option<char> = None;
-        let mut release_hit: Option<(NineGridHit, f64, f64, f64, f32, bool, bool)> = None;
+        let mut release_hit: Option<(NineGridHit, NineGridStroke, f32, bool, bool)> = None;
 
         if let Some(ng) = &mut self.nine_grid_state {
             let Some(pt) = ng.touches.remove(&id) else {
@@ -4101,6 +4229,12 @@ impl AppState {
                 bubble_pick = b.current_char();
             }
             ng.gesture.reset();
+            if let Some(rem) = ng.touches.values().max_by_key(|t| t.stroke.down_at) {
+                ng.gesture.pressed_hit = Some(rem.hit);
+                ng.gesture.press_origin = (rem.stroke.start_lx, rem.stroke.start_ly);
+                ng.gesture.last_pos = (rem.stroke.last_lx, rem.stroke.last_ly);
+                ng.gesture.press_at = Some(rem.stroke.down_at);
+            }
             ng.window.needs_redraw = true;
 
             if bubble_pick.is_none() {
@@ -4113,36 +4247,28 @@ impl AppState {
                         ng.resize_grab = None;
                         save_geom = true;
                     }
-                    NineGridHit::CloseBtn if pt.max_move < 20.0 => close_panel = true,
-                    NineGridHit::SwitchKeyboardBtn if pt.max_move < 20.0 => {
+                    NineGridHit::CloseBtn if pt.stroke.max_move < 20.0 => close_panel = true,
+                    NineGridHit::SwitchKeyboardBtn if pt.stroke.max_move < 20.0 => {
                         toggle_panel = Some(ModeId::Keyboard);
                     }
-                    NineGridHit::SwitchAgentBtn if pt.max_move < 20.0 => {
+                    NineGridHit::SwitchAgentBtn if pt.stroke.max_move < 20.0 => {
                         toggle_panel = Some(ModeId::Agent);
                     }
-                    NineGridHit::SwitchMouseBtn if pt.max_move < 20.0 => {
+                    NineGridHit::SwitchMouseBtn if pt.stroke.max_move < 20.0 => {
                         toggle_panel = Some(ModeId::Mouse);
                     }
-                    NineGridHit::SettingsBtn if pt.max_move < 20.0 => open_settings = true,
-                    NineGridHit::ZoomOutBtn if pt.max_move < 20.0 => {
+                    NineGridHit::SettingsBtn if pt.stroke.max_move < 20.0 => open_settings = true,
+                    NineGridHit::ZoomOutBtn if pt.stroke.max_move < 20.0 => {
                         scale_request = Some(sc - step);
                     }
-                    NineGridHit::ZoomInBtn if pt.max_move < 20.0 => {
+                    NineGridHit::ZoomInBtn if pt.stroke.max_move < 20.0 => {
                         scale_request = Some(sc + step);
                     }
-                    NineGridHit::ZoomResetBtn if pt.max_move < 20.0 => {
+                    NineGridHit::ZoomResetBtn if pt.stroke.max_move < 20.0 => {
                         scale_request = Some(default_scale);
                     }
                     other => {
-                        release_hit = Some((
-                            other,
-                            pt.last_lx - pt.start_lx,
-                            pt.last_ly - pt.start_ly,
-                            pt.max_move,
-                            sc,
-                            space_slid,
-                            cand_scrolled,
-                        ));
+                        release_hit = Some((other, pt.stroke, sc, space_slid, cand_scrolled));
                     }
                 }
             }
@@ -4172,40 +4298,56 @@ impl AppState {
         let now = Instant::now();
         let mut t9_out = T9Output::None;
         let mut need_relayout = false;
+        // Some(Some(now)) 表示常规文字/候选点击（刷新连打保护计时）；Some(None) 表示蓄意上滑输数字（解除连打锁定方便连滑多个数字）
+        let mut typing_cadence_update: Option<Option<Instant>> = None;
 
         if let Some(ch) = bubble_pick {
             t9_out = self.ensure_t9_engine().on_long_press_pick_char(ch);
+            typing_cadence_update = Some(Some(now));
             need_relayout = true;
-        } else if let Some((hit, dx, dy, max_move, sc, space_slid, cand_scrolled)) = release_hit {
-            let flick_thresh = (17.5 * (sc as f64)).max(12.0);
-            let is_flick_up = dy <= -flick_thresh && dy.abs() > dx.abs() * 0.92;
-            let is_tap = max_move < (24.0 * (sc as f64)).max(18.0);
+        } else if let Some((hit, stroke, sc, space_slid, cand_scrolled)) = release_hit {
+            let is_tap = stroke.max_move < (24.0 * (sc as f64)).max(18.0);
+            let is_key_tap = stroke.is_valid_key_tap(now, sc);
 
             match hit {
                 NineGridHit::DigitKey(d) => {
                     let eng = self.ensure_t9_engine();
                     if d == 0 {
-                        t9_out = T9Output::CommitText("0".into());
-                    } else if is_flick_up && matches!(eng.sub_mode, T9SubMode::ZhT9 | T9SubMode::EnT9) {
+                        if is_key_tap {
+                            t9_out = T9Output::CommitText("0".into());
+                            typing_cadence_update = Some(Some(now));
+                        }
+                    } else if flick_enabled
+                        && matches!(eng.sub_mode, T9SubMode::ZhT9 | T9SubMode::EnT9)
+                        && stroke.is_valid_number_flick(now, sc, false)
+                    {
                         t9_out = eng.on_flick_number(d);
-                    } else if is_tap {
+                        typing_cadence_update = Some(None);
+                    } else if is_key_tap {
                         t9_out = eng.on_digit_key(d, now);
+                        typing_cadence_update = Some(Some(now));
                     }
                     need_relayout = true;
                 }
                 NineGridHit::SpaceBtn => {
                     if !space_slid {
                         let eng = self.ensure_t9_engine();
-                        if is_flick_up && matches!(eng.sub_mode, T9SubMode::ZhT9 | T9SubMode::EnT9) {
+                        if flick_enabled
+                            && matches!(eng.sub_mode, T9SubMode::ZhT9 | T9SubMode::EnT9)
+                            && stroke.is_valid_number_flick(now, sc, true)
+                        {
                             t9_out = eng.on_flick_number(0);
-                        } else if is_tap {
+                            typing_cadence_update = Some(None);
+                        } else if is_key_tap {
                             t9_out = eng.on_space();
+                            typing_cadence_update = Some(Some(now));
                         }
                         need_relayout = true;
                     }
                 }
-                NineGridHit::Candidate(c_idx) if !cand_scrolled && is_tap => {
+                NineGridHit::Candidate(c_idx) if !cand_scrolled && (is_tap || is_key_tap) => {
                     t9_out = self.ensure_t9_engine().commit_candidate(c_idx);
+                    typing_cadence_update = Some(Some(now));
                     need_relayout = true;
                 }
                 NineGridHit::ExpandCandidatesBtn if is_tap => {
@@ -4228,8 +4370,9 @@ impl AppState {
                         need_relayout = true;
                     }
                 }
-                NineGridHit::Filter(f_idx) if is_tap => {
+                NineGridHit::Filter(f_idx) if is_tap || is_key_tap => {
                     self.ensure_t9_engine().select_filter(f_idx);
+                    typing_cadence_update = Some(Some(now));
                     need_relayout = true;
                 }
                 NineGridHit::FilterPagePrev if is_tap => {
@@ -4248,6 +4391,7 @@ impl AppState {
                 }
                 NineGridHit::ShiftBtn if is_tap => {
                     self.ensure_t9_engine().on_shift_tap(now);
+                    typing_cadence_update = Some(Some(now));
                     need_relayout = true;
                 }
                 NineGridHit::EnMultitapBtn if is_tap => {
@@ -4262,6 +4406,7 @@ impl AppState {
                         ZH_IDLE_LEFT_PUNCT.get(p_idx).copied().unwrap_or("，")
                     };
                     t9_out = eng.commit_direct_symbol(sym);
+                    typing_cadence_update = Some(Some(now));
                     need_relayout = true;
                 }
                 NineGridHit::NumOp(op) if is_tap => {
@@ -4283,6 +4428,7 @@ impl AppState {
                     if let Some(&(_, list)) = SYMBOL_CATEGORIES.get(eng.symbol_cat_idx) {
                         if let Some(&sym) = list.get(s_idx) {
                             t9_out = eng.commit_direct_symbol(sym);
+                            typing_cadence_update = Some(Some(now));
                             need_relayout = true;
                         }
                     }
@@ -4303,7 +4449,7 @@ impl AppState {
                         need_relayout = true;
                     }
                 }
-                NineGridHit::ClearOrAuxBtn if is_tap => {
+                NineGridHit::ClearOrAuxBtn if is_tap || is_key_tap => {
                     let eng = self.ensure_t9_engine();
                     if eng.sub_mode == T9SubMode::Num123 {
                         t9_out = eng.commit_direct_symbol("=");
@@ -4312,15 +4458,17 @@ impl AppState {
                     } else {
                         t9_out = eng.commit_direct_symbol("/");
                     }
+                    typing_cadence_update = Some(Some(now));
                     need_relayout = true;
                 }
-                NineGridHit::SeparatorBtn if is_tap => {
+                NineGridHit::SeparatorBtn if is_tap || is_key_tap => {
                     let eng = self.ensure_t9_engine();
                     if eng.sub_mode == T9SubMode::Num123 {
                         t9_out = eng.commit_direct_symbol(".");
                     } else {
                         t9_out = eng.on_separator_or_apostrophe();
                     }
+                    typing_cadence_update = Some(Some(now));
                     need_relayout = true;
                 }
                 NineGridHit::SymbolsToggleBtn if is_tap => {
@@ -4335,11 +4483,18 @@ impl AppState {
                     t9_out = self.ensure_t9_engine().toggle_zh_en();
                     need_relayout = true;
                 }
-                NineGridHit::EnterBtn if is_tap => {
+                NineGridHit::EnterBtn if is_tap || is_key_tap => {
                     t9_out = self.ensure_t9_engine().on_enter();
+                    typing_cadence_update = Some(Some(now));
                     need_relayout = true;
                 }
                 _ => {}
+            }
+        }
+
+        if let Some(next_ts) = typing_cadence_update {
+            if let Some(ng) = &mut self.nine_grid_state {
+                ng.last_typing_input_at = next_ts;
             }
         }
 

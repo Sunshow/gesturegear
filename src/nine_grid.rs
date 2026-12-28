@@ -134,6 +134,8 @@ pub struct NineGridGestureState {
     pub last_pos: (f64, f64),
     pub press_at: Option<Instant>,
     pub bubble: Option<LongPressBubble>,
+    /// 当前已满足上滑直出数字条件并处于松手待提交态的目标数字 (`0..=9`)
+    pub flick_preview: Option<u8>,
     pub space_cursor_sliding: bool,
     pub space_accum_dx: f64,
     pub cand_drag_scrolling: bool,
@@ -146,11 +148,196 @@ impl NineGridGestureState {
         self.pressed_hit = None;
         self.press_at = None;
         self.bubble = None;
+        self.flick_preview = None;
         self.space_cursor_sliding = false;
         self.space_accum_dx = 0.0;
         self.cand_drag_scrolling = false;
         self.cand_drag_accum_dx = 0.0;
         self.repeat_backspace_next = None;
+    }
+}
+
+/// 单次九宫格触点轨迹与节奏上下文，用于精准区分“高速打字飞指”与“蓄意上滑输数字”
+#[derive(Debug, Clone, Copy)]
+pub struct NineGridStroke {
+    pub start_lx: f64,
+    pub start_ly: f64,
+    pub last_lx: f64,
+    pub last_ly: f64,
+    pub min_ly: f64,
+    pub max_ly: f64,
+    pub max_move: f64,
+    pub path_len: f64,
+    pub max_single_step_up: f64,
+    pub down_at: Instant,
+    pub composing_at_down: bool,
+    pub ms_since_prev_input: Option<u64>,
+    pub key_rect: Option<(f64, f64, f64, f64)>,
+}
+
+impl NineGridStroke {
+    pub fn new(
+        lx: f64,
+        ly: f64,
+        down_at: Instant,
+        composing_at_down: bool,
+        ms_since_prev_input: Option<u64>,
+        key_rect: Option<(f64, f64, f64, f64)>,
+    ) -> Self {
+        Self {
+            start_lx: lx,
+            start_ly: ly,
+            last_lx: lx,
+            last_ly: ly,
+            min_ly: ly,
+            max_ly: ly,
+            max_move: 0.0,
+            path_len: 0.0,
+            max_single_step_up: 0.0,
+            down_at,
+            composing_at_down,
+            ms_since_prev_input,
+            key_rect,
+        }
+    }
+
+    pub fn record_motion(&mut self, lx: f64, ly: f64) {
+        let seg_dx = lx - self.last_lx;
+        let seg_dy = ly - self.last_ly;
+        let seg_len = (seg_dx * seg_dx + seg_dy * seg_dy).sqrt();
+        self.path_len += seg_len;
+        if -seg_dy > self.max_single_step_up {
+            self.max_single_step_up = -seg_dy;
+        }
+        self.last_lx = lx;
+        self.last_ly = ly;
+        if ly < self.min_ly {
+            self.min_ly = ly;
+        }
+        if ly > self.max_ly {
+            self.max_ly = ly;
+        }
+        let dist = ((lx - self.start_lx).powi(2) + (ly - self.start_ly).powi(2)).sqrt();
+        if dist > self.max_move {
+            self.max_move = dist;
+        }
+    }
+
+    /// 判定当前轨迹是否构成有效的“键帽上滑输数字”手势（供滑动实时预览与抬手落键共用同一判据）
+    pub fn is_valid_number_flick(&self, now: Instant, scale: f32, is_space_zero: bool) -> bool {
+        let sc = (scale as f64).clamp(T9_MIN_SCALE as f64, T9_MAX_SCALE as f64);
+        let dx = self.last_lx - self.start_lx;
+        let dy = self.last_ly - self.start_ly;
+        let up_dist = -dy;
+        if up_dist <= 0.0 {
+            return false;
+        }
+
+        // 1. 连打节奏与组字上下文分级：
+        //    - rapid_burst (< 220ms): 高速连续击键中（> 4.5 键/秒），最易产生直上/斜上飞指带尾
+        //    - fast_cadence (< 380ms): 连续输入节奏中（含刚按空格/选词后紧接下一词首键）
+        //    - active_typing: 正在拼音/单词组字中，或处于连续输入节奏中
+        let is_rapid_burst = self.ms_since_prev_input.map(|ms| ms < 220).unwrap_or(false);
+        let is_fast_cadence = self.ms_since_prev_input.map(|ms| ms < 380).unwrap_or(false);
+        let is_active_typing = self.composing_at_down || is_fast_cadence;
+
+        // 2. 自适应上滑行程门槛（替代原先仅占 21% 键高的 17.5px 固定低阈值）
+        let min_up_dist = if is_rapid_burst {
+            (54.0 * sc).max(36.0)
+        } else if is_active_typing {
+            (45.0 * sc).max(30.0)
+        } else if is_space_zero {
+            (31.0 * sc).max(20.0)
+        } else {
+            (33.0 * sc).max(22.0)
+        };
+        if up_dist < min_up_dist {
+            return false;
+        }
+
+        // 3. 键帽上沿区约束：组字/连打态下若触点起于键帽下半部、抬手仍停留在键帽中下区，视为键内飞指
+        if is_active_typing {
+            if let Some((_, ky, _, kh)) = self.key_rect {
+                let upper_zone_y = ky + kh * 0.36;
+                if self.last_ly > upper_zone_y && up_dist < (56.0 * sc).max(38.0) {
+                    return false;
+                }
+            }
+        }
+
+        // 4. 垂直锥角收紧：排除九宫格向左上/右上邻键（~40.3°）的对角飞指
+        //    空闲态约 ±28.4°（1.85），组字/连打态收紧至约 ±24.9°（2.15）
+        let min_vert_ratio = if is_active_typing { 2.15 } else { 1.85 };
+        if up_dist < dx.abs() * min_vert_ratio {
+            return false;
+        }
+
+        // 5. 轨迹单调性与拉回取消：排除先下沉再上钩、折线晃动，并支持上滑后回拉取消数字预览
+        if (self.max_ly - self.start_ly) > (8.0 * sc).max(5.5) {
+            return false;
+        }
+        if (self.last_ly - self.min_ly) > (7.5 * sc).max(5.0) {
+            return false;
+        }
+        let net_dist = (dx * dx + dy * dy).sqrt();
+        if self.path_len > 1.0 && (net_dist / self.path_len) < 0.72 {
+            return false;
+        }
+
+        // 6. 最短蓄意推滑驻留时长 & 单指针触控屏双指交替瞬移防护
+        let hold_ms = now.saturating_duration_since(self.down_at).as_millis() as u64;
+        let min_hold_ms = if is_rapid_burst {
+            if up_dist >= 68.0 * sc { 72 } else { 96 }
+        } else if is_active_typing {
+            if up_dist >= 62.0 * sc { 60 } else { 80 }
+        } else if up_dist >= 52.0 * sc {
+            38
+        } else {
+            58
+        };
+        if hold_ms < min_hold_ms {
+            return false;
+        }
+
+        if up_dist >= 58.0 * sc && self.max_single_step_up >= up_dist * 0.88 && hold_ms < 95 {
+            return false;
+        }
+
+        true
+    }
+
+    /// 在未触发数字上滑时，判定当前触点是否应作为该主键/空格的有效点击（含快打飞指补救，防止吞键）
+    pub fn is_valid_key_tap(&self, now: Instant, scale: f32) -> bool {
+        let sc = (scale as f64).clamp(T9_MIN_SCALE as f64, T9_MAX_SCALE as f64);
+        // 若已发生明显滑动后又大幅折返（如上滑亮起数字预览后回拉取消），视为取消本次输入而非点击
+        if self.max_move >= (26.0 * sc).max(18.0)
+            && ((self.last_ly - self.min_ly) > (7.5 * sc).max(5.0)
+                || self.path_len > self.max_move * 1.45)
+        {
+            return false;
+        }
+        if self.max_move < (32.0 * sc).max(22.0) {
+            return true;
+        }
+        if let Some(rect) = self.key_rect {
+            let margin = 5.0 * sc;
+            if point_in_rect_expanded(self.last_lx, self.last_ly, rect, margin, margin)
+                && self.max_move < (52.0 * sc).max(36.0)
+                && self.path_len < (68.0 * sc).max(48.0)
+            {
+                return true;
+            }
+        }
+        let hold_ms = now.saturating_duration_since(self.down_at).as_millis() as u64;
+        let is_fast_context = self.composing_at_down
+            || self.ms_since_prev_input.map(|ms| ms < 420).unwrap_or(false);
+        if hold_ms <= 135
+            && self.max_move < (48.0 * sc).max(34.0)
+            && (is_fast_context || hold_ms <= 85)
+        {
+            return true;
+        }
+        false
     }
 }
 
@@ -874,6 +1061,43 @@ impl NineGridLayout {
 
         NineGridHit::Background
     }
+
+    /// 查询指定命中目标对应的键帽矩形（用于键内边界判定与快打飞指点击容差）
+    pub fn key_rect_for_hit(&self, hit: NineGridHit) -> Option<(f64, f64, f64, f64)> {
+        match hit {
+            NineGridHit::DigitKey(0) => self.zero_digit_btn,
+            NineGridHit::DigitKey(d) => self
+                .grid_cells
+                .iter()
+                .find(|c| c.digit == d)
+                .map(|c| c.rect),
+            NineGridHit::SpaceBtn => Some(self.space_btn),
+            NineGridHit::BackspaceBtn => Some(self.backspace_btn),
+            NineGridHit::EnterBtn => Some(self.enter_btn),
+            NineGridHit::SymbolsToggleBtn => Some(self.symbols_toggle_btn),
+            NineGridHit::Num123ToggleBtn => Some(self.num123_toggle_btn),
+            NineGridHit::LangToggleBtn => self.lang_toggle_btn,
+            NineGridHit::ClearOrAuxBtn => self.clear_or_aux_btn,
+            NineGridHit::SeparatorBtn => self.separator_btn,
+            NineGridHit::Candidate(idx) => self
+                .cand_pills
+                .iter()
+                .find(|&&(i, _)| i == idx)
+                .map(|&(_, r)| r)
+                .or_else(|| {
+                    self.expanded_cand_cells
+                        .iter()
+                        .find(|&&(i, _)| i == idx)
+                        .map(|&(_, r)| r)
+                }),
+            NineGridHit::Filter(idx) => self
+                .filter_pills
+                .iter()
+                .find(|&&(i, _)| i == idx)
+                .map(|&(_, r)| r),
+            _ => None,
+        }
+    }
 }
 
 fn point_in_rect(x: f64, y: f64, r: (f64, f64, f64, f64)) -> bool {
@@ -914,5 +1138,99 @@ mod tests {
             layout.hit_test(ent.0 + ent.2 * 0.5, ent.1 + ent.3 * 0.5),
             NineGridHit::EnterBtn
         );
+    }
+
+    #[test]
+    fn fast_typing_fly_finger_rejects_accidental_number_flick_and_preserves_tap() {
+        use std::time::Duration;
+
+        let eng = T9Engine::with_user_dict(UserT9Dict::new_in_memory());
+        let layout = NineGridLayout::compute(1.0, &eng, true, true, true, true);
+        let key8_rect = layout
+            .key_rect_for_hit(NineGridHit::DigitKey(8))
+            .expect("digit 8 rect");
+        let cx = key8_rect.0 + key8_rect.2 * 0.5;
+        let cy = key8_rect.1 + key8_rect.3 * 0.5;
+        let t0 = Instant::now();
+
+        // 1. 对角飞指（如按 8 后飞向左上方 4，约 40° 角上移 34px）：绝不误触发数字上滑，且保留为点击
+        let mut diag = NineGridStroke::new(cx, cy, t0, false, None, Some(key8_rect));
+        diag.record_motion(cx - 14.0, cy - 17.0);
+        diag.record_motion(cx - 28.0, cy - 34.0);
+        let t_diag_up = t0 + Duration::from_millis(75);
+        assert!(!diag.is_valid_number_flick(t_diag_up, 1.0, false));
+        assert!(diag.is_valid_key_tap(t_diag_up, 1.0));
+
+        // 2. 高速连打直上飞指（如快打“我是” 9->6 或末键飞向顶部候选栏，组字态+间隔 140ms，直上带出 42px 尾巴）
+        let mut burst_up = NineGridStroke::new(cx, cy, t0, true, Some(140), Some(key8_rect));
+        burst_up.record_motion(cx - 2.0, cy - 21.0);
+        burst_up.record_motion(cx - 3.0, cy - 42.0);
+        let t_burst_up = t0 + Duration::from_millis(62);
+        assert!(!burst_up.is_valid_number_flick(t_burst_up, 1.0, false));
+        assert!(burst_up.is_valid_key_tap(t_burst_up, 1.0));
+
+        // 3. 首键短促飞指（空闲态起手快按 45ms 带出 26px 直上尾巴，旧版 17.5px 会误触，新版拦截并保留点击）
+        let mut first_key_fly = NineGridStroke::new(cx, cy, t0, false, None, Some(key8_rect));
+        first_key_fly.record_motion(cx, cy - 26.0);
+        let t_short = t0 + Duration::from_millis(45);
+        assert!(!first_key_fly.is_valid_number_flick(t_short, 1.0, false));
+        assert!(first_key_fly.is_valid_key_tap(t_short, 1.0));
+
+        // 4. 组字态下触点落在键帽下半区、仅在键内小幅上移未越过上沿区：不误触数字上滑
+        let bottom_y = key8_rect.1 + key8_rect.3 - 5.0;
+        let mut in_key_drift =
+            NineGridStroke::new(cx, bottom_y, t0, true, Some(260), Some(key8_rect));
+        in_key_drift.record_motion(cx, bottom_y - 23.0);
+        in_key_drift.record_motion(cx, bottom_y - 46.0);
+        let t_in_key = t0 + Duration::from_millis(95);
+        assert!(!in_key_drift.is_valid_number_flick(t_in_key, 1.0, false));
+        assert!(in_key_drift.is_valid_key_tap(t_in_key, 1.0));
+    }
+
+    #[test]
+    fn deliberate_upward_flick_triggers_number_and_supports_pullback_cancel() {
+        use std::time::Duration;
+
+        let eng = T9Engine::with_user_dict(UserT9Dict::new_in_memory());
+        let layout = NineGridLayout::compute(1.0, &eng, true, true, true, true);
+        let key5_rect = layout
+            .key_rect_for_hit(NineGridHit::DigitKey(5))
+            .expect("digit 5 rect");
+        let cx = key5_rect.0 + key5_rect.2 * 0.5;
+        let cy = key5_rect.1 + key5_rect.3 * 0.5;
+        let t0 = Instant::now();
+
+        // 1. 空闲态蓄意垂直上滑（38px，驻留 95ms）：顺畅触发数字上滑
+        let mut idle_flick = NineGridStroke::new(cx, cy, t0, false, None, Some(key5_rect));
+        idle_flick.record_motion(cx + 2.0, cy - 19.0);
+        idle_flick.record_motion(cx + 4.0, cy - 38.0);
+        assert!(idle_flick.is_valid_number_flick(t0 + Duration::from_millis(95), 1.0, false));
+
+        // 2. 组字态蓄意长行程垂直上滑越过键帽上沿（50px，驻留 110ms）：依然可顺畅直出数字
+        let mut comp_flick = NineGridStroke::new(cx, cy, t0, true, Some(310), Some(key5_rect));
+        comp_flick.record_motion(cx, cy - 25.0);
+        comp_flick.record_motion(cx - 2.0, cy - 50.0);
+        assert!(comp_flick.is_valid_number_flick(t0 + Duration::from_millis(110), 1.0, false));
+
+        // 3. 空格键蓄意上滑直出 0（35px，驻留 90ms）
+        let sp_rect = layout.space_btn;
+        let sp_cx = sp_rect.0 + sp_rect.2 * 0.5;
+        let sp_cy = sp_rect.1 + sp_rect.3 * 0.5;
+        let mut sp_flick = NineGridStroke::new(sp_cx, sp_cy, t0, false, None, Some(sp_rect));
+        sp_flick.record_motion(sp_cx, sp_cy - 18.0);
+        sp_flick.record_motion(sp_cx + 2.0, sp_cy - 35.0);
+        assert!(sp_flick.is_valid_number_flick(t0 + Duration::from_millis(90), 1.0, true));
+
+        // 4. 上滑亮起数字预览后向下回拉 12px：同时取消数字上滑与字母点击
+        let mut cancelled = idle_flick;
+        cancelled.record_motion(cx + 3.0, cy - 26.0);
+        let t_cancel = t0 + Duration::from_millis(150);
+        assert!(!cancelled.is_valid_number_flick(t_cancel, 1.0, false));
+        assert!(!cancelled.is_valid_key_tap(t_cancel, 1.0));
+
+        // 5. 单指针触屏双指交替产生的单帧大跨度瞬移（75ms 内单帧跳变 90px）：不误判为上滑数字
+        let mut teleport = NineGridStroke::new(cx, cy, t0, false, None, Some(key5_rect));
+        teleport.record_motion(cx, cy - 90.0);
+        assert!(!teleport.is_valid_number_flick(t0 + Duration::from_millis(75), 1.0, false));
     }
 }

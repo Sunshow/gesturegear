@@ -709,19 +709,37 @@ pub fn draw_nine_grid(
     // 5. 中区：3x3 拇指键帽 / 展开候选大网格 / 符号分页网格
     for cell in &layout.grid_cells {
         let pressed = gesture.pressed_hit == Some(NineGridHit::DigitKey(cell.digit));
-        draw_keycap(
-            pixmap,
-            out_scale,
-            ks,
-            cell.rect,
-            cell.primary,
-            cell.sub,
-            pressed,
-            false,
-            false,
-            palette,
-            font,
-        );
+        let flick_armed = gesture.flick_preview == Some(cell.digit);
+        if flick_armed {
+            let num_lbl = format!("↑ {}", cell.digit);
+            draw_keycap(
+                pixmap,
+                out_scale,
+                ks,
+                cell.rect,
+                &num_lbl,
+                "松手输数字",
+                true,
+                true,
+                true,
+                palette,
+                font,
+            );
+        } else {
+            draw_keycap(
+                pixmap,
+                out_scale,
+                ks,
+                cell.rect,
+                cell.primary,
+                cell.sub,
+                pressed,
+                false,
+                false,
+                palette,
+                font,
+            );
+        }
     }
 
     for &(c_idx, rect) in &layout.expanded_cand_cells {
@@ -933,8 +951,11 @@ pub fn draw_nine_grid(
         );
     }
 
+    let flick_zero_armed = gesture.flick_preview == Some(0);
     let (sp_lbl, sp_sub) = if gesture.space_cursor_sliding {
         ("◀ 滑动移光标 ▶", "")
+    } else if flick_zero_armed {
+        ("↑ 松手输 0", "")
     } else if engine.sub_mode == T9SubMode::Num123 {
         ("空格", "")
     } else if engine.is_composing() {
@@ -949,9 +970,11 @@ pub fn draw_nine_grid(
         layout.space_btn,
         sp_lbl,
         sp_sub,
-        gesture.pressed_hit == Some(NineGridHit::SpaceBtn) || gesture.space_cursor_sliding,
-        gesture.space_cursor_sliding,
-        false,
+        gesture.pressed_hit == Some(NineGridHit::SpaceBtn)
+            || gesture.space_cursor_sliding
+            || flick_zero_armed,
+        gesture.space_cursor_sliding || flick_zero_armed,
+        flick_zero_armed,
         palette,
         font,
     );
@@ -1126,6 +1149,35 @@ mod tests {
         assert!(pixmap.data().chunks_exact(4).any(|px| px[3] > 0));
 
         // 2. 展开 4x4 大候选网格
+        gesture.reset();
+        gesture.flick_preview = Some(0);
+        draw_nine_grid(
+            &mut pixmap,
+            2.0,
+            &layout,
+            &eng,
+            &gesture,
+            false,
+            false,
+            true,
+            false,
+            &palette,
+            &font,
+        );
+        gesture.flick_preview = Some(6);
+        draw_nine_grid(
+            &mut pixmap,
+            2.0,
+            &layout,
+            &eng,
+            &gesture,
+            false,
+            false,
+            true,
+            false,
+            &palette,
+            &font,
+        );
         gesture.reset();
         eng.expanded_candidates = true;
         let exp_layout = NineGridLayout::compute(1.0, &eng, true, true, true, true);
