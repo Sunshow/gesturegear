@@ -284,6 +284,50 @@ pub fn execute_action(
                 }
             }
         }
+        "nav_back" | "back" => {
+            #[cfg(target_os = "macos")]
+            engine.send_key_chord(conn, MOD_SUPER, KEY_LEFTBRACE);
+            #[cfg(not(target_os = "macos"))]
+            engine.send_key_chord(conn, MOD_ALT, KEY_LEFT);
+        }
+        "nav_forward" | "forward" => {
+            #[cfg(target_os = "macos")]
+            engine.send_key_chord(conn, MOD_SUPER, KEY_RIGHTBRACE);
+            #[cfg(not(target_os = "macos"))]
+            engine.send_key_chord(conn, MOD_ALT, KEY_RIGHT);
+        }
+        "show_desktop" => {
+            #[cfg(target_os = "macos")]
+            unsafe {
+                crate::macos::gg_macos_show_desktop();
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = hypr_request("dispatch togglespecialworkspace");
+            }
+        }
+        "launchpad" => {
+            #[cfg(target_os = "macos")]
+            unsafe {
+                crate::macos::gg_macos_toggle_launchpad();
+            }
+        }
+        "switch_space_left" | "workspace_prev" => {
+            #[cfg(target_os = "macos")]
+            engine.send_key_chord(conn, MOD_CTRL, KEY_LEFT);
+            #[cfg(target_os = "linux")]
+            {
+                let _ = hypr_request("dispatch workspace e-1");
+            }
+        }
+        "switch_space_right" | "workspace_next" => {
+            #[cfg(target_os = "macos")]
+            engine.send_key_chord(conn, MOD_CTRL, KEY_RIGHT);
+            #[cfg(target_os = "linux")]
+            {
+                let _ = hypr_request("dispatch workspace e+1");
+            }
+        }
         other => {
             if let Some(seq_body) = other.strip_prefix("seq:") {
                 for (i, step) in seq_body
@@ -320,6 +364,91 @@ pub fn execute_action(
             }
         }
     }
+}
+
+/// 九宫格输入法专用的「零按键泄漏 · 零系统输入法冲突」已定稿文本直注接口：
+/// - 绝不向系统发送 `KEY_A..KEY_Z` 普通字母键码，避免唤醒或被系统中文输入法拦截；
+/// - macOS：走 AX 内存直写 -> 0xFF 哑键码 Unicode 直注 -> CJK 输入源下 ASCII 走 TransientType 隐身防竞态粘贴；
+/// - Linux Wayland：非 ASCII 汉字直接走动态 XKB `Uxxxx` Unicode Keysym 零剪贴板注入；纯 ASCII 在检测到 Fcitx5 中文激活态时自动切防竞态粘贴。
+pub fn commit_t9_text(text: &str, engine: &mut VirtualInputEngine, conn: &PlatformConn) {
+    if text.is_empty() {
+        return;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (engine, conn);
+        let bytes = text.as_bytes();
+        let ok = unsafe { crate::macos::gg_macos_commit_text_utf8(bytes.as_ptr(), bytes.len()) };
+        if !ok {
+            eprintln!("[gesturegear] macOS 九宫格文本上屏失败");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let has_ime_sensitive_ascii = text.bytes().any(|b| (0x21..=0x7E).contains(&b));
+        if has_ime_sensitive_ascii && linux_ime_is_active_cjk() {
+            linux_debounced_paste(text, engine, conn);
+            return;
+        }
+        if !engine.type_unicode_via_xkb(conn, text) {
+            linux_debounced_paste(text, engine, conn);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_ime_is_active_cjk() -> bool {
+    if let Ok(out) = Command::new("fcitx5-remote").output() {
+        if out.status.success() {
+            return String::from_utf8_lossy(&out.stdout).trim() == "2";
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn linux_debounced_paste(text: &str, engine: &mut VirtualInputEngine, conn: &PlatformConn) {
+    use std::sync::{Mutex, OnceLock};
+
+    static SAVED_CLIP: OnceLock<Mutex<(Option<Option<(String, Vec<u8>)>>, u64)>> = OnceLock::new();
+    let cell = SAVED_CLIP.get_or_init(|| Mutex::new((None, 0)));
+
+    let my_gen = {
+        let mut guard = cell.lock().unwrap();
+        if guard.0.is_none() {
+            guard.0 = Some(snapshot_wayland_clipboard());
+        }
+        guard.1 = guard.1.wrapping_add(1);
+        guard.1
+    };
+
+    if !set_wayland_clipboard("text/plain;charset=utf-8", text.as_bytes()) {
+        eprintln!("[gesturegear] 调用 wl-copy 上屏失败，请确认已安装 wl-clipboard");
+        return;
+    }
+
+    std::thread::sleep(Duration::from_millis(12));
+    if active_window_is_terminal() {
+        engine.send_key_chord(conn, MOD_CTRL | MOD_SHIFT, KEY_V);
+    } else {
+        engine.send_key_chord(conn, MOD_CTRL, KEY_V);
+    }
+
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(220));
+        let to_restore = {
+            let mut guard = cell.lock().unwrap();
+            if guard.1 != my_gen {
+                return;
+            }
+            guard.0.take().flatten()
+        };
+        if let Some((mime, old_bytes)) = to_restore {
+            let _ = set_wayland_clipboard(&mime, &old_bytes);
+        }
+    });
 }
 
 /// 零焦点抢占向当前焦点窗口注入任意文本：

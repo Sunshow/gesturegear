@@ -10,6 +10,8 @@ pub enum ModeId {
     Mouse,
     /// 键盘形态：展开不抢焦点的可缩放 87 键悬浮虚拟键盘
     Keyboard,
+    /// 九宫格输入法形态：展开手机式内置 T9 中英双语词库与微手势的零抢焦点悬浮九宫格
+    NineGrid,
     /// Agent 键盘形态：展开无传统字母键、全区域可自定义的 AI Agent 悬浮操控台
     Agent,
 }
@@ -21,6 +23,7 @@ impl ModeId {
             ModeId::Ball => true,
             ModeId::Mouse => true,
             ModeId::Keyboard => true,
+            ModeId::NineGrid => true,
             ModeId::Agent => true,
         }
     }
@@ -31,6 +34,7 @@ impl ModeId {
             ModeId::Ball => "悬浮球",
             ModeId::Mouse => "鼠标",
             ModeId::Keyboard => "键盘",
+            ModeId::NineGrid => "九宫格",
             ModeId::Agent => "Agent",
         }
     }
@@ -41,6 +45,7 @@ impl ModeId {
             ModeId::Ball => "ball",
             ModeId::Mouse => "mouse",
             ModeId::Keyboard => "keyboard",
+            ModeId::NineGrid => "nine_grid",
             ModeId::Agent => "agent",
         }
     }
@@ -50,6 +55,7 @@ impl ModeId {
             "ball" => Some(ModeId::Ball),
             "mouse" | "trackpad" => Some(ModeId::Mouse),
             "keyboard" | "kb" | "87" => Some(ModeId::Keyboard),
+            "nine_grid" | "ninegrid" | "t9" | "9grid" | "9" | "keypad" => Some(ModeId::NineGrid),
             "agent" | "web" | "webcoding" | "coding" => Some(ModeId::Agent),
             _ => None,
         }
@@ -62,15 +68,21 @@ impl ModeId {
             ModeId::Ball => "悬浮球",
             ModeId::Mouse => "触控板",
             ModeId::Keyboard => "87键",
+            ModeId::NineGrid => "九宫格",
             ModeId::Agent => "Agent",
         }
     }
 }
 
-/// 将面板集合去重并规范化排序（不含 Ball；固定顺序：Mouse -> Agent -> Keyboard）
+/// 将面板集合去重并规范化排序（不含 Ball；固定顺序：Mouse -> Agent -> NineGrid -> Keyboard）
 pub fn canonical_panels(panels: &[ModeId]) -> Vec<ModeId> {
-    let mut out = Vec::with_capacity(3);
-    for target in [ModeId::Mouse, ModeId::Agent, ModeId::Keyboard] {
+    let mut out = Vec::with_capacity(4);
+    for target in [
+        ModeId::Mouse,
+        ModeId::Agent,
+        ModeId::NineGrid,
+        ModeId::Keyboard,
+    ] {
         if panels.contains(&target) && target.is_implemented() {
             out.push(target);
         }
@@ -98,11 +110,17 @@ pub fn default_layout_label(panels: &[ModeId]) -> &'static str {
         [] => "悬浮球",
         [ModeId::Mouse] => "触控板",
         [ModeId::Keyboard] => "87键",
+        [ModeId::NineGrid] => "九宫格",
         [ModeId::Agent] => "Agent",
+        [ModeId::Agent, ModeId::NineGrid] => "Agent+九宫格",
         [ModeId::Agent, ModeId::Keyboard] => "Agent+87",
         [ModeId::Mouse, ModeId::Agent] => "触控+Agent",
+        [ModeId::Mouse, ModeId::NineGrid] => "触控+九宫格",
         [ModeId::Mouse, ModeId::Keyboard] => "触控+87",
+        [ModeId::NineGrid, ModeId::Keyboard] => "九宫格+87",
+        [ModeId::Mouse, ModeId::Agent, ModeId::NineGrid] => "触控+Agent+九宫格",
         [ModeId::Mouse, ModeId::Agent, ModeId::Keyboard] => "全展开",
+        [ModeId::Mouse, ModeId::Agent, ModeId::NineGrid, ModeId::Keyboard] => "四面板全开",
         _ => "自定义布局",
     }
 }
@@ -206,10 +224,13 @@ pub fn parse_layout_action(action: &str) -> Option<LayoutAction> {
 pub fn default_layout_presets(enabled_modes: &[ModeId]) -> Vec<(String, String)> {
     let candidates: &[&[ModeId]] = &[
         &[ModeId::Mouse],
+        &[ModeId::NineGrid],
         &[ModeId::Keyboard],
         &[ModeId::Agent],
+        &[ModeId::Agent, ModeId::NineGrid],
         &[ModeId::Agent, ModeId::Keyboard],
         &[ModeId::Mouse, ModeId::Agent],
+        &[ModeId::Mouse, ModeId::NineGrid],
         &[ModeId::Mouse, ModeId::Keyboard],
         &[ModeId::Mouse, ModeId::Agent, ModeId::Keyboard],
     ];

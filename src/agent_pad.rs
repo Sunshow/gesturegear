@@ -65,6 +65,7 @@ pub enum AgentHit {
     HeaderDrag,
     ProfileTab(usize),
     SwitchKeyboardBtn,
+    SwitchNineGridBtn,
     SwitchMouseBtn,
     VoiceBtn,
     ConfigBtn,
@@ -88,6 +89,8 @@ pub struct AgentPadLayout {
     pub profile_tabs: Vec<(String, (f64, f64, f64, f64))>,
     pub active_profile_idx: usize,
     pub switch_keyboard_btn: Option<(f64, f64, f64, f64)>,
+    pub switch_nine_grid_btn: Option<(f64, f64, f64, f64)>,
+    pub nine_grid_active: bool,
     pub switch_mouse_btn: Option<(f64, f64, f64, f64)>,
     pub voice_btn: Option<(f64, f64, f64, f64)>,
     pub config_btn: Option<(f64, f64, f64, f64)>,
@@ -152,11 +155,33 @@ pub fn zone_row_groups(zone: &AgentZoneConfig) -> Vec<Vec<usize>> {
 }
 
 impl AgentPadLayout {
+    #[allow(dead_code)]
     pub fn compute(
         cfg: &AgentConfig,
         scale: f32,
         profile_idx: usize,
         show_kb_switch: bool,
+        show_mouse_switch: bool,
+    ) -> Self {
+        Self::compute_full(
+            cfg,
+            scale,
+            profile_idx,
+            show_kb_switch,
+            false,
+            false,
+            show_mouse_switch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_full(
+        cfg: &AgentConfig,
+        scale: f32,
+        profile_idx: usize,
+        show_kb_switch: bool,
+        show_nine_grid_switch: bool,
+        nine_grid_active: bool,
         show_mouse_switch: bool,
     ) -> Self {
         let sc = scale.clamp(AGENT_MIN_SCALE, AGENT_MAX_SCALE);
@@ -203,6 +228,15 @@ impl AgentPadLayout {
             let kw = (44.0 * hs).round();
             cursor_right_x -= hb_gap + kw;
             Some((cursor_right_x, hb_y, kw, hb_h))
+        } else {
+            None
+        };
+        let switch_nine_grid_btn = if show_nine_grid_switch
+            && cursor_right_x - hb_gap - (48.0 * hs).round() > 86.0 * hs
+        {
+            let tw = (48.0 * hs).round();
+            cursor_right_x -= hb_gap + tw;
+            Some((cursor_right_x, hb_y, tw, hb_h))
         } else {
             None
         };
@@ -390,6 +424,8 @@ impl AgentPadLayout {
             profile_tabs,
             active_profile_idx: safe_idx,
             switch_keyboard_btn,
+            switch_nine_grid_btn,
+            nine_grid_active,
             switch_mouse_btn,
             voice_btn,
             config_btn,
@@ -527,6 +563,11 @@ impl AgentPadLayout {
         if let Some(r) = self.switch_keyboard_btn {
             if point_in_rect(lx, ly, r) {
                 return AgentHit::SwitchKeyboardBtn;
+            }
+        }
+        if let Some(r) = self.switch_nine_grid_btn {
+            if point_in_rect(lx, ly, r) {
+                return AgentHit::SwitchNineGridBtn;
             }
         }
         if let Some(r) = self.config_btn {

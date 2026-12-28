@@ -831,6 +831,113 @@ impl VirtualInputEngine {
         true
     }
 
+    /// Wayland 零剪贴板 Unicode Keysym 动态注入（借鉴 `wtype`，直接上传临时 `Uxxxx` XKB Keymap 敲击）
+    pub fn type_unicode_via_xkb(&mut self, conn: &PlatformConn, text: &str) -> bool {
+        if text.is_empty() {
+            return true;
+        }
+        let saved_locked = self.vk_locked_mods;
+        self.release_all_vk_keys();
+        let Some(vk) = &self.vkeyboard else {
+            return false;
+        };
+
+        let chars: Vec<char> = text
+            .chars()
+            .filter(|&c| c != '\0' && (c as u32) >= 0x20)
+            .collect();
+        if chars.is_empty() {
+            return true;
+        }
+
+        // 每批最多映射 64 个唯一码点（XKB keycode 9..=72，对应 evdev 1..=64）
+        for chunk in chars.chunks(64) {
+            let mut uniq: Vec<char> = Vec::with_capacity(chunk.len());
+            let mut seq_evdev: Vec<u32> = Vec::with_capacity(chunk.len());
+            for &ch in chunk {
+                let pos = if let Some(idx) = uniq.iter().position(|&u| u == ch) {
+                    idx
+                } else {
+                    let idx = uniq.len();
+                    uniq.push(ch);
+                    idx
+                };
+                seq_evdev.push((1 + pos) as u32);
+            }
+
+            let mut keycodes_sec = String::from(
+                "xkb_keymap {\n  xkb_keycodes \"ggt9\" {\n    minimum = 8;\n    maximum = 255;\n",
+            );
+            let mut symbols_sec = String::from(
+                "  xkb_types \"ggt9\" {\n    type \"ONE_LEVEL\" { modifiers = none; level_name[Level1] = \"Any\"; };\n  };\n  xkb_compatibility \"ggt9\" { interpret Any + AnyOf(all) { action = NoAction(); }; };\n  xkb_symbols \"ggt9\" {\n",
+            );
+            for (idx, &ch) in uniq.iter().enumerate() {
+                let xkb_kc = 9 + idx;
+                keycodes_sec.push_str(&format!("    <K{:02}> = {};\n", idx, xkb_kc));
+                let sym = if ch == ' ' {
+                    "space".to_string()
+                } else {
+                    format!("U{:04X}", ch as u32)
+                };
+                symbols_sec.push_str(&format!(
+                    "    key <K{:02}> {{ type[Group1] = \"ONE_LEVEL\", [ {} ] }};\n",
+                    idx, sym
+                ));
+            }
+            keycodes_sec.push_str("  };\n");
+            symbols_sec.push_str("  };\n};\n");
+
+            let mut km_bytes = Vec::with_capacity(keycodes_sec.len() + symbols_sec.len() + 2);
+            km_bytes.extend_from_slice(keycodes_sec.as_bytes());
+            km_bytes.extend_from_slice(symbols_sec.as_bytes());
+            km_bytes.push(0);
+
+            let uploaded = unsafe {
+                let name = b"gesturegear-t9-xkb\0";
+                let fd = libc::memfd_create(
+                    name.as_ptr() as *const libc::c_char,
+                    libc::MFD_CLOEXEC,
+                );
+                if fd < 0 {
+                    false
+                } else {
+                    let written =
+                        libc::write(fd, km_bytes.as_ptr() as *const libc::c_void, km_bytes.len());
+                    let ok = if written == km_bytes.len() as isize {
+                        let _ = libc::lseek(fd, 0, libc::SEEK_SET);
+                        let borrowed = BorrowedFd::borrow_raw(fd);
+                        vk.keymap(1, borrowed, km_bytes.len() as u32);
+                        true
+                    } else {
+                        false
+                    };
+                    libc::close(fd);
+                    ok
+                }
+            };
+            if !uploaded {
+                self.keymap_uploaded = false;
+                return false;
+            }
+
+            vk.modifiers(0, 0, 0, 0);
+            let mut t = self.now_ms();
+            for ev_kc in seq_evdev {
+                vk.key(t, ev_kc, 1);
+                t = t.wrapping_add(1);
+                vk.key(t, ev_kc, 0);
+                t = t.wrapping_add(2);
+            }
+            let _ = conn.flush();
+            std::thread::sleep(Duration::from_millis(8));
+        }
+
+        // 标记需要重新上传标准 87 键 Keymap，供后续普通快捷键或虚拟键盘使用
+        self.keymap_uploaded = false;
+        self.vk_locked_mods = saved_locked;
+        true
+    }
+
     pub fn on_enter_mouse_mode(&mut self) {
         if self.saved_hide_on_touch.is_none() {
             self.saved_hide_on_touch = hypr_get_bool_option("cursor:hide_on_touch");

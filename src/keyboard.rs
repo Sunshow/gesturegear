@@ -485,6 +485,7 @@ pub enum KeyboardHit {
     ZoomInBtn,
     SwitchMouseBtn,
     SwitchAgentBtn,
+    SwitchNineGridBtn,
     SettingsBtn,
     ResizeHandle,
     Shortcut(usize),
@@ -504,6 +505,8 @@ pub struct KeyboardLayout {
     pub zoom_out_btn: (f64, f64, f64, f64),
     pub switch_mouse_btn: Option<(f64, f64, f64, f64)>,
     pub switch_agent_btn: Option<(f64, f64, f64, f64)>,
+    pub switch_nine_grid_btn: Option<(f64, f64, f64, f64)>,
+    pub nine_grid_active: bool,
     pub settings_btn: Option<(f64, f64, f64, f64)>,
     pub resize_handle: (f64, f64, f64, f64),
     pub shortcut_rects: Vec<(f64, f64, f64, f64)>,
@@ -622,6 +625,8 @@ impl KeyboardLayout {
             zoom_out_btn,
             switch_mouse_btn,
             switch_agent_btn: None,
+            switch_nine_grid_btn: None,
+            nine_grid_active: false,
             settings_btn: None,
             resize_handle,
             shortcut_rects,
@@ -645,12 +650,32 @@ impl KeyboardLayout {
         self
     }
 
+    pub fn with_nine_grid_switch(mut self, show_nine_grid: bool, active: bool) -> Self {
+        self.nine_grid_active = active;
+        if show_nine_grid {
+            let hs = (self.scale as f64).clamp(0.82, 1.28);
+            let hb_gap = (4.0 * hs).round().max(3.0);
+            let anchor_x = self
+                .switch_agent_btn
+                .or(self.switch_mouse_btn)
+                .unwrap_or(self.zoom_out_btn)
+                .0;
+            let tw = (52.0 * hs).round();
+            let tx = anchor_x - hb_gap - tw;
+            if tx > 110.0 * hs {
+                self.switch_nine_grid_btn = Some((tx, 3.0, tw, self.header_h - 6.0));
+            }
+        }
+        self
+    }
+
     pub fn with_settings(mut self, show_settings: bool) -> Self {
         if show_settings {
             let hs = (self.scale as f64).clamp(0.82, 1.28);
             let hb_gap = (4.0 * hs).round().max(3.0);
             let anchor_x = self
-                .switch_agent_btn
+                .switch_nine_grid_btn
+                .or(self.switch_agent_btn)
                 .or(self.switch_mouse_btn)
                 .unwrap_or(self.zoom_out_btn)
                 .0;
@@ -722,6 +747,11 @@ impl KeyboardLayout {
         if let Some(ag_rect) = self.switch_agent_btn {
             if point_in_rect(lx, ly, ag_rect) {
                 return KeyboardHit::SwitchAgentBtn;
+            }
+        }
+        if let Some(t9_rect) = self.switch_nine_grid_btn {
+            if point_in_rect(lx, ly, t9_rect) {
+                return KeyboardHit::SwitchNineGridBtn;
             }
         }
         if let Some(st_rect) = self.settings_btn {

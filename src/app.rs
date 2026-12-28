@@ -46,8 +46,8 @@ type RenderShm = wl_shm::WlShm;
 type RenderShm = ();
 
 use crate::action::{
-    evdev_to_voice_key_spec, execute_action, format_voice_key_short, press_voice_key,
-    release_voice_key, tap_voice_key,
+    commit_t9_text, evdev_to_voice_key_spec, execute_action, format_voice_key_short,
+    press_voice_key, release_voice_key, tap_voice_key,
 };
 use crate::agent_pad::{AgentHit, AgentPadLayout, ScrollStripMode, AGENT_MIN_SCALE};
 use crate::config::{
@@ -66,24 +66,34 @@ use crate::context::{
 };
 use crate::input::{
     hypr_ensure_noanim_layer_rule, VirtualInputEngine, BTN_LEFT, BTN_RIGHT, KEY_BACKSPACE,
-    KEY_DOWN, KEY_ENTER, KEY_PAGEDOWN, KEY_PAGEUP, KEY_SPACE, KEY_TAB, KEY_UP, MOD_SUPER,
+    KEY_DOWN, KEY_ENTER, KEY_LEFT, KEY_PAGEDOWN, KEY_PAGEUP, KEY_RIGHT, KEY_SPACE, KEY_TAB, KEY_UP,
+    MOD_SUPER,
 };
 use crate::keyboard::{KeyKind, KeyboardHit, KeyboardLayout, ModifierBank, KB_MIN_SCALE, KEYS_87};
 use crate::modes::{
     canonical_layout_key, canonical_panels, default_layout_presets, parse_layout_action,
     parse_panel_list_expr, LayoutAction, ModeCycle, ModeId,
 };
+use crate::nine_grid::{
+    long_press_options_for, LongPressBubble, NineGridGestureState, NineGridHit, NineGridLayout,
+    LONG_PRESS_POPUP_MS, T9_MIN_SCALE,
+};
+use crate::nine_grid_render::draw_nine_grid;
+use crate::t9_engine::{
+    T9Engine, T9Output, T9SubMode, EN_IDLE_LEFT_PUNCT, SYMBOL_CATEGORIES, ZH_IDLE_LEFT_PUNCT,
+};
 #[cfg(target_os = "linux")]
 use crate::render::copy_pixmap_to_argb8888;
 use crate::render::{
-    draw_agent_config, draw_agent_pad, draw_ball, draw_context_ring, draw_keyboard,
-    draw_radial_menu, draw_selection_teardrop, draw_settings, draw_trackpad,
-    selection_handle_tip_from_window, selection_handle_window_origin,
-    settings_active_items_for_nav, settings_library_for_nav, ContextRingLayout, FontRenderer,
-    RadialHit, RadialLayout, SettingsCenterViewState, SettingsEditField, SettingsHit,
-    SettingsNavTarget, SettingsRightTab, SettingsUiLayout, TrackpadHit, TrackpadZones,
-    SEL_HANDLE_H, SEL_HANDLE_W, SETTINGS_ACTION_TEMPLATES, SETTINGS_ITEM_STYLES,
-    TRACKPAD_MIN_SCALE,
+    draw_agent_config, draw_agent_pad, draw_ball, draw_context_ring, draw_edge_swipe_wave,
+    draw_home_bar, draw_home_bar_grab_pill, draw_keyboard, draw_radial_menu,
+    draw_selection_teardrop, draw_settings, draw_trackpad, selection_handle_tip_from_window,
+    selection_handle_window_origin, settings_active_items_for_nav, settings_library_for_nav,
+    ContextRingLayout, FontRenderer, HomeBarVisualState, RadialHit, RadialLayout,
+    SettingsCenterViewState, SettingsEditField, SettingsHit, SettingsNavTarget, SettingsRightTab,
+    SettingsUiLayout, TrackpadHit, TrackpadZones, EDGE_WAVE_WIN_H, EDGE_WAVE_WIN_W,
+    HOME_BAR_GRAB_H, HOME_BAR_GRAB_W, HOME_BAR_WIN_H, HOME_BAR_WIN_W, SEL_HANDLE_H, SEL_HANDLE_W,
+    SETTINGS_ACTION_TEMPLATES, SETTINGS_ITEM_STYLES, TRACKPAD_MIN_SCALE,
 };
 use crate::updater::UpdaterHandle;
 
@@ -98,6 +108,10 @@ pub enum SurfaceRole {
     ContextBar = 6,
     SelHandleStart = 8,
     SelHandleEnd = 9,
+    HomeBar = 12,
+    EdgeSwipe = 13,
+    NineGrid = 14,
+    HomeBarHud = 15,
 }
 
 impl SurfaceRole {
@@ -113,6 +127,10 @@ impl SurfaceRole {
             6 => Some(Self::ContextBar),
             8 => Some(Self::SelHandleStart),
             9 => Some(Self::SelHandleEnd),
+            12 => Some(Self::HomeBar),
+            13 => Some(Self::EdgeSwipe),
+            14 => Some(Self::NineGrid),
+            15 => Some(Self::HomeBarHud),
             _ => None,
         }
     }
@@ -779,6 +797,28 @@ struct KeyboardState {
 }
 
 #[derive(Debug, Clone)]
+struct NineGridTouchPoint {
+    hit: NineGridHit,
+    start_lx: f64,
+    start_ly: f64,
+    last_lx: f64,
+    last_ly: f64,
+    start_global_x: f64,
+    start_global_y: f64,
+    max_move: f64,
+}
+
+struct NineGridState {
+    window: LayerWindow,
+    layout: NineGridLayout,
+    gesture: NineGridGestureState,
+    touches: HashMap<i32, NineGridTouchPoint>,
+    header_grab: Option<(i32, i32, f64, f64)>,
+    resize_grab: Option<ResizeGrab>,
+    scroll_acc: f64,
+}
+
+#[derive(Debug, Clone)]
 struct AgentTouchPoint {
     hit: AgentHit,
     start_lx: f64,
@@ -856,6 +896,28 @@ struct SelectionHandlesState {
     dragging_start: Option<bool>,
 }
 
+struct HomeBarGrabSlot {
+    window: LayerWindow,
+    screen_origin: (i32, i32),
+    hidden_during_drag: bool,
+}
+
+struct HomeBarState {
+    window: LayerWindow,
+    visual: HomeBarVisualState,
+    flash_until: Option<Instant>,
+}
+
+struct EdgeSwipeWaveState {
+    window: LayerWindow,
+    is_left: bool,
+    pull_px: f32,
+    ready: bool,
+    points_left: bool,
+    use_ring_icon: bool,
+    visible: bool,
+}
+
 pub struct AppState {
     pub running: bool,
     pub config: AppConfig,
@@ -910,14 +972,20 @@ pub struct AppState {
     radial_state: Option<RadialMenuState>,
     trackpad_state: Option<TrackpadState>,
     keyboard_state: Option<KeyboardState>,
+    nine_grid_state: Option<NineGridState>,
+    t9_engine: Option<T9Engine>,
     agent_state: Option<AgentPadState>,
     settings_state: Option<SettingsState>,
     last_settings_nav: SettingsNavTarget,
     context_engine: ContextEngine,
     context_bar_state: Option<ContextBarState>,
     quick_ring_open: bool,
+    quick_ring_anchor: Option<(f64, f64)>,
     last_ball_tap_at: Option<Instant>,
     selection_handles_state: Option<SelectionHandlesState>,
+    home_bar_grabs: Vec<HomeBarGrabSlot>,
+    home_bar_state: Option<HomeBarState>,
+    edge_wave_state: Option<EdgeSwipeWaveState>,
     pub voice_tap_recording: bool,
     pub capturing_voice_key: bool,
     pending_context_refresh_at: Option<Instant>,
@@ -1007,14 +1075,20 @@ impl AppState {
             radial_state: None,
             trackpad_state: None,
             keyboard_state: None,
+            nine_grid_state: None,
+            t9_engine: None,
             agent_state: None,
             settings_state: None,
             last_settings_nav: SettingsNavTarget::General,
             context_engine: ContextEngine::new(),
             context_bar_state: None,
             quick_ring_open: false,
+            quick_ring_anchor: None,
             last_ball_tap_at: None,
             selection_handles_state: None,
+            home_bar_grabs: Vec::new(),
+            home_bar_state: None,
+            edge_wave_state: None,
             voice_tap_recording: false,
             capturing_voice_key: false,
             pending_context_refresh_at: None,
@@ -1152,6 +1226,7 @@ impl AppState {
 
         #[cfg(target_os = "macos")]
         {
+            self.sync_edge_gesture_runtime(qh);
             self.refresh_platform_context(qh);
         }
     }
@@ -1186,14 +1261,20 @@ impl AppState {
                 .as_ref()
                 .map(|kb| !kb.aux_config_input)
                 .unwrap_or(false),
+            ModeId::NineGrid => self.nine_grid_state.is_some(),
             ModeId::Agent => self.agent_state.is_some(),
             ModeId::Ball => !self.has_any_open_panel(),
         }
     }
 
     pub fn open_panels(&self) -> Vec<ModeId> {
-        let mut out = Vec::with_capacity(3);
-        for m in [ModeId::Mouse, ModeId::Agent, ModeId::Keyboard] {
+        let mut out = Vec::with_capacity(4);
+        for m in [
+            ModeId::Mouse,
+            ModeId::Agent,
+            ModeId::NineGrid,
+            ModeId::Keyboard,
+        ] {
             if self.is_panel_open(m) {
                 out.push(m);
             }
@@ -1203,24 +1284,33 @@ impl AppState {
 
     pub fn has_any_open_panel(&self) -> bool {
         self.is_panel_open(ModeId::Mouse)
+            || self.is_panel_open(ModeId::NineGrid)
             || self.is_panel_open(ModeId::Keyboard)
             || self.is_panel_open(ModeId::Agent)
     }
 
     fn mark_all_open_panels_dirty(&mut self) {
+        let t9_open = self.nine_grid_state.is_some();
         if let Some(bw) = &mut self.ball_win {
             bw.needs_redraw = true;
         }
         if let Some(tp) = &mut self.trackpad_state {
+            tp.zones.nine_grid_active = t9_open;
             tp.window.needs_redraw = true;
         }
         if let Some(kb) = &mut self.keyboard_state {
+            kb.layout.nine_grid_active = t9_open;
             kb.window.needs_redraw = true;
         }
+        if let Some(ng) = &mut self.nine_grid_state {
+            ng.window.needs_redraw = true;
+        }
         if let Some(ag) = &mut self.agent_state {
+            ag.layout.nine_grid_active = t9_open;
             ag.window.needs_redraw = true;
         }
         if let Some(st) = &mut self.settings_state {
+            st.view.nine_grid_open = t9_open;
             st.window.needs_redraw = true;
         }
         if let Some(cb) = &mut self.context_bar_state {
@@ -1290,6 +1380,13 @@ impl AppState {
             if let Some(bw) = &mut self.ball_win {
                 bw.needs_redraw = true;
             }
+            if let Some(hb) = &mut self.home_bar_state {
+                hb.visual.dimmed = false;
+                hb.window.needs_redraw = true;
+            }
+            for slot in &mut self.home_bar_grabs {
+                slot.window.needs_redraw = true;
+            }
         }
     }
 
@@ -1347,6 +1444,38 @@ impl AppState {
             }
         }
 
+        // 4b. 九宫格长按滑选气泡、退格连发与英文 [拼字母] 超时定时器
+        if let Some(ng) = &self.nine_grid_state {
+            if let Some(rep_at) = ng.gesture.repeat_backspace_next {
+                let rem = rep_at.saturating_duration_since(now);
+                min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
+            }
+            if ng.gesture.bubble.is_none() {
+                if let (Some(NineGridHit::DigitKey(d)), Some(press_at)) =
+                    (ng.gesture.pressed_hit, ng.gesture.press_at)
+                {
+                    if (1..=9).contains(&d) {
+                        let sub = self
+                            .t9_engine
+                            .as_ref()
+                            .map(|e| e.sub_mode)
+                            .unwrap_or(T9SubMode::ZhT9);
+                        if matches!(sub, T9SubMode::ZhT9 | T9SubMode::EnT9) {
+                            let target = press_at + Duration::from_millis(LONG_PRESS_POPUP_MS);
+                            let rem = target.saturating_duration_since(now);
+                            min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
+                        }
+                    }
+                }
+            }
+            if let Some(eng) = &self.t9_engine {
+                if let Some(ms) = eng.next_timeout_ms(now) {
+                    let rem = Duration::from_millis(ms.max(1) as u64);
+                    min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
+                }
+            }
+        }
+
         // 5. 智能情境环状轮盘闪烁、4 秒防误删护盾到期、配置面板保存提示及权限恢复自检定时器
         if self.context_ui_dirty {
             min_wait = Some(Duration::ZERO);
@@ -1359,6 +1488,12 @@ impl AppState {
         }
         if let Some(st) = &self.settings_state {
             if let Some(until) = st.saved_flash_until {
+                let rem = until.saturating_duration_since(now);
+                min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
+            }
+        }
+        if let Some(hb) = &self.home_bar_state {
+            if let Some(until) = hb.flash_until {
                 let rem = until.saturating_duration_since(now);
                 min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
             }
@@ -1493,6 +1628,9 @@ impl AppState {
             execute_action(&act, &mut self.input_engine, conn, &voice_key);
         }
 
+        // 4b. 检查九宫格长按滑选气泡弹出、退格连发与英文连按超时上屏
+        self.tick_nine_grid_timers(now, conn, qh);
+
         // 5. 检查智能情境环状轮盘闪烁、防误删护盾到期、配置保存提示及权限恢复自检
         if let Some(cb) = &mut self.context_bar_state {
             if let Some((_, until)) = cb.flash {
@@ -1507,6 +1645,29 @@ impl AppState {
                 if now >= until {
                     st.saved_flash_until = None;
                     st.window.needs_redraw = true;
+                }
+            }
+        }
+        let mut restore_grab_pills = false;
+        if let Some(hb) = &mut self.home_bar_state {
+            if let Some(until) = hb.flash_until {
+                if now >= until {
+                    hb.flash_until = None;
+                    hb.visual.hold_triggered = false;
+                    hb.visual.wake_hint = false;
+                    if !hb.visual.active {
+                        hb.visual.badge_text.clear();
+                        restore_grab_pills = true;
+                    }
+                    hb.window.needs_redraw = true;
+                }
+            }
+        }
+        if restore_grab_pills {
+            for slot in &mut self.home_bar_grabs {
+                if slot.hidden_during_drag {
+                    slot.hidden_during_drag = false;
+                    slot.window.needs_redraw = true;
                 }
             }
         }
@@ -1574,6 +1735,13 @@ impl AppState {
             if let Some(bw) = &mut self.ball_win {
                 bw.needs_redraw = true;
             }
+            if let Some(hb) = &mut self.home_bar_state {
+                hb.visual.dimmed = true;
+                hb.window.needs_redraw = true;
+            }
+            for slot in &mut self.home_bar_grabs {
+                slot.window.needs_redraw = true;
+            }
         }
 
         if let Some(bw) = &mut self.ball_win {
@@ -1588,6 +1756,9 @@ impl AppState {
         if let Some(kb) = &mut self.keyboard_state {
             kb.window.commit_pending_move();
         }
+        if let Some(ng) = &mut self.nine_grid_state {
+            ng.window.commit_pending_move();
+        }
         if let Some(ag) = &mut self.agent_state {
             ag.window.commit_pending_move();
         }
@@ -1597,6 +1768,15 @@ impl AppState {
         if let Some(sh) = &mut self.selection_handles_state {
             sh.start_win.commit_pending_move();
             sh.end_win.commit_pending_move();
+        }
+        for slot in &mut self.home_bar_grabs {
+            slot.window.commit_pending_move();
+        }
+        if let Some(hb) = &mut self.home_bar_state {
+            hb.window.commit_pending_move();
+        }
+        if let Some(ew) = &mut self.edge_wave_state {
+            ew.window.commit_pending_move();
         }
         self.render_dirty_surfaces(qh);
         let _ = conn.flush();
@@ -1783,6 +1963,31 @@ impl AppState {
             }
         }
 
+        if let (Some(ng), Some(eng)) = (&mut self.nine_grid_state, &self.t9_engine) {
+            if ng.window.needs_redraw && ng.window.configured && !ng.window.configure_inflight {
+                let layout = ng.layout.clone();
+                let gesture = ng.gesture.clone();
+                let resizing = ng.resize_grab.is_some();
+                let palette = self.palette;
+                let font = &self.font;
+                ng.window.render_with(&shm, qh, scale, |pixmap, s| {
+                    draw_nine_grid(
+                        pixmap,
+                        s,
+                        &layout,
+                        eng,
+                        &gesture,
+                        resizing,
+                        kb_open,
+                        agent_open,
+                        mouse_open,
+                        &palette,
+                        font,
+                    );
+                });
+            }
+        }
+
         if let Some(ag) = &mut self.agent_state {
             if ag.window.needs_redraw && ag.window.configured && !ag.window.configure_inflight {
                 let layout = ag.layout.clone();
@@ -1897,6 +2102,53 @@ impl AppState {
                 });
             }
         }
+
+        for slot in &mut self.home_bar_grabs {
+            if slot.window.needs_redraw && slot.window.configured {
+                let show_pill = self.config.edge_gesture.show_home_bar;
+                let hidden_drag = slot.hidden_during_drag;
+                let dimmed = self.is_idle_dimmed;
+                let idle_op = self.config.idle_opacity.clamp(0.15, 1.0);
+                slot.window.render_with(&shm, qh, scale, |pixmap, s| {
+                    draw_home_bar_grab_pill(
+                        pixmap,
+                        s,
+                        show_pill,
+                        hidden_drag,
+                        dimmed,
+                        idle_op,
+                    );
+                });
+            }
+        }
+
+        if let Some(hb) = &mut self.home_bar_state {
+            if hb.window.needs_redraw && hb.window.configured {
+                let vis = hb.visual.clone();
+                let idle_op = self.config.idle_opacity.clamp(0.15, 1.0);
+                let palette = self.palette;
+                let font = &self.font;
+                hb.window.render_with(&shm, qh, scale, |pixmap, s| {
+                    draw_home_bar(pixmap, s, &vis, idle_op, &palette, font);
+                });
+            }
+        }
+
+        if let Some(ew) = &mut self.edge_wave_state {
+            if ew.visible && ew.window.needs_redraw && ew.window.configured {
+                let is_left = ew.is_left;
+                let pull = ew.pull_px;
+                let ready = ew.ready;
+                let pts_left = ew.points_left;
+                let ring_icon = ew.use_ring_icon;
+                let palette = self.palette;
+                ew.window.render_with(&shm, qh, scale, |pixmap, s| {
+                    draw_edge_swipe_wave(
+                        pixmap, s, is_left, pull, ready, pts_left, ring_icon, &palette,
+                    );
+                });
+            }
+        }
     }
 
     fn open_radial_menu(&mut self, qh: &QueueHandle<Self>, sticky: bool) {
@@ -1918,6 +2170,7 @@ impl AppState {
         }
         // 全局快捷轮盘展开期间临时收起智能感应环/快捷圆环，彻底杜绝双环重叠
         self.quick_ring_open = false;
+        self.quick_ring_anchor = None;
         self.last_ball_tap_at = None;
         if let Some(cb) = &mut self.context_bar_state {
             if cb.voice_touch_id.take().is_some() {
@@ -2144,6 +2397,7 @@ impl AppState {
         match mode {
             ModeId::Mouse => {
                 let show_kb = self.modes.contains(ModeId::Keyboard);
+                let show_t9 = self.modes.contains(ModeId::NineGrid);
                 let show_ag = self.modes.contains(ModeId::Agent);
                 let s = TrackpadZones::clamp_scale_for_screen(
                     &self.config.trackpad,
@@ -2151,10 +2405,12 @@ impl AppState {
                     self.screen_w,
                     self.screen_h,
                 );
-                let z = TrackpadZones::compute_with_switches(
+                let z = TrackpadZones::compute_all_switches(
                     &self.config.trackpad,
                     s,
                     show_kb,
+                    show_t9,
+                    self.is_panel_open(ModeId::NineGrid),
                     show_ag,
                 );
                 (s, z.width.round() as u32, z.height.round() as u32)
@@ -2163,6 +2419,7 @@ impl AppState {
                 let sc_count = self.config.keyboard.shortcuts.len();
                 let show_mouse = self.modes.contains(ModeId::Mouse);
                 let show_ag = self.modes.contains(ModeId::Agent);
+                let show_t9 = self.modes.contains(ModeId::NineGrid);
                 let s = KeyboardLayout::clamp_scale_for_screen(
                     desired_scale,
                     self.screen_w,
@@ -2172,11 +2429,23 @@ impl AppState {
                 );
                 let l = KeyboardLayout::compute(s, sc_count, show_mouse)
                     .with_agent_switch(show_ag)
+                    .with_nine_grid_switch(show_t9, self.is_panel_open(ModeId::NineGrid))
                     .with_settings(true);
                 (s, l.width, l.height)
             }
+            ModeId::NineGrid => {
+                let s = NineGridLayout::clamp_scale_for_screen(
+                    desired_scale,
+                    self.screen_w,
+                    self.screen_h,
+                );
+                let w = ((crate::nine_grid::T9_BASE_W * (s as f64)).round() as u32).max(220);
+                let h = ((crate::nine_grid::T9_BASE_H * (s as f64)).round() as u32).max(260);
+                (s, w, h)
+            }
             ModeId::Agent => {
                 let show_kb = self.modes.contains(ModeId::Keyboard);
+                let show_t9 = self.modes.contains(ModeId::NineGrid);
                 let show_mouse = self.modes.contains(ModeId::Mouse);
                 let p_count = self.config.agent.profiles.len().max(1);
                 let pidx = self.persist.agent_profile_idx.unwrap_or(0).min(p_count - 1);
@@ -2186,11 +2455,13 @@ impl AppState {
                     self.screen_w,
                     self.screen_h,
                 );
-                let l = AgentPadLayout::compute(
+                let l = AgentPadLayout::compute_full(
                     &self.config.agent,
                     s,
                     pidx,
                     show_kb,
+                    show_t9,
+                    self.is_panel_open(ModeId::NineGrid),
                     show_mouse,
                 );
                 (s, l.width, l.height)
@@ -2203,6 +2474,7 @@ impl AppState {
         match mode {
             ModeId::Mouse => self.config.trackpad.scale,
             ModeId::Keyboard => self.config.keyboard.scale,
+            ModeId::NineGrid => self.config.nine_grid.scale,
             ModeId::Agent => self.config.agent.scale,
             ModeId::Ball => 1.0,
         }
@@ -2212,6 +2484,7 @@ impl AppState {
         match mode {
             ModeId::Mouse => TRACKPAD_MIN_SCALE,
             ModeId::Keyboard => KB_MIN_SCALE,
+            ModeId::NineGrid => T9_MIN_SCALE,
             ModeId::Agent => AGENT_MIN_SCALE,
             ModeId::Ball => 1.0,
         }
@@ -2548,6 +2821,20 @@ impl AppState {
                 );
                 geom
             }
+            [ModeId::NineGrid] => {
+                let (s, tw, th) =
+                    self.measure_panel_size(ModeId::NineGrid, self.config.nine_grid.scale);
+                let (nx, ny) = self.single_panel_near_ball_pos(tw, th, 68, 52);
+                geom.set(
+                    ModeId::NineGrid,
+                    PanelPlacement {
+                        x: nx,
+                        y: ny,
+                        scale: s,
+                    },
+                );
+                geom
+            }
             [ModeId::Agent] => {
                 let (s, aw, ah) = self.measure_panel_size(ModeId::Agent, self.config.agent.scale);
                 let (ax, ay) = self.single_panel_near_ball_pos(aw, ah, 60, 50);
@@ -2560,6 +2847,86 @@ impl AppState {
                     },
                 );
                 geom
+            }
+            [ModeId::Agent, ModeId::NineGrid] => {
+                if let Some(row_geom) = self.try_fit_single_row(
+                    &[ModeId::Agent, ModeId::NineGrid],
+                    0.70,
+                    gap,
+                    margin_bottom,
+                ) {
+                    return row_geom;
+                }
+                if let Some((_, two_geom)) = self.try_fit_two_rows(
+                    &[ModeId::Agent],
+                    &[ModeId::NineGrid],
+                    gap,
+                    margin_bottom,
+                ) {
+                    return two_geom;
+                }
+                self.fit_vertical_stack(&[ModeId::Agent, ModeId::NineGrid], gap, margin_bottom)
+            }
+            [ModeId::Mouse, ModeId::NineGrid] => {
+                if let Some(row_geom) = self.try_fit_single_row(
+                    &[ModeId::NineGrid, ModeId::Mouse],
+                    0.70,
+                    gap,
+                    margin_bottom,
+                ) {
+                    return row_geom;
+                }
+                if let Some((_, two_geom)) = self.try_fit_two_rows(
+                    &[ModeId::Mouse],
+                    &[ModeId::NineGrid],
+                    gap,
+                    margin_bottom,
+                ) {
+                    return two_geom;
+                }
+                self.fit_vertical_stack(&[ModeId::Mouse, ModeId::NineGrid], gap, margin_bottom)
+            }
+            [ModeId::NineGrid, ModeId::Keyboard] => {
+                if let Some(row_geom) = self.try_fit_single_row(
+                    &[ModeId::Keyboard, ModeId::NineGrid],
+                    0.70,
+                    gap,
+                    margin_bottom,
+                ) {
+                    return row_geom;
+                }
+                if let Some((_, two_geom)) = self.try_fit_two_rows(
+                    &[ModeId::NineGrid],
+                    &[ModeId::Keyboard],
+                    gap,
+                    margin_bottom,
+                ) {
+                    return two_geom;
+                }
+                self.fit_vertical_stack(&[ModeId::NineGrid, ModeId::Keyboard], gap, margin_bottom)
+            }
+            [ModeId::Mouse, ModeId::Agent, ModeId::NineGrid] => {
+                if let Some(row_geom) = self.try_fit_single_row(
+                    &[ModeId::Agent, ModeId::NineGrid, ModeId::Mouse],
+                    0.72,
+                    gap,
+                    margin_bottom,
+                ) {
+                    return row_geom;
+                }
+                if let Some((_, two_geom)) = self.try_fit_two_rows(
+                    &[ModeId::Agent],
+                    &[ModeId::NineGrid, ModeId::Mouse],
+                    gap,
+                    margin_bottom,
+                ) {
+                    return two_geom;
+                }
+                self.fit_vertical_stack(
+                    &[ModeId::Mouse, ModeId::Agent, ModeId::NineGrid],
+                    gap,
+                    margin_bottom,
+                )
             }
             [ModeId::Agent, ModeId::Keyboard] => {
                 if let Some(row_geom) = self.try_fit_single_row(
@@ -2705,6 +3072,19 @@ impl AppState {
                 }
             }
         }
+        if let Some(ng) = &self.nine_grid_state {
+            let p = PanelPlacement {
+                x: ng.window.pos.target_x,
+                y: ng.window.pos.target_y,
+                scale: ng.layout.scale,
+            };
+            entry.set(ModeId::NineGrid, p);
+            if open.as_slice() == [ModeId::NineGrid] {
+                self.persist.nine_grid_x = Some(p.x);
+                self.persist.nine_grid_y = Some(p.y);
+                self.persist.nine_grid_scale = Some(p.scale);
+            }
+        }
         if let Some(ag) = &self.agent_state {
             let saved_scale = ag
                 .config_ui
@@ -2730,6 +3110,11 @@ impl AppState {
     pub fn collapse_all_panels(&mut self) {
         let had_mouse = self.trackpad_state.take().is_some();
         let had_kb = self.keyboard_state.take().is_some();
+        if self.nine_grid_state.take().is_some() {
+            if let Some(eng) = &mut self.t9_engine {
+                eng.clear_composition();
+            }
+        }
         let had_agent = if self.agent_state.is_some() {
             if self
                 .agent_state
@@ -2795,6 +3180,7 @@ impl AppState {
 
         let want_mouse = target_panels.contains(&ModeId::Mouse);
         let want_kb = target_panels.contains(&ModeId::Keyboard);
+        let want_t9 = target_panels.contains(&ModeId::NineGrid);
         let want_agent = target_panels.contains(&ModeId::Agent);
 
         // 1. 若需要打开真实 87 键键盘，先移除可能存在的临时配置辅助键盘
@@ -2805,6 +3191,11 @@ impl AppState {
         // 2. 关闭不在目标布局中的面板并触发对应的虚拟输入释放钩子
         if !want_mouse && self.trackpad_state.take().is_some() {
             self.input_engine.on_leave_mouse_mode();
+        }
+        if !want_t9 && self.nine_grid_state.take().is_some() {
+            if let Some(eng) = &mut self.t9_engine {
+                eng.clear_composition();
+            }
         }
         if !want_agent && self.agent_state.is_some() {
             if self
@@ -2843,6 +3234,7 @@ impl AppState {
             let applied = match panel {
                 ModeId::Mouse => self.ensure_trackpad_window(placement, qh),
                 ModeId::Keyboard => self.ensure_keyboard_window(placement, qh),
+                ModeId::NineGrid => self.ensure_nine_grid_window(placement, qh),
                 ModeId::Agent => self.ensure_agent_window(placement, qh),
                 ModeId::Ball => placement,
             };
@@ -2873,6 +3265,12 @@ impl AppState {
                 self.persist.keyboard_x = Some(p.x);
                 self.persist.keyboard_y = Some(p.y);
                 self.persist.keyboard_scale = Some(p.scale);
+            }
+        } else if target_panels.as_slice() == [ModeId::NineGrid] {
+            if let Some(p) = resolved_geom.get(ModeId::NineGrid) {
+                self.persist.nine_grid_x = Some(p.x);
+                self.persist.nine_grid_y = Some(p.y);
+                self.persist.nine_grid_scale = Some(p.scale);
             }
         } else if target_panels.as_slice() == [ModeId::Agent] {
             if let Some(p) = resolved_geom.get(ModeId::Agent) {
@@ -3090,6 +3488,7 @@ impl AppState {
             self.quick_ring_open = false;
             self.reevaluate_cached_context(qh);
         } else {
+            self.quick_ring_anchor = None;
             self.quick_ring_open = !self.quick_ring_open;
             self.sync_context_ui(qh);
         }
@@ -3112,6 +3511,10 @@ impl AppState {
         );
         let layout = KeyboardLayout::compute(init_scale, sc_count, show_mouse_switch)
             .with_agent_switch(show_agent_switch)
+            .with_nine_grid_switch(
+                self.modes.contains(ModeId::NineGrid),
+                self.nine_grid_state.is_some(),
+            )
             .with_settings(true);
         let (kx, ky) = self.clamp_keyboard_pos(placement.x, placement.y, layout.width, layout.height);
 
@@ -3185,6 +3588,10 @@ impl AppState {
 
         let new_layout = KeyboardLayout::compute(clamped_scale, sc_count, show_mouse_switch)
             .with_agent_switch(show_agent_switch)
+            .with_nine_grid_switch(
+                self.modes.contains(ModeId::NineGrid),
+                self.nine_grid_state.is_some(),
+            )
             .with_settings(true);
         let cur_x = kb_ref.window.pos.target_x;
         let cur_y = kb_ref.window.pos.target_y;
@@ -3201,6 +3608,834 @@ impl AppState {
         if persist_immediately {
             self.save_current_layout_geometry();
         }
+    }
+
+    // ====================== 手机式九宫格输入法（T9）窗口与微手势系统 ======================
+
+    fn ensure_t9_engine(&mut self) -> &mut T9Engine {
+        let init_sub = self.config.nine_grid.default_sub_mode.trim().to_ascii_lowercase();
+        self.t9_engine.get_or_insert_with(|| {
+            // 预热解压内置词库（首次打开 ~8ms，平时纯悬浮球态 0 额外内存）
+            let _ = crate::t9_dict::global_t9_dict();
+            let mut eng = T9Engine::new();
+            match init_sub.as_str() {
+                "en" | "english" => {
+                    eng.sub_mode = T9SubMode::EnT9;
+                    eng.primary_lang = T9SubMode::EnT9;
+                }
+                "123" | "num" | "number" => {
+                    eng.sub_mode = T9SubMode::Num123;
+                }
+                _ => {}
+            }
+            eng
+        })
+    }
+
+    fn compute_nine_grid_layout_for(&mut self, scale: f32) -> NineGridLayout {
+        let show_kb = self.modes.contains(ModeId::Keyboard);
+        let show_ag = self.modes.contains(ModeId::Agent);
+        let show_ms = self.modes.contains(ModeId::Mouse);
+        let clamped = NineGridLayout::clamp_scale_for_screen(scale, self.screen_w, self.screen_h);
+        let eng = self.ensure_t9_engine();
+        NineGridLayout::compute(clamped, eng, show_kb, show_ag, show_ms, true)
+    }
+
+    fn refresh_nine_grid_layout(&mut self) {
+        let Some(cur_scale) = self.nine_grid_state.as_ref().map(|ng| ng.layout.scale) else {
+            return;
+        };
+        let new_layout = self.compute_nine_grid_layout_for(cur_scale);
+        if let Some(ng) = &mut self.nine_grid_state {
+            ng.layout = new_layout;
+            ng.window.needs_redraw = true;
+        }
+    }
+
+    fn ensure_nine_grid_window(
+        &mut self,
+        placement: PanelPlacement,
+        qh: &QueueHandle<Self>,
+    ) -> PanelPlacement {
+        let layout = self.compute_nine_grid_layout_for(placement.scale);
+        let init_scale = layout.scale;
+        let (nx, ny) =
+            self.clamp_keyboard_pos(placement.x, placement.y, layout.width, layout.height);
+
+        if let Some(ng) = &mut self.nine_grid_state {
+            let nw = layout.width;
+            let nh = layout.height;
+            ng.layout = layout;
+            ng.window.request_resize_and_move(nw, nh, nx, ny);
+            ng.window.needs_redraw = true;
+            return PanelPlacement {
+                x: nx,
+                y: ny,
+                scale: init_scale,
+            };
+        }
+
+        if let Some(win) = self.create_overlay_window(
+            SurfaceRole::NineGrid,
+            "gesturegear-nine-grid",
+            qh,
+            nx,
+            ny,
+            layout.width,
+            layout.height,
+        ) {
+            self.nine_grid_state = Some(NineGridState {
+                window: win,
+                layout,
+                gesture: NineGridGestureState::default(),
+                touches: HashMap::new(),
+                header_grab: None,
+                resize_grab: None,
+                scroll_acc: 0.0,
+            });
+        }
+
+        PanelPlacement {
+            x: nx,
+            y: ny,
+            scale: init_scale,
+        }
+    }
+
+    fn apply_nine_grid_scale(&mut self, desired_scale: f32, persist_immediately: bool) {
+        let clamped_scale =
+            NineGridLayout::clamp_scale_for_screen(desired_scale, self.screen_w, self.screen_h);
+        let Some((old_scale, cur_x, cur_y)) = self
+            .nine_grid_state
+            .as_ref()
+            .map(|ng| (ng.layout.scale, ng.window.pos.target_x, ng.window.pos.target_y))
+        else {
+            return;
+        };
+        if (old_scale - clamped_scale).abs() < 0.004 {
+            if persist_immediately {
+                self.save_current_layout_geometry();
+            }
+            return;
+        }
+
+        let new_layout = self.compute_nine_grid_layout_for(clamped_scale);
+        let (nx, ny) =
+            self.clamp_keyboard_pos(cur_x, cur_y, new_layout.width, new_layout.height);
+        if let Some(ng) = &mut self.nine_grid_state {
+            let nw = new_layout.width;
+            let nh = new_layout.height;
+            ng.layout = new_layout;
+            ng.window.request_resize_and_move(nw, nh, nx, ny);
+            ng.window.needs_redraw = true;
+        }
+        if persist_immediately {
+            self.save_current_layout_geometry();
+        }
+    }
+
+    fn dispatch_t9_output(&mut self, out: T9Output, conn: &Connection, qh: &QueueHandle<Self>) {
+        match out {
+            T9Output::None => {}
+            T9Output::CommitText(text) => {
+                if text.is_empty() {
+                    return;
+                }
+                if self.is_settings_editing() {
+                    self.apply_settings_text_op(TextOp::Push(text), qh);
+                } else if self.is_agent_config_editing() {
+                    let mut changed = false;
+                    if let Some(ag) = &mut self.agent_state {
+                        if let Some(cu) = &mut ag.config_ui {
+                            changed = cu.on_text_op(TextOp::Push(text), &mut self.config.agent);
+                            if changed {
+                                cu.saved_flash_until = Some(Instant::now() + SAVED_FLASH);
+                            }
+                            ag.window.needs_redraw = true;
+                        }
+                    }
+                    if changed {
+                        self.save_config_file();
+                    }
+                } else {
+                    commit_t9_text(&text, &mut self.input_engine, conn);
+                }
+            }
+            T9Output::ForwardKey(keycode) => {
+                if self.is_settings_editing() {
+                    let op = match keycode {
+                        KEY_BACKSPACE => Some(TextOp::Backspace),
+                        KEY_ENTER => Some(TextOp::Finish),
+                        _ => None,
+                    };
+                    if let Some(o) = op {
+                        self.apply_settings_text_op(o, qh);
+                    }
+                } else if self.is_agent_config_editing() {
+                    let op = match keycode {
+                        KEY_BACKSPACE => Some(TextOp::Backspace),
+                        KEY_ENTER => Some(TextOp::Finish),
+                        _ => None,
+                    };
+                    if let Some(o) = op {
+                        let is_finish = matches!(o, TextOp::Finish);
+                        let mut changed = false;
+                        if let Some(ag) = &mut self.agent_state {
+                            if let Some(cu) = &mut ag.config_ui {
+                                changed = cu.on_text_op(o, &mut self.config.agent);
+                                if changed {
+                                    cu.saved_flash_until = Some(Instant::now() + SAVED_FLASH);
+                                }
+                                ag.window.needs_redraw = true;
+                            }
+                        }
+                        if changed {
+                            self.save_config_file();
+                        }
+                        if is_finish {
+                            self.close_config_text_keyboard();
+                        }
+                    }
+                } else {
+                    self.input_engine.send_key_chord(conn, 0, keycode);
+                }
+            }
+        }
+    }
+
+    fn tick_nine_grid_timers(&mut self, now: Instant, conn: &Connection, qh: &QueueHandle<Self>) {
+        if self.nine_grid_state.is_none() {
+            return;
+        }
+
+        // 1. 英文 [拼字母] 连按超时自动上屏
+        let mut timeout_out = T9Output::None;
+        if let Some(eng) = &mut self.t9_engine {
+            timeout_out = eng.poll_timeout(now);
+        }
+        if timeout_out != T9Output::None {
+            self.dispatch_t9_output(timeout_out, conn, qh);
+            self.refresh_nine_grid_layout();
+        }
+
+        // 2. 退格长按连续删除（组字缓冲内逐码回退，缓冲为空后连续向焦点窗口发 Backspace）
+        let rep_interval =
+            Duration::from_millis(self.config.nine_grid.repeat_interval_ms.max(24));
+        let mut fire_bksp = false;
+        if let Some(ng) = &mut self.nine_grid_state {
+            if let Some(next_at) = ng.gesture.repeat_backspace_next {
+                if now >= next_at {
+                    fire_bksp = true;
+                    ng.gesture.repeat_backspace_next = Some(now + rep_interval);
+                }
+            }
+        }
+        if fire_bksp {
+            let out = self.ensure_t9_engine().on_backspace();
+            self.dispatch_t9_output(out, conn, qh);
+            self.refresh_nine_grid_layout();
+        }
+
+        // 3. 按住 `1..=9` 键帽满 195ms 自动弹出单字母/标点滑选气泡
+        let sub_mode = self
+            .t9_engine
+            .as_ref()
+            .map(|e| e.sub_mode)
+            .unwrap_or(T9SubMode::ZhT9);
+        if matches!(sub_mode, T9SubMode::ZhT9 | T9SubMode::EnT9) {
+            if let Some(ng) = &mut self.nine_grid_state {
+                if ng.gesture.bubble.is_none() {
+                    if let (Some(NineGridHit::DigitKey(d)), Some(press_at)) =
+                        (ng.gesture.pressed_hit, ng.gesture.press_at)
+                    {
+                        let moved = ((ng.gesture.last_pos.0 - ng.gesture.press_origin.0).powi(2)
+                            + (ng.gesture.last_pos.1 - ng.gesture.press_origin.1).powi(2))
+                        .sqrt();
+                        if (1..=9).contains(&d)
+                            && moved < 13.0 * (ng.layout.scale as f64)
+                            && now.saturating_duration_since(press_at)
+                                >= Duration::from_millis(LONG_PRESS_POPUP_MS)
+                        {
+                            if let Some(cell) =
+                                ng.layout.grid_cells.iter().find(|c| c.digit == d)
+                            {
+                                let opts = long_press_options_for(d, sub_mode);
+                                if !opts.is_empty() {
+                                    let mut bubble = LongPressBubble {
+                                        digit: d,
+                                        anchor_rect: cell.rect,
+                                        options: opts,
+                                        selected_idx: 0,
+                                    };
+                                    bubble.update_selection(
+                                        ng.gesture.last_pos.0,
+                                        ng.layout.width,
+                                        ng.layout.scale,
+                                    );
+                                    ng.gesture.bubble = Some(bubble);
+                                    ng.window.needs_redraw = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_nine_grid_touch_down(
+        &mut self,
+        id: i32,
+        lx: f64,
+        ly: f64,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        self.touch_activity();
+        let now = Instant::now();
+        let rep_delay = Duration::from_millis(self.config.nine_grid.repeat_delay_ms.max(180));
+        let mut bksp_fire_now = false;
+
+        if let Some(ng) = &mut self.nine_grid_state {
+            let hit = ng.layout.hit_test(lx, ly);
+            let gx = ng.window.pos.active_x as f64 + lx;
+            let gy = ng.window.pos.active_y as f64 + ly;
+
+            match hit {
+                NineGridHit::HeaderDrag => {
+                    ng.header_grab = Some((ng.window.pos.active_x, ng.window.pos.active_y, lx, ly));
+                }
+                NineGridHit::ResizeHandle => {
+                    ng.resize_grab = Some(ResizeGrab {
+                        orig_win_x: ng.window.pos.active_x,
+                        orig_win_y: ng.window.pos.active_y,
+                        start_lx: lx,
+                        start_ly: ly,
+                        start_w: ng.layout.width,
+                        start_h: ng.layout.height,
+                    });
+                }
+                NineGridHit::BackspaceBtn => {
+                    bksp_fire_now = true;
+                    ng.gesture.repeat_backspace_next = Some(now + rep_delay);
+                }
+                _ => {}
+            }
+
+            ng.gesture.pressed_hit = Some(hit);
+            ng.gesture.press_origin = (lx, ly);
+            ng.gesture.last_pos = (lx, ly);
+            ng.gesture.press_at = Some(now);
+            ng.gesture.bubble = None;
+            ng.gesture.space_cursor_sliding = false;
+            ng.gesture.space_accum_dx = 0.0;
+            ng.gesture.cand_drag_scrolling = false;
+            ng.gesture.cand_drag_accum_dx = 0.0;
+
+            ng.touches.insert(
+                id,
+                NineGridTouchPoint {
+                    hit,
+                    start_lx: lx,
+                    start_ly: ly,
+                    last_lx: lx,
+                    last_ly: ly,
+                    start_global_x: gx,
+                    start_global_y: gy,
+                    max_move: 0.0,
+                },
+            );
+            ng.window.needs_redraw = true;
+        }
+
+        if bksp_fire_now {
+            let out = self.ensure_t9_engine().on_backspace();
+            self.dispatch_t9_output(out, conn, qh);
+            self.refresh_nine_grid_layout();
+        }
+    }
+
+    fn on_nine_grid_touch_motion(
+        &mut self,
+        id: i32,
+        lx: f64,
+        ly: f64,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let mut new_move_pos: Option<(i32, i32, u32, u32)> = None;
+        let mut target_resize_w: Option<f64> = None;
+        let mut cursor_arrows: Vec<u32> = Vec::new();
+        let mut cand_scroll_delta: i32 = 0;
+
+        if let Some(ng) = &mut self.nine_grid_state {
+            let active_x = ng.window.pos.active_x;
+            let active_y = ng.window.pos.active_y;
+            let lw = ng.layout.width;
+            let lh = ng.layout.height;
+            let sc = ng.layout.scale as f64;
+            let header_grab = ng.header_grab;
+            let resize_grab = ng.resize_grab;
+
+            let Some(pt) = ng.touches.get_mut(&id) else {
+                return;
+            };
+            let step_dx = lx - pt.last_lx;
+            pt.last_lx = lx;
+            pt.last_ly = ly;
+            ng.gesture.last_pos = (lx, ly);
+
+            let dist = match pt.hit {
+                NineGridHit::HeaderDrag => {
+                    if let Some((ox_w, oy_w, _, _)) = header_grab {
+                        let bx = if id >= 0 { ox_w } else { active_x };
+                        let by = if id >= 0 { oy_w } else { active_y };
+                        let gx = bx as f64 + lx;
+                        let gy = by as f64 + ly;
+                        ((gx - pt.start_global_x).powi(2) + (gy - pt.start_global_y).powi(2)).sqrt()
+                    } else {
+                        ((lx - pt.start_lx).powi(2) + (ly - pt.start_ly).powi(2)).sqrt()
+                    }
+                }
+                NineGridHit::ResizeHandle => {
+                    if let Some(grab) = resize_grab {
+                        let bx = if id >= 0 { grab.orig_win_x } else { active_x };
+                        let by = if id >= 0 { grab.orig_win_y } else { active_y };
+                        let gx = bx as f64 + lx;
+                        let gy = by as f64 + ly;
+                        ((gx - pt.start_global_x).powi(2) + (gy - pt.start_global_y).powi(2)).sqrt()
+                    } else {
+                        0.0
+                    }
+                }
+                _ => ((lx - pt.start_lx).powi(2) + (ly - pt.start_ly).powi(2)).sqrt(),
+            };
+            if dist > pt.max_move {
+                pt.max_move = dist;
+            }
+
+            // 若长按气泡已激活，水平滑动实时切换选中字母/标点
+            if let Some(ref mut bubble) = ng.gesture.bubble {
+                if bubble.update_selection(lx, lw, ng.layout.scale) {
+                    ng.window.needs_redraw = true;
+                }
+                return;
+            }
+
+            match pt.hit {
+                NineGridHit::HeaderDrag => {
+                    if let Some((orig_x, orig_y, ox, oy)) = header_grab {
+                        let (bx, by) = if id >= 0 {
+                            (orig_x, orig_y)
+                        } else {
+                            (active_x, active_y)
+                        };
+                        let nx = (bx as f64 + (lx - ox)).round() as i32;
+                        let ny = (by as f64 + (ly - oy)).round() as i32;
+                        new_move_pos = Some((nx, ny, lw, lh));
+                    }
+                }
+                NineGridHit::ResizeHandle => {
+                    if let Some(grab) = resize_grab {
+                        let bx = if id >= 0 { grab.orig_win_x } else { active_x };
+                        let cur_gx = bx as f64 + lx;
+                        let start_gx = grab.orig_win_x as f64 + grab.start_lx;
+                        target_resize_w =
+                            Some((grab.start_w as f64 + (cur_gx - start_gx)).max(190.0));
+                    }
+                }
+                NineGridHit::SpaceBtn => {
+                    let dx_total = lx - pt.start_lx;
+                    let dy_total = ly - pt.start_ly;
+                    if !ng.gesture.space_cursor_sliding
+                        && dx_total.abs() >= 11.5 * sc
+                        && dx_total.abs() > dy_total.abs() * 1.15
+                    {
+                        ng.gesture.space_cursor_sliding = true;
+                        ng.gesture.space_accum_dx = dx_total;
+                        ng.window.needs_redraw = true;
+                    } else if ng.gesture.space_cursor_sliding {
+                        ng.gesture.space_accum_dx += step_dx;
+                    }
+                    if ng.gesture.space_cursor_sliding {
+                        let step_unit = (13.5 * sc).max(8.0);
+                        while ng.gesture.space_accum_dx >= step_unit {
+                            ng.gesture.space_accum_dx -= step_unit;
+                            cursor_arrows.push(KEY_RIGHT);
+                        }
+                        while ng.gesture.space_accum_dx <= -step_unit {
+                            ng.gesture.space_accum_dx += step_unit;
+                            cursor_arrows.push(KEY_LEFT);
+                        }
+                    }
+                }
+                NineGridHit::Candidate(_) | NineGridHit::CandidateBarArea => {
+                    let dx_total = lx - pt.start_lx;
+                    if !ng.gesture.cand_drag_scrolling && dx_total.abs() >= 10.0 * sc {
+                        ng.gesture.cand_drag_scrolling = true;
+                        ng.gesture.cand_drag_accum_dx = dx_total;
+                    } else if ng.gesture.cand_drag_scrolling {
+                        ng.gesture.cand_drag_accum_dx += step_dx;
+                    }
+                    if ng.gesture.cand_drag_scrolling {
+                        let pill_step = (28.0 * sc).max(16.0);
+                        while ng.gesture.cand_drag_accum_dx <= -pill_step {
+                            ng.gesture.cand_drag_accum_dx += pill_step;
+                            cand_scroll_delta += 1;
+                        }
+                        while ng.gesture.cand_drag_accum_dx >= pill_step {
+                            ng.gesture.cand_drag_accum_dx -= pill_step;
+                            cand_scroll_delta -= 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some((nx, ny, lw, lh)) = new_move_pos {
+            let (cx, cy) = self.clamp_keyboard_pos(nx, ny, lw, lh);
+            if let Some(ng) = &mut self.nine_grid_state {
+                ng.window.request_move(cx, cy, conn, qh);
+            }
+        }
+        if let Some(tw) = target_resize_w {
+            let next_s = NineGridLayout::scale_from_target_width(tw, self.screen_w, self.screen_h);
+            self.apply_nine_grid_scale(next_s, false);
+        }
+        for kc in cursor_arrows {
+            self.input_engine.send_key_chord(conn, 0, kc);
+        }
+        if cand_scroll_delta != 0 {
+            self.on_nine_grid_scroll_steps(cand_scroll_delta, false);
+        }
+    }
+
+    fn on_nine_grid_touch_up(&mut self, id: i32, conn: &Connection, qh: &QueueHandle<Self>) {
+        self.touch_activity();
+        let step = self.config.nine_grid.scale_step.clamp(0.05, 0.35);
+        let default_scale = self.config.nine_grid.scale;
+
+        let mut close_panel = false;
+        let mut toggle_panel: Option<ModeId> = None;
+        let mut open_settings = false;
+        let mut scale_request: Option<f32> = None;
+        let mut save_geom = false;
+        let mut bubble_pick: Option<char> = None;
+        let mut release_hit: Option<(NineGridHit, f64, f64, f64, f32, bool, bool)> = None;
+
+        if let Some(ng) = &mut self.nine_grid_state {
+            let Some(pt) = ng.touches.remove(&id) else {
+                return;
+            };
+            let sc = ng.layout.scale;
+            let space_slid = ng.gesture.space_cursor_sliding;
+            let cand_scrolled = ng.gesture.cand_drag_scrolling;
+            if let Some(b) = ng.gesture.bubble.take() {
+                bubble_pick = b.current_char();
+            }
+            ng.gesture.reset();
+            ng.window.needs_redraw = true;
+
+            if bubble_pick.is_none() {
+                match pt.hit {
+                    NineGridHit::HeaderDrag => {
+                        ng.header_grab = None;
+                        save_geom = true;
+                    }
+                    NineGridHit::ResizeHandle => {
+                        ng.resize_grab = None;
+                        save_geom = true;
+                    }
+                    NineGridHit::CloseBtn if pt.max_move < 20.0 => close_panel = true,
+                    NineGridHit::SwitchKeyboardBtn if pt.max_move < 20.0 => {
+                        toggle_panel = Some(ModeId::Keyboard);
+                    }
+                    NineGridHit::SwitchAgentBtn if pt.max_move < 20.0 => {
+                        toggle_panel = Some(ModeId::Agent);
+                    }
+                    NineGridHit::SwitchMouseBtn if pt.max_move < 20.0 => {
+                        toggle_panel = Some(ModeId::Mouse);
+                    }
+                    NineGridHit::SettingsBtn if pt.max_move < 20.0 => open_settings = true,
+                    NineGridHit::ZoomOutBtn if pt.max_move < 20.0 => {
+                        scale_request = Some(sc - step);
+                    }
+                    NineGridHit::ZoomInBtn if pt.max_move < 20.0 => {
+                        scale_request = Some(sc + step);
+                    }
+                    NineGridHit::ZoomResetBtn if pt.max_move < 20.0 => {
+                        scale_request = Some(default_scale);
+                    }
+                    other => {
+                        release_hit = Some((
+                            other,
+                            pt.last_lx - pt.start_lx,
+                            pt.last_ly - pt.start_ly,
+                            pt.max_move,
+                            sc,
+                            space_slid,
+                            cand_scrolled,
+                        ));
+                    }
+                }
+            }
+        }
+
+        if close_panel {
+            self.close_single_panel(ModeId::NineGrid, qh);
+            return;
+        }
+        if let Some(panel) = toggle_panel {
+            self.toggle_panel_in_layout(panel, qh);
+            return;
+        }
+        if open_settings {
+            self.open_settings_window(qh);
+            return;
+        }
+        if let Some(target_s) = scale_request {
+            self.apply_nine_grid_scale(target_s, true);
+            return;
+        }
+        if save_geom {
+            self.save_current_layout_geometry();
+            return;
+        }
+
+        let now = Instant::now();
+        let mut t9_out = T9Output::None;
+        let mut need_relayout = false;
+
+        if let Some(ch) = bubble_pick {
+            t9_out = self.ensure_t9_engine().on_long_press_pick_char(ch);
+            need_relayout = true;
+        } else if let Some((hit, dx, dy, max_move, sc, space_slid, cand_scrolled)) = release_hit {
+            let flick_thresh = (17.5 * (sc as f64)).max(12.0);
+            let is_flick_up = dy <= -flick_thresh && dy.abs() > dx.abs() * 0.92;
+            let is_tap = max_move < (24.0 * (sc as f64)).max(18.0);
+
+            match hit {
+                NineGridHit::DigitKey(d) => {
+                    let eng = self.ensure_t9_engine();
+                    if d == 0 {
+                        t9_out = T9Output::CommitText("0".into());
+                    } else if is_flick_up && matches!(eng.sub_mode, T9SubMode::ZhT9 | T9SubMode::EnT9) {
+                        t9_out = eng.on_flick_number(d);
+                    } else if is_tap {
+                        t9_out = eng.on_digit_key(d, now);
+                    }
+                    need_relayout = true;
+                }
+                NineGridHit::SpaceBtn => {
+                    if !space_slid {
+                        let eng = self.ensure_t9_engine();
+                        if is_flick_up && matches!(eng.sub_mode, T9SubMode::ZhT9 | T9SubMode::EnT9) {
+                            t9_out = eng.on_flick_number(0);
+                        } else if is_tap {
+                            t9_out = eng.on_space();
+                        }
+                        need_relayout = true;
+                    }
+                }
+                NineGridHit::Candidate(c_idx) if !cand_scrolled && is_tap => {
+                    t9_out = self.ensure_t9_engine().commit_candidate(c_idx);
+                    need_relayout = true;
+                }
+                NineGridHit::ExpandCandidatesBtn if is_tap => {
+                    let eng = self.ensure_t9_engine();
+                    if !eng.candidates.is_empty() {
+                        eng.expanded_candidates = !eng.expanded_candidates;
+                        eng.candidate_scroll_offset = 0;
+                        need_relayout = true;
+                    }
+                }
+                NineGridHit::ExpandedPagePrev if is_tap => {
+                    let eng = self.ensure_t9_engine();
+                    eng.candidate_scroll_offset = eng.candidate_scroll_offset.saturating_sub(16);
+                    need_relayout = true;
+                }
+                NineGridHit::ExpandedPageNext if is_tap => {
+                    let eng = self.ensure_t9_engine();
+                    if eng.candidate_scroll_offset + 16 < eng.candidates.len() {
+                        eng.candidate_scroll_offset += 16;
+                        need_relayout = true;
+                    }
+                }
+                NineGridHit::Filter(f_idx) if is_tap => {
+                    self.ensure_t9_engine().select_filter(f_idx);
+                    need_relayout = true;
+                }
+                NineGridHit::FilterPagePrev if is_tap => {
+                    let eng = self.ensure_t9_engine();
+                    let step_n = if eng.sub_mode == T9SubMode::EnT9 { 3 } else { 4 };
+                    eng.filter_scroll_offset = eng.filter_scroll_offset.saturating_sub(step_n);
+                    need_relayout = true;
+                }
+                NineGridHit::FilterPageNext if is_tap => {
+                    let eng = self.ensure_t9_engine();
+                    let step_n = if eng.sub_mode == T9SubMode::EnT9 { 3 } else { 4 };
+                    if eng.filter_scroll_offset + step_n < eng.filters.len() {
+                        eng.filter_scroll_offset += step_n;
+                        need_relayout = true;
+                    }
+                }
+                NineGridHit::ShiftBtn if is_tap => {
+                    self.ensure_t9_engine().on_shift_tap(now);
+                    need_relayout = true;
+                }
+                NineGridHit::EnMultitapBtn if is_tap => {
+                    t9_out = self.ensure_t9_engine().toggle_en_multitap();
+                    need_relayout = true;
+                }
+                NineGridHit::LeftPunct(p_idx) if is_tap => {
+                    let eng = self.ensure_t9_engine();
+                    let sym = if eng.sub_mode == T9SubMode::EnT9 {
+                        EN_IDLE_LEFT_PUNCT.get(p_idx).copied().unwrap_or(".")
+                    } else {
+                        ZH_IDLE_LEFT_PUNCT.get(p_idx).copied().unwrap_or("，")
+                    };
+                    t9_out = eng.commit_direct_symbol(sym);
+                    need_relayout = true;
+                }
+                NineGridHit::NumOp(op) if is_tap => {
+                    t9_out = self
+                        .ensure_t9_engine()
+                        .commit_direct_symbol(&op.to_string());
+                    need_relayout = true;
+                }
+                NineGridHit::SymbolCat(cat_idx) if is_tap => {
+                    let eng = self.ensure_t9_engine();
+                    if cat_idx < SYMBOL_CATEGORIES.len() {
+                        eng.symbol_cat_idx = cat_idx;
+                        eng.symbol_page = 0;
+                        need_relayout = true;
+                    }
+                }
+                NineGridHit::SymbolCell(s_idx) if is_tap => {
+                    let eng = self.ensure_t9_engine();
+                    if let Some(&(_, list)) = SYMBOL_CATEGORIES.get(eng.symbol_cat_idx) {
+                        if let Some(&sym) = list.get(s_idx) {
+                            t9_out = eng.commit_direct_symbol(sym);
+                            need_relayout = true;
+                        }
+                    }
+                }
+                NineGridHit::SymbolPagePrev if is_tap => {
+                    let eng = self.ensure_t9_engine();
+                    eng.symbol_page = eng.symbol_page.saturating_sub(1);
+                    need_relayout = true;
+                }
+                NineGridHit::SymbolPageNext if is_tap => {
+                    let eng = self.ensure_t9_engine();
+                    let total = SYMBOL_CATEGORIES
+                        .get(eng.symbol_cat_idx)
+                        .map(|x| x.1.len())
+                        .unwrap_or(0);
+                    if (eng.symbol_page + 1) * 16 < total {
+                        eng.symbol_page += 1;
+                        need_relayout = true;
+                    }
+                }
+                NineGridHit::ClearOrAuxBtn if is_tap => {
+                    let eng = self.ensure_t9_engine();
+                    if eng.sub_mode == T9SubMode::Num123 {
+                        t9_out = eng.commit_direct_symbol("=");
+                    } else if eng.is_composing() {
+                        eng.clear_composition();
+                    } else {
+                        t9_out = eng.commit_direct_symbol("/");
+                    }
+                    need_relayout = true;
+                }
+                NineGridHit::SeparatorBtn if is_tap => {
+                    let eng = self.ensure_t9_engine();
+                    if eng.sub_mode == T9SubMode::Num123 {
+                        t9_out = eng.commit_direct_symbol(".");
+                    } else {
+                        t9_out = eng.on_separator_or_apostrophe();
+                    }
+                    need_relayout = true;
+                }
+                NineGridHit::SymbolsToggleBtn if is_tap => {
+                    t9_out = self.ensure_t9_engine().toggle_symbols();
+                    need_relayout = true;
+                }
+                NineGridHit::Num123ToggleBtn if is_tap => {
+                    t9_out = self.ensure_t9_engine().toggle_num123();
+                    need_relayout = true;
+                }
+                NineGridHit::LangToggleBtn if is_tap => {
+                    t9_out = self.ensure_t9_engine().toggle_zh_en();
+                    need_relayout = true;
+                }
+                NineGridHit::EnterBtn if is_tap => {
+                    t9_out = self.ensure_t9_engine().on_enter();
+                    need_relayout = true;
+                }
+                _ => {}
+            }
+        }
+
+        if t9_out != T9Output::None {
+            self.dispatch_t9_output(t9_out, conn, qh);
+        }
+        if need_relayout {
+            self.refresh_nine_grid_layout();
+        }
+    }
+
+    #[allow(dead_code)]
+    fn on_nine_grid_touch_cancel(&mut self) {
+        if let Some(ng) = &mut self.nine_grid_state {
+            ng.touches.clear();
+            ng.header_grab = None;
+            ng.resize_grab = None;
+            ng.gesture.reset();
+            ng.window.needs_redraw = true;
+        }
+    }
+
+    fn on_nine_grid_scroll_steps(&mut self, steps: i32, in_left_col: bool) {
+        if steps == 0 {
+            return;
+        }
+        let eng = self.ensure_t9_engine();
+        if in_left_col && !eng.filters.is_empty() {
+            let page_n = if eng.sub_mode == T9SubMode::EnT9 { 3 } else { 4 };
+            if steps > 0 {
+                let max_off = eng.filters.len().saturating_sub(1);
+                eng.filter_scroll_offset =
+                    (eng.filter_scroll_offset + (steps as usize) * page_n).min(max_off);
+            } else {
+                eng.filter_scroll_offset = eng
+                    .filter_scroll_offset
+                    .saturating_sub(((-steps) as usize) * page_n);
+            }
+        } else if eng.sub_mode == T9SubMode::Symbols {
+            let total = SYMBOL_CATEGORIES
+                .get(eng.symbol_cat_idx)
+                .map(|x| x.1.len())
+                .unwrap_or(0);
+            let max_p = total.saturating_sub(1) / 16;
+            if steps > 0 {
+                eng.symbol_page = (eng.symbol_page + (steps as usize)).min(max_p);
+            } else {
+                eng.symbol_page = eng.symbol_page.saturating_sub((-steps) as usize);
+            }
+        } else if !eng.candidates.is_empty() {
+            let unit = if eng.expanded_candidates { 16usize } else { 2usize };
+            let max_off = eng.candidates.len().saturating_sub(1);
+            if steps > 0 {
+                eng.candidate_scroll_offset =
+                    (eng.candidate_scroll_offset + (steps as usize) * unit).min(max_off);
+            } else {
+                eng.candidate_scroll_offset = eng
+                    .candidate_scroll_offset
+                    .saturating_sub(((-steps) as usize) * unit);
+            }
+        }
+        self.refresh_nine_grid_layout();
     }
 
     fn ensure_agent_window(
@@ -3234,11 +4469,13 @@ impl AppState {
         } else {
             init_scale
         };
-        let layout = AgentPadLayout::compute(
+        let layout = AgentPadLayout::compute_full(
             &self.config.agent,
             effective_scale,
             profile_idx,
             show_kb_switch,
+            self.modes.contains(ModeId::NineGrid),
+            self.nine_grid_state.is_some(),
             show_mouse_switch,
         );
         let (ax, ay) = self.clamp_keyboard_pos(placement.x, placement.y, layout.width, layout.height);
@@ -3318,11 +4555,13 @@ impl AppState {
         }
 
         let p_idx = ag_ref.profile_idx;
-        let new_layout = AgentPadLayout::compute(
+        let new_layout = AgentPadLayout::compute_full(
             &self.config.agent,
             clamped_scale,
             p_idx,
             show_kb_switch,
+            self.modes.contains(ModeId::NineGrid),
+            self.nine_grid_state.is_some(),
             show_mouse_switch,
         );
         let cur_x = ag_ref.window.pos.target_x;
@@ -3353,6 +4592,8 @@ impl AppState {
             return;
         }
         let show_kb_switch = self.modes.contains(ModeId::Keyboard);
+        let show_t9_switch = self.modes.contains(ModeId::NineGrid);
+        let t9_open = self.nine_grid_state.is_some();
         let show_mouse_switch = self.modes.contains(ModeId::Mouse);
         if let Some(ag) = &mut self.agent_state {
             if ag.profile_idx == new_idx {
@@ -3361,11 +4602,13 @@ impl AppState {
             ag.profile_idx = new_idx;
             ag.repeat_state = None;
             ag.card_flash = None;
-            ag.layout = AgentPadLayout::compute(
+            ag.layout = AgentPadLayout::compute_full(
                 &self.config.agent,
                 ag.layout.scale,
                 new_idx,
                 show_kb_switch,
+                show_t9_switch,
+                t9_open,
                 show_mouse_switch,
             );
             ag.window.needs_redraw = true;
@@ -3448,11 +4691,15 @@ impl AppState {
         let mode_tap = self.is_voice_tap_mode();
         let capturing = self.capturing_voice_key;
         let hidden = self.ball_hidden;
+        let t9_open = self.nine_grid_state.is_some();
+        let edge_cfg = self.config.edge_gesture.clone();
         if let Some(st) = &mut self.settings_state {
             st.view.voice_key_short = short_key;
             st.view.voice_mode_tap = mode_tap;
             st.view.capturing_voice_key = capturing;
             st.view.ball_hidden = hidden;
+            st.view.nine_grid_open = t9_open;
+            st.view.edge_cfg = edge_cfg;
             st.window.needs_redraw = true;
         }
     }
@@ -3476,6 +4723,7 @@ impl AppState {
             self.ball_gesture = BallGesture::Idle;
             self.ball_press_from_ring_hub = false;
             self.quick_ring_open = false;
+            self.quick_ring_anchor = None;
             self.last_ball_tap_at = None;
             self.close_radial_menu();
             self.selection_handles_state = None;
@@ -3563,6 +4811,8 @@ impl AppState {
 
     fn refresh_agent_layout(&mut self) {
         let show_kb_switch = self.modes.contains(ModeId::Keyboard);
+        let show_t9_switch = self.modes.contains(ModeId::NineGrid);
+        let t9_open = self.nine_grid_state.is_some();
         let show_mouse_switch = self.modes.contains(ModeId::Mouse);
         let Some(ag) = &self.agent_state else {
             return;
@@ -3571,11 +4821,13 @@ impl AppState {
         let pidx = ag.profile_idx;
         let cur_x = ag.window.pos.target_x;
         let cur_y = ag.window.pos.target_y;
-        let new_layout = AgentPadLayout::compute(
+        let new_layout = AgentPadLayout::compute_full(
             &self.config.agent,
             scale,
             pidx,
             show_kb_switch,
+            show_t9_switch,
+            t9_open,
             show_mouse_switch,
         );
         let (nx, ny) =
@@ -3637,6 +4889,11 @@ impl AppState {
     }
 
     fn open_config_text_keyboard(&mut self, qh: &QueueHandle<Self>) {
+        // 若用户已经同屏展开了九宫格输入法，直接复用九宫格手打中英文写入内部配置框！
+        if let Some(ng) = &mut self.nine_grid_state {
+            ng.window.needs_redraw = true;
+            return;
+        }
         // 若用户已经同屏展开了真实 87 键键盘（或临时配置键盘），直接复用当前键盘输入而不覆盖
         if let Some(kb) = &mut self.keyboard_state {
             kb.repeat_state = None;
@@ -3793,10 +5050,12 @@ impl AppState {
             self.screen_w,
             self.screen_h,
         );
-        let zones = TrackpadZones::compute_with_switches(
+        let zones = TrackpadZones::compute_all_switches(
             &self.config.trackpad,
             init_scale,
             show_kb_switch,
+            self.modes.contains(ModeId::NineGrid),
+            self.nine_grid_state.is_some(),
             show_agent_switch,
         );
         let tw = zones.width.round() as u32;
@@ -3869,10 +5128,12 @@ impl AppState {
             return;
         }
 
-        let new_zones = TrackpadZones::compute_with_switches(
+        let new_zones = TrackpadZones::compute_all_switches(
             &self.config.trackpad,
             clamped_scale,
             show_kb_switch,
+            self.modes.contains(ModeId::NineGrid),
+            self.nine_grid_state.is_some(),
             show_agent_switch,
         );
         let cur_x = tp_ref.window.pos.target_x;
@@ -4018,6 +5279,8 @@ impl AppState {
             voice_mode_tap: self.is_voice_tap_mode(),
             capturing_voice_key: self.capturing_voice_key,
             ball_hidden: self.ball_hidden,
+            nine_grid_open: self.nine_grid_state.is_some(),
+            edge_cfg: self.config.edge_gesture.clone(),
             ..SettingsCenterViewState::default()
         };
         view.clamp_for_config(&self.config.smart_context);
@@ -4075,11 +5338,13 @@ impl AppState {
         let mode_tap = self.is_voice_tap_mode();
         let capturing = self.capturing_voice_key;
         let hidden = self.ball_hidden;
+        let edge_cfg = self.config.edge_gesture.clone();
         if let Some(st) = &mut self.settings_state {
             st.view.voice_key_short = short_key;
             st.view.voice_mode_tap = mode_tap;
             st.view.capturing_voice_key = capturing;
             st.view.ball_hidden = hidden;
+            st.view.edge_cfg = edge_cfg;
             st.view.clamp_for_config(&self.config.smart_context);
             self.last_settings_nav = st.view.nav;
             st.layout = SettingsUiLayout::compute(
@@ -4172,7 +5437,9 @@ impl AppState {
         F: FnOnce(&mut Vec<ContextActionItemConfig>) -> bool,
     {
         match nav {
-            SettingsNavTarget::General | SettingsNavTarget::Updates => false,
+            SettingsNavTarget::General
+            | SettingsNavTarget::EdgeGestures
+            | SettingsNavTarget::Updates => false,
             SettingsNavTarget::BuiltinScene(idx) => {
                 let sc = ALL_CONTEXT_SCENES[idx.min(ALL_CONTEXT_SCENES.len() - 1)];
                 let mut list = resolved_builtin_scene_items(&self.config.smart_context, sc);
@@ -4572,6 +5839,9 @@ impl AppState {
                 SettingsHit::ToggleMousePanel => {
                     self.toggle_panel_in_layout(ModeId::Mouse, qh);
                 }
+                SettingsHit::ToggleNineGridPanel => {
+                    self.toggle_panel_in_layout(ModeId::NineGrid, qh);
+                }
                 SettingsHit::ToggleKeyboardPanel => {
                     self.toggle_panel_in_layout(ModeId::Keyboard, qh);
                 }
@@ -4713,6 +5983,156 @@ impl AppState {
                 SettingsHit::ResetAllPositions => {
                     self.reset_all_positions(conn, qh);
                 }
+                SettingsHit::EdgeToggleEnabled => {
+                    self.config.edge_gesture.enabled = !self.config.edge_gesture.enabled;
+                    self.sync_edge_gesture_runtime(qh);
+                    config_changed = true;
+                }
+                SettingsHit::EdgeShowBarAlways => {
+                    if !self.config.edge_gesture.show_home_bar {
+                        self.config.edge_gesture.show_home_bar = true;
+                        self.sync_edge_gesture_runtime(qh);
+                        config_changed = true;
+                    }
+                }
+                SettingsHit::EdgeShowBarSwipeOnly => {
+                    if self.config.edge_gesture.show_home_bar {
+                        self.config.edge_gesture.show_home_bar = false;
+                        self.sync_edge_gesture_runtime(qh);
+                        config_changed = true;
+                    }
+                }
+                SettingsHit::EdgeToggleBottom => {
+                    self.config.edge_gesture.bottom_enabled =
+                        !self.config.edge_gesture.bottom_enabled;
+                    self.sync_edge_gesture_runtime(qh);
+                    config_changed = true;
+                }
+                SettingsHit::EdgeUpMissionControl => {
+                    self.config.edge_gesture.bottom_enabled = true;
+                    self.config.edge_gesture.swipe_up_action = "mission_control".into();
+                    self.sync_edge_gesture_runtime(qh);
+                    config_changed = true;
+                }
+                SettingsHit::EdgeUpAppExpose => {
+                    self.config.edge_gesture.bottom_enabled = true;
+                    self.config.edge_gesture.swipe_up_action = "app_expose".into();
+                    self.sync_edge_gesture_runtime(qh);
+                    config_changed = true;
+                }
+                SettingsHit::EdgeUpShowDesktop => {
+                    self.config.edge_gesture.bottom_enabled = true;
+                    self.config.edge_gesture.swipe_up_action = "show_desktop".into();
+                    self.sync_edge_gesture_runtime(qh);
+                    config_changed = true;
+                }
+                SettingsHit::EdgeHoldAppExpose => {
+                    self.config.edge_gesture.bottom_enabled = true;
+                    self.config.edge_gesture.swipe_up_hold_action = "app_expose".into();
+                    self.sync_edge_gesture_runtime(qh);
+                    config_changed = true;
+                }
+                SettingsHit::EdgeHoldQuickRing => {
+                    self.config.edge_gesture.bottom_enabled = true;
+                    self.config.edge_gesture.swipe_up_hold_action = "quick_ring".into();
+                    self.sync_edge_gesture_runtime(qh);
+                    config_changed = true;
+                }
+                SettingsHit::EdgeHoldTogglePanels => {
+                    self.config.edge_gesture.bottom_enabled = true;
+                    self.config.edge_gesture.swipe_up_hold_action = "toggle_panels".into();
+                    self.sync_edge_gesture_runtime(qh);
+                    config_changed = true;
+                }
+                SettingsHit::EdgeHoldShowDesktop => {
+                    self.config.edge_gesture.bottom_enabled = true;
+                    self.config.edge_gesture.swipe_up_hold_action = "show_desktop".into();
+                    self.sync_edge_gesture_runtime(qh);
+                    config_changed = true;
+                }
+                SettingsHit::EdgeHorizSpace => {
+                    self.config.edge_gesture.bottom_enabled = true;
+                    self.config.edge_gesture.bottom_horiz_action = "switch_space".into();
+                    self.sync_edge_gesture_runtime(qh);
+                    config_changed = true;
+                }
+                SettingsHit::EdgeHorizApp => {
+                    self.config.edge_gesture.bottom_enabled = true;
+                    self.config.edge_gesture.bottom_horiz_action = "switch_app".into();
+                    self.sync_edge_gesture_runtime(qh);
+                    config_changed = true;
+                }
+                SettingsHit::EdgeHorizOff => {
+                    self.config.edge_gesture.bottom_horiz_action = "none".into();
+                    self.sync_edge_gesture_runtime(qh);
+                    config_changed = true;
+                }
+                SettingsHit::EdgeToggleSide => {
+                    self.config.edge_gesture.side_enabled = !self.config.edge_gesture.side_enabled;
+                    self.sync_edge_gesture_runtime(qh);
+                    config_changed = true;
+                }
+                SettingsHit::EdgeSideBackForward => {
+                    self.config.edge_gesture.side_enabled = true;
+                    self.config.edge_gesture.side_mode = "back_forward".into();
+                    self.sync_edge_gesture_runtime(qh);
+                    config_changed = true;
+                }
+                SettingsHit::EdgeSideBothBack => {
+                    self.config.edge_gesture.side_enabled = true;
+                    self.config.edge_gesture.side_mode = "both_back".into();
+                    self.sync_edge_gesture_runtime(qh);
+                    config_changed = true;
+                }
+                SettingsHit::EdgeSideBackRing => {
+                    self.config.edge_gesture.side_enabled = true;
+                    self.config.edge_gesture.side_mode = "back_ring".into();
+                    self.sync_edge_gesture_runtime(qh);
+                    config_changed = true;
+                }
+                SettingsHit::EdgeScopeAll => {
+                    self.config.edge_gesture.display_scope = "all".into();
+                    self.sync_edge_gesture_runtime(qh);
+                    config_changed = true;
+                }
+                SettingsHit::EdgeScopeExternal => {
+                    self.config.edge_gesture.display_scope = "external".into();
+                    self.sync_edge_gesture_runtime(qh);
+                    config_changed = true;
+                }
+                SettingsHit::EdgeScopePrimary => {
+                    self.config.edge_gesture.display_scope = "primary".into();
+                    self.sync_edge_gesture_runtime(qh);
+                    config_changed = true;
+                }
+                SettingsHit::EdgeInputAll => {
+                    if self.config.edge_gesture.touch_only {
+                        self.config.edge_gesture.touch_only = false;
+                        self.sync_edge_gesture_runtime(qh);
+                        config_changed = true;
+                    }
+                }
+                SettingsHit::EdgeInputTouchOnly => {
+                    if !self.config.edge_gesture.touch_only {
+                        self.config.edge_gesture.touch_only = true;
+                        self.sync_edge_gesture_runtime(qh);
+                        config_changed = true;
+                    }
+                }
+                SettingsHit::EdgeFsSingle => {
+                    if self.config.edge_gesture.fullscreen_double_swipe {
+                        self.config.edge_gesture.fullscreen_double_swipe = false;
+                        self.sync_edge_gesture_runtime(qh);
+                        config_changed = true;
+                    }
+                }
+                SettingsHit::EdgeFsDouble => {
+                    if !self.config.edge_gesture.fullscreen_double_swipe {
+                        self.config.edge_gesture.fullscreen_double_swipe = true;
+                        self.sync_edge_gesture_runtime(qh);
+                        config_changed = true;
+                    }
+                }
                 SettingsHit::AutoUpdateOn => {
                     if !self.config.auto_check_updates {
                         self.config.auto_check_updates = true;
@@ -4767,7 +6187,9 @@ impl AppState {
                             context_changed = true;
                         }
                     }
-                    SettingsNavTarget::General | SettingsNavTarget::Updates => {}
+                    SettingsNavTarget::General
+                    | SettingsNavTarget::EdgeGestures
+                    | SettingsNavTarget::Updates => {}
                 },
                 SettingsHit::ResetCurrentScene => {
                     if let SettingsNavTarget::BuiltinScene(idx) = cur_nav {
@@ -5452,6 +6874,7 @@ impl AppState {
             | TrackpadHit::ZoomResetBtn
             | TrackpadHit::ZoomInBtn
             | TrackpadHit::SwitchKeyboardBtn
+            | TrackpadHit::SwitchNineGridBtn
             | TrackpadHit::SwitchAgentBtn
             | TrackpadHit::SettingsBtn
             | TrackpadHit::Background => {}
@@ -5650,6 +7073,11 @@ impl AppState {
                 TrackpadHit::SwitchKeyboardBtn => {
                     if pt.max_move < 20.0 {
                         toggle_panel = Some(ModeId::Keyboard);
+                    }
+                }
+                TrackpadHit::SwitchNineGridBtn => {
+                    if pt.max_move < 20.0 {
+                        toggle_panel = Some(ModeId::NineGrid);
                     }
                 }
                 TrackpadHit::SwitchAgentBtn => {
@@ -5948,6 +7376,7 @@ impl AppState {
                 | KeyboardHit::ZoomInBtn
                 | KeyboardHit::SwitchMouseBtn
                 | KeyboardHit::SwitchAgentBtn
+                | KeyboardHit::SwitchNineGridBtn
                 | KeyboardHit::SettingsBtn
                 | KeyboardHit::Background => {}
             }
@@ -6175,6 +7604,11 @@ impl AppState {
                         toggle_panel = Some(ModeId::Agent);
                     }
                 }
+                KeyboardHit::SwitchNineGridBtn => {
+                    if pt.max_move < 20.0 && !kb.aux_config_input {
+                        toggle_panel = Some(ModeId::NineGrid);
+                    }
+                }
                 KeyboardHit::SettingsBtn => {
                     if pt.max_move < 20.0 && !kb.aux_config_input {
                         open_settings = true;
@@ -6400,6 +7834,7 @@ impl AppState {
                 }
                 AgentHit::ProfileTab(_)
                 | AgentHit::SwitchKeyboardBtn
+                | AgentHit::SwitchNineGridBtn
                 | AgentHit::SwitchMouseBtn
                 | AgentHit::SettingsBtn
                 | AgentHit::ZoomOutBtn
@@ -6649,6 +8084,11 @@ impl AppState {
                         toggle_panel = Some(ModeId::Keyboard);
                     }
                 }
+                AgentHit::SwitchNineGridBtn => {
+                    if pt.max_move < 20.0 {
+                        toggle_panel = Some(ModeId::NineGrid);
+                    }
+                }
                 AgentHit::SwitchMouseBtn => {
                     if pt.max_move < 20.0 {
                         toggle_panel = Some(ModeId::Mouse);
@@ -6845,7 +8285,10 @@ impl AppState {
         if let Some(bw) = &mut self.ball_win {
             bw.needs_redraw = true;
         }
-        if self.ball_hidden {
+        if !self.quick_ring_open {
+            self.quick_ring_anchor = None;
+        }
+        if self.ball_hidden && !self.quick_ring_open {
             if let Some(cb) = &mut self.context_bar_state {
                 if cb.voice_touch_id.take().is_some() {
                     release_voice_key(&mut self.input_engine, None);
@@ -6856,7 +8299,9 @@ impl AppState {
             return;
         }
 
-        self.sync_selection_handles(qh);
+        if !self.ball_hidden {
+            self.sync_selection_handles(qh);
+        }
 
         // 当长按/右键全局快捷轮盘处于展开态时，隐藏智能感应环以避免任何界面重叠
         if self.radial_state.is_some() {
@@ -6869,16 +8314,22 @@ impl AppState {
             return;
         }
 
-        let active_ring = if let Some(model) = self.context_engine.ring.clone() {
+        let active_ring = if !self.ball_hidden && self.context_engine.ring.is_some() {
+            let model = self.context_engine.ring.clone().unwrap();
             self.quick_ring_open = false;
+            self.quick_ring_anchor = None;
             Some((model, self.config.smart_context.position_mode.as_str()))
         } else if self.quick_ring_open {
             let panels_open = self.has_any_open_panel();
-            Some((
-                self.context_engine
-                    .build_quick_ring_model(&self.config.smart_context, panels_open),
-                "ball",
-            ))
+            let mut model = self
+                .context_engine
+                .build_quick_ring_model(&self.config.smart_context, panels_open);
+            if let Some(anchor) = self.quick_ring_anchor {
+                model.anchor_click = Some(anchor);
+                Some((model, "cursor"))
+            } else {
+                Some((model, "ball"))
+            }
         } else {
             None
         };
@@ -7273,6 +8724,10 @@ impl AppState {
                     self.toggle_panel_in_layout(ModeId::Agent, qh);
                 }
             }
+            "ctx:toggle_nine_grid" => {
+                self.toggle_panel_in_layout(ModeId::NineGrid, qh);
+                self.reevaluate_cached_context(qh);
+            }
             "ctx:toggle_keyboard" => {
                 self.toggle_panel_in_layout(ModeId::Keyboard, qh);
                 self.reevaluate_cached_context(qh);
@@ -7460,6 +8915,7 @@ impl AppState {
 
     pub fn trigger_mission_control(&mut self) {
         self.quick_ring_open = false;
+        self.quick_ring_anchor = None;
         self.last_ball_tap_at = None;
         self.close_radial_menu();
         self.disarm_touch_select();
@@ -7475,6 +8931,7 @@ impl AppState {
 
     pub fn trigger_app_expose(&mut self) {
         self.quick_ring_open = false;
+        self.quick_ring_anchor = None;
         self.last_ball_tap_at = None;
         self.close_radial_menu();
         self.disarm_touch_select();
@@ -7485,6 +8942,229 @@ impl AppState {
         #[cfg(target_os = "linux")]
         {
             let _ = crate::input::hypr_request("dispatch overview:toggle");
+        }
+    }
+
+    pub fn trigger_show_desktop(&mut self) {
+        self.quick_ring_open = false;
+        self.quick_ring_anchor = None;
+        self.last_ball_tap_at = None;
+        self.close_radial_menu();
+        self.disarm_touch_select();
+        #[cfg(target_os = "macos")]
+        unsafe {
+            crate::macos::gg_macos_show_desktop();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = crate::input::hypr_request("dispatch togglespecialworkspace");
+        }
+    }
+
+    fn edge_display_scope_code(&self) -> u32 {
+        match self
+            .config
+            .edge_gesture
+            .display_scope
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "external" => 1,
+            "primary" => 2,
+            _ => 0,
+        }
+    }
+
+    pub fn sync_edge_gesture_runtime(&mut self, qh: &QueueHandle<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            let ec = self.config.edge_gesture.clone();
+            let scope_code = self.edge_display_scope_code();
+            unsafe {
+                crate::macos::gg_macos_sync_edge_gesture_config(
+                    ec.enabled,
+                    ec.bottom_enabled,
+                    ec.side_enabled,
+                    ec.touch_only,
+                    ec.fullscreen_double_swipe,
+                    scope_code,
+                );
+            }
+
+            if ec.enabled && ec.bottom_enabled {
+                let mut raw_rects = [0.0f64; 48];
+                let count = unsafe {
+                    crate::macos::gg_macos_list_edge_screens(
+                        scope_code,
+                        raw_rects.as_mut_ptr(),
+                        12,
+                    )
+                };
+                let mut target_screens: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(count.max(1));
+                for i in 0..count {
+                    target_screens.push((
+                        raw_rects[i * 4],
+                        raw_rects[i * 4 + 1],
+                        raw_rects[i * 4 + 2],
+                        raw_rects[i * 4 + 3],
+                    ));
+                }
+                if target_screens.is_empty() {
+                    let mut sx = 0.0;
+                    let mut sy = 0.0;
+                    let mut sw = self.screen_w as f64;
+                    let mut sh = self.screen_h as f64;
+                    unsafe {
+                        crate::macos::gg_macos_get_edge_home_screen_rect(
+                            scope_code, &mut sx, &mut sy, &mut sw, &mut sh,
+                        );
+                    }
+                    target_screens.push((sx, sy, sw, sh));
+                }
+
+                while self.home_bar_grabs.len() > target_screens.len() {
+                    self.home_bar_grabs.pop();
+                }
+
+                for (idx, &(sx, sy, sw, sh)) in target_screens.iter().enumerate() {
+                    // 离底边留出 4pt 安全间隙，彻底避开自动收缩 Dock 的底边 1px 唤醒线，同时覆盖最大化窗口底边缩放框
+                    let gx = (sx + (sw - HOME_BAR_GRAB_W as f64) * 0.5).round() as i32;
+                    let gy = (sy + sh - HOME_BAR_GRAB_H as f64 - 4.0).round() as i32;
+                    let scr_orig = (sx.round() as i32, sy.round() as i32);
+                    if let Some(slot) = self.home_bar_grabs.get_mut(idx) {
+                        slot.screen_origin = scr_orig;
+                        slot.window.request_resize_and_move(
+                            HOME_BAR_GRAB_W,
+                            HOME_BAR_GRAB_H,
+                            gx,
+                            gy,
+                        );
+                        slot.window.set_full_input_region();
+                        slot.window.needs_redraw = true;
+                    } else if let Some(win) = self.create_overlay_window(
+                        SurfaceRole::HomeBar,
+                        "gesturegear-home-bar-grab",
+                        qh,
+                        gx,
+                        gy,
+                        HOME_BAR_GRAB_W,
+                        HOME_BAR_GRAB_H,
+                    ) {
+                        win.set_full_input_region();
+                        self.home_bar_grabs.push(HomeBarGrabSlot {
+                            window: win,
+                            screen_origin: scr_orig,
+                            hidden_during_drag: false,
+                        });
+                    }
+                }
+
+                let (sx0, sy0, sw0, sh0) = target_screens[0];
+                let hx = (sx0 + (sw0 - HOME_BAR_WIN_W as f64) * 0.5).round() as i32;
+                let hy = (sy0 + sh0 - HOME_BAR_WIN_H as f64).round() as i32;
+                let is_dim = self.is_idle_dimmed;
+                if let Some(hb) = &mut self.home_bar_state {
+                    hb.visual.show_idle_pill = false;
+                    hb.visual.dimmed = is_dim;
+                    if !hb.visual.active && !hb.visual.hold_triggered && !hb.visual.wake_hint {
+                        hb.window.request_resize_and_move(HOME_BAR_WIN_W, HOME_BAR_WIN_H, hx, hy);
+                    }
+                    unsafe {
+                        crate::macos::gg_macos_window_set_ignores_mouse(hb.window.handle, true);
+                    }
+                    hb.window.needs_redraw = true;
+                } else if let Some(win) = self.create_overlay_window(
+                    SurfaceRole::HomeBarHud,
+                    "gesturegear-home-bar-hud",
+                    qh,
+                    hx,
+                    hy,
+                    HOME_BAR_WIN_W,
+                    HOME_BAR_WIN_H,
+                ) {
+                    self.set_window_empty_input(&win, qh);
+                    self.home_bar_state = Some(HomeBarState {
+                        window: win,
+                        visual: HomeBarVisualState {
+                            show_idle_pill: false,
+                            dimmed: is_dim,
+                            ..HomeBarVisualState::default()
+                        },
+                        flash_until: None,
+                    });
+                }
+            } else {
+                self.home_bar_grabs.clear();
+                self.home_bar_state = None;
+            }
+
+            if !ec.enabled || !ec.side_enabled {
+                self.edge_wave_state = None;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = qh;
+        }
+    }
+
+    #[allow(dead_code)]
+    fn execute_edge_gesture_action(
+        &mut self,
+        act_spec: &str,
+        anchor_pt: (f64, f64),
+        horiz_dx: f64,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let spec = act_spec.trim();
+        let lower = spec.to_ascii_lowercase();
+        match lower.as_str() {
+            "" | "none" | "off" => {}
+            "mission_control" => self.trigger_mission_control(),
+            "app_expose" => self.trigger_app_expose(),
+            "show_desktop" => self.trigger_show_desktop(),
+            "launchpad" => {
+                let voice_key = self.config.agent.voice_key.clone();
+                execute_action("launchpad", &mut self.input_engine, conn, &voice_key);
+            }
+            "quick_ring" => {
+                self.close_radial_menu();
+                self.disarm_touch_select();
+                self.quick_ring_open = true;
+                self.quick_ring_anchor = Some((
+                    anchor_pt.0,
+                    (anchor_pt.1 - 36.0).max(64.0),
+                ));
+                self.sync_context_ui(qh);
+            }
+            "toggle_panels" => {
+                if self.ball_hidden {
+                    self.set_ball_hidden(false, Some(conn), qh);
+                }
+                self.quick_ring_open = false;
+                self.quick_ring_anchor = None;
+                self.close_radial_menu();
+                self.toggle_last_panel_layout(qh);
+                self.reevaluate_cached_context(qh);
+            }
+            "switch_space" => {
+                let dir_act = if horiz_dx >= 0.0 {
+                    "switch_space_left"
+                } else {
+                    "switch_space_right"
+                };
+                let voice_key = self.config.agent.voice_key.clone();
+                execute_action(dir_act, &mut self.input_engine, conn, &voice_key);
+            }
+            "switch_app" => {
+                self.input_engine.send_key_chord(conn, MOD_SUPER, KEY_TAB);
+            }
+            _ => {
+                let voice_key = self.config.agent.voice_key.clone();
+                execute_action(spec, &mut self.input_engine, conn, &voice_key);
+            }
         }
     }
 }
@@ -7499,11 +9179,21 @@ impl AppState {
             SurfaceRole::Radial => &self.radial_state.as_ref()?.window,
             SurfaceRole::Trackpad => &self.trackpad_state.as_ref()?.window,
             SurfaceRole::Keyboard => &self.keyboard_state.as_ref()?.window,
+            SurfaceRole::NineGrid => &self.nine_grid_state.as_ref()?.window,
             SurfaceRole::Agent => &self.agent_state.as_ref()?.window,
             SurfaceRole::Settings => &self.settings_state.as_ref()?.window,
             SurfaceRole::ContextBar => &self.context_bar_state.as_ref()?.window,
             SurfaceRole::SelHandleStart => &self.selection_handles_state.as_ref()?.start_win,
             SurfaceRole::SelHandleEnd => &self.selection_handles_state.as_ref()?.end_win,
+            SurfaceRole::HomeBar => {
+                let slot = self
+                    .home_bar_grabs
+                    .iter()
+                    .find(|s| s.window.win_id == win_id)?;
+                return Some((slot.window.pos.active_x, slot.window.pos.active_y));
+            }
+            SurfaceRole::HomeBarHud => &self.home_bar_state.as_ref()?.window,
+            SurfaceRole::EdgeSwipe => &self.edge_wave_state.as_ref()?.window,
         };
         if win.win_id == win_id {
             Some((win.pos.active_x, win.pos.active_y))
@@ -7519,13 +9209,16 @@ impl AppState {
         qh: &QueueHandle<Self>,
     ) {
         use crate::macos::{
-            GG_EV_CONTEXT_CHANGED, GG_EV_EXTERNAL_MOUSE_DOWN, GG_EV_KEY_CAPTURED,
-            GG_EV_MOUSE_DOWN, GG_EV_MOUSE_DRAGGED, GG_EV_MOUSE_MOVED, GG_EV_MOUSE_UP,
-            GG_EV_RIGHT_MOUSE_DOWN, GG_EV_SCREEN_CHANGED, GG_EV_SCROLL_WHEEL,
+            GG_EDGE_ROLE_BOTTOM_HORIZ, GG_EDGE_ROLE_BOTTOM_UP, GG_EDGE_ROLE_FS_WAKE_HINT,
+            GG_EDGE_ROLE_SIDE_LEFT, GG_EDGE_ROLE_SIDE_RIGHT, GG_EV_CONTEXT_CHANGED,
+            GG_EV_EDGE_GESTURE_BEGIN, GG_EV_EDGE_GESTURE_CANCEL, GG_EV_EDGE_GESTURE_END,
+            GG_EV_EDGE_GESTURE_HOLD, GG_EV_EDGE_GESTURE_UPDATE, GG_EV_EXTERNAL_MOUSE_DOWN,
+            GG_EV_KEY_CAPTURED, GG_EV_MOUSE_DOWN, GG_EV_MOUSE_DRAGGED, GG_EV_MOUSE_MOVED,
+            GG_EV_MOUSE_UP, GG_EV_RIGHT_MOUSE_DOWN, GG_EV_SCREEN_CHANGED, GG_EV_SCROLL_WHEEL,
             GG_EV_TOUCH_SELECT_FINISHED, GG_EV_TRAY_CHECK_UPDATE, GG_EV_TRAY_MISSION_CONTROL,
             GG_EV_TRAY_OPEN_AGENT_CONFIG, GG_EV_TRAY_OPEN_CONTEXT_CONFIG,
-            GG_EV_TRAY_OPEN_SETTINGS, GG_EV_TRAY_RESET_POS, GG_EV_TRAY_TOGGLE_HIDE_BALL,
-            GG_EV_TRAY_TOGGLE_PANEL,
+            GG_EV_TRAY_OPEN_EDGE_SETTINGS, GG_EV_TRAY_OPEN_SETTINGS, GG_EV_TRAY_RESET_POS,
+            GG_EV_TRAY_TOGGLE_HIDE_BALL, GG_EV_TRAY_TOGGLE_PANEL,
         };
 
         match ev.kind {
@@ -7569,6 +9262,10 @@ impl AppState {
                 self.close_radial_menu();
                 self.open_settings_center(qh, false);
             }
+            GG_EV_TRAY_OPEN_EDGE_SETTINGS => {
+                self.close_radial_menu();
+                self.open_settings_at_nav(qh, SettingsNavTarget::EdgeGestures, true);
+            }
             GG_EV_TRAY_OPEN_CONTEXT_CONFIG => {
                 self.close_radial_menu();
                 self.open_settings_center(qh, true);
@@ -7596,8 +9293,346 @@ impl AppState {
                 }
                 if self.quick_ring_open {
                     self.quick_ring_open = false;
+                    self.quick_ring_anchor = None;
                     self.last_ball_tap_at = None;
                     self.sync_context_ui(qh);
+                }
+            }
+            GG_EV_EDGE_GESTURE_BEGIN | GG_EV_EDGE_GESTURE_UPDATE => {
+                self.touch_activity();
+                let sx = ev.local_x;
+                let sy = ev.local_y;
+                let sw = (ev.width as f64).max(320.0);
+                let sh = (ev.height as f64).max(240.0);
+                let scr_orig = (sx.round() as i32, sy.round() as i32);
+
+                if matches!(
+                    ev.role,
+                    GG_EDGE_ROLE_FS_WAKE_HINT | GG_EDGE_ROLE_BOTTOM_UP | GG_EDGE_ROLE_BOTTOM_HORIZ
+                ) {
+                    for slot in &mut self.home_bar_grabs {
+                        let hide = slot.screen_origin == scr_orig;
+                        if slot.hidden_during_drag != hide {
+                            slot.hidden_during_drag = hide;
+                            slot.window.needs_redraw = true;
+                        }
+                    }
+                }
+
+                match ev.role {
+                    GG_EDGE_ROLE_FS_WAKE_HINT => {
+                        let hx = (sx + (sw - HOME_BAR_WIN_W as f64) * 0.5).round() as i32;
+                        let hy = (sy + sh - HOME_BAR_WIN_H as f64).round() as i32;
+                        if let Some(hb) = &mut self.home_bar_state {
+                            hb.window.request_resize_and_move(
+                                HOME_BAR_WIN_W,
+                                HOME_BAR_WIN_H,
+                                hx,
+                                hy,
+                            );
+                            hb.visual.active = false;
+                            hb.visual.wake_hint = true;
+                            hb.visual.hold_triggered = false;
+                            hb.visual.badge_text = "↑ 全屏防误触 · 再上拉一次触发".into();
+                            hb.flash_until = Some(Instant::now() + Duration::from_millis(2150));
+                            hb.window.needs_redraw = true;
+                        }
+                    }
+                    GG_EDGE_ROLE_BOTTOM_UP => {
+                        let hx = (sx + (sw - HOME_BAR_WIN_W as f64) * 0.5).round() as i32;
+                        let hy = (sy + sh - HOME_BAR_WIN_H as f64).round() as i32;
+                        let ready = ev.delta_y <= -26.0;
+                        let up_act = self
+                            .config
+                            .edge_gesture
+                            .swipe_up_action
+                            .trim()
+                            .to_ascii_lowercase();
+                        let ready_lbl = match up_act.as_str() {
+                            "app_expose" => "❐ 松手 · 应用多窗",
+                            "show_desktop" => "⊡ 松手 · 显示桌面",
+                            _ => "🗂 松手 · 调度中心",
+                        };
+                        if let Some(hb) = &mut self.home_bar_state {
+                            hb.window.request_resize_and_move(
+                                HOME_BAR_WIN_W,
+                                HOME_BAR_WIN_H,
+                                hx,
+                                hy,
+                            );
+                            if !hb.visual.hold_triggered {
+                                hb.visual.active = true;
+                                hb.visual.wake_hint = false;
+                                hb.visual.active_dx = (ev.delta_x as f32) * 0.20;
+                                hb.visual.active_dy = ev.delta_y as f32;
+                                hb.visual.ready = ready;
+                                hb.visual.badge_text = if ready {
+                                    ready_lbl.into()
+                                } else {
+                                    "↑ 继续上拉进多任务".into()
+                                };
+                                hb.window.needs_redraw = true;
+                            }
+                        }
+                    }
+                    GG_EDGE_ROLE_BOTTOM_HORIZ => {
+                        let hz_act = self
+                            .config
+                            .edge_gesture
+                            .bottom_horiz_action
+                            .trim()
+                            .to_ascii_lowercase();
+                        if hz_act != "none" && hz_act != "off" {
+                            let hx = (sx + (sw - HOME_BAR_WIN_W as f64) * 0.5).round() as i32;
+                            let hy = (sy + sh - HOME_BAR_WIN_H as f64).round() as i32;
+                            let ready = ev.delta_x.abs() >= 38.0;
+                            let badge = if hz_act == "switch_app" {
+                                if ready {
+                                    "⇄ 松手 · 切换上个应用"
+                                } else {
+                                    "← 横滑切换应用 →"
+                                }
+                            } else if !ready {
+                                "← 横滑切换桌面 →"
+                            } else if ev.delta_x >= 0.0 {
+                                "← 松手 · 上一桌面"
+                            } else {
+                                "松手 · 下一桌面 →"
+                            };
+                            if let Some(hb) = &mut self.home_bar_state {
+                                hb.window.request_resize_and_move(
+                                    HOME_BAR_WIN_W,
+                                    HOME_BAR_WIN_H,
+                                    hx,
+                                    hy,
+                                );
+                                hb.visual.active = true;
+                                hb.visual.wake_hint = false;
+                                hb.visual.active_dx = ev.delta_x as f32;
+                                hb.visual.active_dy = ((ev.delta_y as f32).min(0.0)) * 0.18;
+                                hb.visual.ready = ready;
+                                hb.visual.badge_text = badge.into();
+                                hb.window.needs_redraw = true;
+                            }
+                        } else {
+                            for slot in &mut self.home_bar_grabs {
+                                if slot.hidden_during_drag {
+                                    slot.hidden_during_drag = false;
+                                    slot.window.needs_redraw = true;
+                                }
+                            }
+                        }
+                    }
+                    GG_EDGE_ROLE_SIDE_LEFT | GG_EDGE_ROLE_SIDE_RIGHT => {
+                        let is_left = ev.role == GG_EDGE_ROLE_SIDE_LEFT;
+                        let pull = if is_left {
+                            ev.delta_x.max(0.0)
+                        } else {
+                            (-ev.delta_x).max(0.0)
+                        } as f32;
+                        let ready = pull >= 30.0;
+                        let sm = self
+                            .config
+                            .edge_gesture
+                            .side_mode
+                            .trim()
+                            .to_ascii_lowercase();
+                        let (points_left, use_ring_icon) = if is_left {
+                            (true, false)
+                        } else if sm == "both_back" {
+                            (true, false)
+                        } else if sm == "back_ring" {
+                            (true, true)
+                        } else {
+                            (false, false)
+                        };
+
+                        let wx = if is_left {
+                            sx.round() as i32
+                        } else {
+                            (sx + sw - EDGE_WAVE_WIN_W as f64).round() as i32
+                        };
+                        let wy = (ev.global_y - (EDGE_WAVE_WIN_H as f64) * 0.5)
+                            .clamp(sy + 12.0, (sy + sh - EDGE_WAVE_WIN_H as f64 - 12.0).max(sy + 12.0))
+                            .round() as i32;
+
+                        if let Some(ew) = &mut self.edge_wave_state {
+                            ew.is_left = is_left;
+                            ew.pull_px = pull;
+                            ew.ready = ready;
+                            ew.points_left = points_left;
+                            ew.use_ring_icon = use_ring_icon;
+                            ew.window.request_resize_and_move(
+                                EDGE_WAVE_WIN_W,
+                                EDGE_WAVE_WIN_H,
+                                wx,
+                                wy,
+                            );
+                            if !ew.visible {
+                                unsafe {
+                                    crate::macos::gg_macos_window_set_visible(
+                                        ew.window.handle,
+                                        true,
+                                    );
+                                    crate::macos::gg_macos_window_set_ignores_mouse(
+                                        ew.window.handle,
+                                        true,
+                                    );
+                                }
+                                ew.visible = true;
+                            }
+                            ew.window.needs_redraw = true;
+                        } else if let Some(win) = self.create_overlay_window(
+                            SurfaceRole::EdgeSwipe,
+                            "gesturegear-edge-wave",
+                            qh,
+                            wx,
+                            wy,
+                            EDGE_WAVE_WIN_W,
+                            EDGE_WAVE_WIN_H,
+                        ) {
+                            self.set_window_empty_input(&win, qh);
+                            self.edge_wave_state = Some(EdgeSwipeWaveState {
+                                window: win,
+                                is_left,
+                                pull_px: pull,
+                                ready,
+                                points_left,
+                                use_ring_icon,
+                                visible: true,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            GG_EV_EDGE_GESTURE_HOLD => {
+                self.touch_activity();
+                if ev.role == GG_EDGE_ROLE_BOTTOM_UP {
+                    let hold_act = self.config.edge_gesture.swipe_up_hold_action.clone();
+                    let done_lbl = match hold_act.trim().to_ascii_lowercase().as_str() {
+                        "quick_ring" => "✓ 已呼出 · 快捷圆环",
+                        "toggle_panels" => "✓ 已切换 · 悬浮面板",
+                        "show_desktop" => "✓ 已触发 · 显示桌面",
+                        _ => "✓ 已呼出 · 应用多窗",
+                    };
+                    if let Some(hb) = &mut self.home_bar_state {
+                        hb.visual.active = false;
+                        hb.visual.active_dx = 0.0;
+                        hb.visual.active_dy = 0.0;
+                        hb.visual.ready = false;
+                        hb.visual.hold_triggered = true;
+                        hb.visual.badge_text = done_lbl.into();
+                        hb.flash_until = Some(Instant::now() + Duration::from_millis(420));
+                        hb.window.needs_redraw = true;
+                    }
+                    self.execute_edge_gesture_action(
+                        &hold_act,
+                        (ev.global_x, ev.global_y),
+                        0.0,
+                        conn,
+                        qh,
+                    );
+                }
+            }
+            GG_EV_EDGE_GESTURE_END | GG_EV_EDGE_GESTURE_CANCEL => {
+                if let Some(ew) = &mut self.edge_wave_state {
+                    if ew.visible {
+                        unsafe {
+                            crate::macos::gg_macos_window_set_visible(ew.window.handle, false);
+                        }
+                        ew.visible = false;
+                    }
+                }
+                let keep_hud_flash = self
+                    .home_bar_state
+                    .as_ref()
+                    .map(|hb| hb.visual.hold_triggered || hb.visual.wake_hint)
+                    .unwrap_or(false);
+                if let Some(hb) = &mut self.home_bar_state {
+                    hb.visual.active = false;
+                    hb.visual.active_dx = 0.0;
+                    hb.visual.active_dy = 0.0;
+                    hb.visual.ready = false;
+                    if !keep_hud_flash {
+                        hb.visual.badge_text.clear();
+                    }
+                    hb.window.needs_redraw = true;
+                }
+                if !keep_hud_flash {
+                    for slot in &mut self.home_bar_grabs {
+                        if slot.hidden_during_drag {
+                            slot.hidden_during_drag = false;
+                            slot.window.needs_redraw = true;
+                        }
+                    }
+                }
+
+                if ev.kind == GG_EV_EDGE_GESTURE_END {
+                    let hold_fired = (ev.flags & 2) != 0;
+                    match ev.role {
+                        GG_EDGE_ROLE_BOTTOM_UP => {
+                            if !hold_fired && ev.delta_y <= -26.0 {
+                                let act = self.config.edge_gesture.swipe_up_action.clone();
+                                self.execute_edge_gesture_action(
+                                    &act,
+                                    (ev.global_x, ev.global_y),
+                                    0.0,
+                                    conn,
+                                    qh,
+                                );
+                            }
+                        }
+                        GG_EDGE_ROLE_BOTTOM_HORIZ => {
+                            if ev.delta_x.abs() >= 38.0 {
+                                let act = self.config.edge_gesture.bottom_horiz_action.clone();
+                                self.execute_edge_gesture_action(
+                                    &act,
+                                    (ev.global_x, ev.global_y),
+                                    ev.delta_x,
+                                    conn,
+                                    qh,
+                                );
+                            }
+                        }
+                        GG_EDGE_ROLE_SIDE_LEFT => {
+                            if ev.delta_x >= 30.0 {
+                                self.execute_edge_gesture_action(
+                                    "nav_back",
+                                    (ev.global_x, ev.global_y),
+                                    ev.delta_x,
+                                    conn,
+                                    qh,
+                                );
+                            }
+                        }
+                        GG_EDGE_ROLE_SIDE_RIGHT => {
+                            if ev.delta_x <= -30.0 {
+                                let sm = self
+                                    .config
+                                    .edge_gesture
+                                    .side_mode
+                                    .trim()
+                                    .to_ascii_lowercase();
+                                let act = if sm == "both_back" {
+                                    "nav_back"
+                                } else if sm == "back_ring" {
+                                    "quick_ring"
+                                } else {
+                                    "nav_forward"
+                                };
+                                let ring_x = (ev.global_x - 64.0).max(64.0);
+                                self.execute_edge_gesture_action(
+                                    act,
+                                    (ring_x, ev.global_y),
+                                    ev.delta_x,
+                                    conn,
+                                    qh,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             GG_EV_CONTEXT_CHANGED => {
@@ -7647,6 +9682,18 @@ impl AppState {
                         kb_mut.window.needs_redraw = true;
                     }
                 }
+                if let Some(ng) = &self.nine_grid_state {
+                    let (nx, ny) = self.clamp_keyboard_pos(
+                        ng.window.pos.target_x,
+                        ng.window.pos.target_y,
+                        ng.window.logical_w,
+                        ng.window.logical_h,
+                    );
+                    if let Some(ng_mut) = &mut self.nine_grid_state {
+                        ng_mut.window.request_move(nx, ny, conn, qh);
+                        ng_mut.window.needs_redraw = true;
+                    }
+                }
                 if let Some(ag) = &self.agent_state {
                     let (ax, ay) = self.clamp_keyboard_pos(
                         ag.window.pos.target_x,
@@ -7672,6 +9719,7 @@ impl AppState {
                     }
                 }
                 self.recompute_settings_layout();
+                self.sync_edge_gesture_runtime(qh);
                 self.sync_context_ui(qh);
             }
             GG_EV_RIGHT_MOUSE_DOWN => {
@@ -7825,6 +9873,35 @@ impl AppState {
                             self.input_engine.scroll_stop();
                         }
                     }
+                    SurfaceRole::NineGrid => {
+                        let mut steps = 0i32;
+                        let mut in_left = false;
+                        if let Some(ng) = &mut self.nine_grid_state {
+                            let lx = ev.global_x - ng.window.pos.active_x as f64;
+                            in_left = lx <= ng.layout.left_col_rect.0 + ng.layout.left_col_rect.2 + 4.0;
+                            let delta = if ev.delta_x.abs() > ev.delta_y.abs() && !in_left {
+                                -ev.delta_x
+                            } else {
+                                -ev.delta_y
+                            };
+                            ng.scroll_acc += delta;
+                            let step_px = 18.0;
+                            while ng.scroll_acc >= step_px {
+                                ng.scroll_acc -= step_px;
+                                steps += 1;
+                            }
+                            while ng.scroll_acc <= -step_px {
+                                ng.scroll_acc += step_px;
+                                steps -= 1;
+                            }
+                            if phase_ended {
+                                ng.scroll_acc = 0.0;
+                            }
+                        }
+                        if steps != 0 {
+                            self.on_nine_grid_scroll_steps(steps, in_left);
+                        }
+                    }
                     SurfaceRole::Settings => {
                         let mut scrolled = false;
                         if let Some(st) = &mut self.settings_state {
@@ -7864,7 +9941,9 @@ impl AppState {
                                             st.view.notes_scroll.saturating_sub((-steps) as usize);
                                     }
                                     scrolled = true;
-                                } else if st.view.nav != SettingsNavTarget::General {
+                                } else if st.view.nav != SettingsNavTarget::General
+                                    && st.view.nav != SettingsNavTarget::EdgeGestures
+                                {
                                     if lx < st.layout.detail_col_x {
                                         if steps > 0 {
                                             st.view.active_scroll = st
@@ -7973,6 +10052,13 @@ impl AppState {
                         });
                         self.on_keyboard_touch_down(-100, lx, ly, conn, qh);
                     }
+                    SurfaceRole::NineGrid => {
+                        self.mac_pointer_grab = Some(MacPointerGrab::Standard {
+                            role,
+                            win_id: ev.win_id,
+                        });
+                        self.on_nine_grid_touch_down(-100, lx, ly, conn, qh);
+                    }
                     SurfaceRole::Agent => {
                         let is_wheel_strip = self
                             .agent_state
@@ -8018,12 +10104,15 @@ impl AppState {
                             .context_bar_state
                             .as_ref()
                             .map(|cb| cb.layout.hit_test(lx, ly));
-                        let in_ball_mode = self.quick_ring_open
-                            || !self
-                                .config
-                                .smart_context
-                                .position_mode
-                                .eq_ignore_ascii_case("cursor");
+                        let in_ball_mode = (self.quick_ring_open
+                            && self.quick_ring_anchor.is_none()
+                            && !self.ball_hidden)
+                            || (!self.quick_ring_open
+                                && !self
+                                    .config
+                                    .smart_context
+                                    .position_mode
+                                    .eq_ignore_ascii_case("cursor"));
                         if hit == Some(RadialHit::Center) && in_ball_mode {
                             if let Some((bwid, bx, by)) = self
                                 .ball_win
@@ -8088,6 +10177,7 @@ impl AppState {
                             });
                         }
                     }
+                    SurfaceRole::HomeBar | SurfaceRole::HomeBarHud | SurfaceRole::EdgeSwipe => {}
                 }
             }
             GG_EV_MOUSE_DRAGGED => {
@@ -8107,6 +10197,9 @@ impl AppState {
                             SurfaceRole::Keyboard => {
                                 self.on_keyboard_touch_motion(-100, lx, ly, conn, qh)
                             }
+                            SurfaceRole::NineGrid => {
+                                self.on_nine_grid_touch_motion(-100, lx, ly, conn, qh)
+                            }
                             SurfaceRole::Agent => {
                                 self.on_agent_touch_motion(-100, lx, ly, conn, qh)
                             }
@@ -8118,7 +10211,10 @@ impl AppState {
                             }
                             SurfaceRole::Radial
                             | SurfaceRole::SelHandleStart
-                            | SurfaceRole::SelHandleEnd => {}
+                            | SurfaceRole::SelHandleEnd
+                            | SurfaceRole::HomeBar
+                            | SurfaceRole::HomeBarHud
+                            | SurfaceRole::EdgeSwipe => {}
                         }
                     }
                     Some(MacPointerGrab::TrackpadMainPad {
@@ -8238,12 +10334,16 @@ impl AppState {
                         SurfaceRole::Ball => self.on_ball_release(None, conn, qh),
                         SurfaceRole::Trackpad => self.on_trackpad_touch_up(-100, qh),
                         SurfaceRole::Keyboard => self.on_keyboard_touch_up(-100, qh),
+                        SurfaceRole::NineGrid => self.on_nine_grid_touch_up(-100, conn, qh),
                         SurfaceRole::Agent => self.on_agent_touch_up(-100, conn, qh),
                         SurfaceRole::Settings => self.on_settings_touch_up(-100, conn, qh),
                         SurfaceRole::ContextBar => self.on_context_bar_touch_up(-100, conn, qh),
                         SurfaceRole::Radial
                         | SurfaceRole::SelHandleStart
-                        | SurfaceRole::SelHandleEnd => {}
+                        | SurfaceRole::SelHandleEnd
+                        | SurfaceRole::HomeBar
+                        | SurfaceRole::HomeBarHud
+                        | SurfaceRole::EdgeSwipe => {}
                     },
                     Some(MacPointerGrab::TrackpadMainPad { .. }) => {
                         self.on_trackpad_touch_up(-100, qh);
@@ -8439,6 +10539,9 @@ impl Dispatch<wl_output::WlOutput, ()> for AppState {
                     if let Some(kb) = &mut state.keyboard_state {
                         kb.window.needs_redraw = true;
                     }
+                    if let Some(ng) = &mut state.nine_grid_state {
+                        ng.window.needs_redraw = true;
+                    }
                     if let Some(ag) = &mut state.agent_state {
                         ag.window.needs_redraw = true;
                     }
@@ -8585,6 +10688,21 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceRole> for AppState {
                             }
                         }
                     }
+                    SurfaceRole::NineGrid => {
+                        if let Some(ng) = &mut state.nine_grid_state {
+                            if ng.window.layer_surface.id() == layer_surface.id() {
+                                ng.window.configure_inflight = false;
+                                if width > 0 {
+                                    ng.window.logical_w = width;
+                                }
+                                if height > 0 {
+                                    ng.window.logical_h = height;
+                                }
+                                ng.window.configured = true;
+                                ng.window.needs_redraw = true;
+                            }
+                        }
+                    }
                     SurfaceRole::Agent => {
                         if let Some(ag) = &mut state.agent_state {
                             if ag.window.layer_surface.id() == layer_surface.id() {
@@ -8660,6 +10778,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceRole> for AppState {
                             }
                         }
                     }
+                    SurfaceRole::HomeBar | SurfaceRole::HomeBarHud | SurfaceRole::EdgeSwipe => {}
                 }
                 state.render_dirty_surfaces(qh);
                 if *role == SurfaceRole::Trackpad {
@@ -8672,6 +10791,12 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceRole> for AppState {
                     if let Some(kb) = &mut state.keyboard_state {
                         if kb.window.layer_surface.id() == layer_surface.id() {
                             kb.window.flush_chained_resize_after_configure();
+                        }
+                    }
+                } else if *role == SurfaceRole::NineGrid {
+                    if let Some(ng) = &mut state.nine_grid_state {
+                        if ng.window.layer_surface.id() == layer_surface.id() {
+                            ng.window.flush_chained_resize_after_configure();
                         }
                     }
                 } else if *role == SurfaceRole::Agent {
@@ -8713,6 +10838,9 @@ impl Dispatch<wl_callback::WlCallback, CallbackData> for AppState {
                         SurfaceRole::Keyboard => {
                             state.keyboard_state.as_mut().map(|k| &mut k.window)
                         }
+                        SurfaceRole::NineGrid => {
+                            state.nine_grid_state.as_mut().map(|n| &mut n.window)
+                        }
                         SurfaceRole::Agent => state.agent_state.as_mut().map(|a| &mut a.window),
                         SurfaceRole::Settings => {
                             state.settings_state.as_mut().map(|st| &mut st.window)
@@ -8725,6 +10853,15 @@ impl Dispatch<wl_callback::WlCallback, CallbackData> for AppState {
                         }
                         SurfaceRole::SelHandleEnd => {
                             state.selection_handles_state.as_mut().map(|sh| &mut sh.end_win)
+                        }
+                        SurfaceRole::HomeBar => {
+                            state.home_bar_grabs.first_mut().map(|s| &mut s.window)
+                        }
+                        SurfaceRole::HomeBarHud => {
+                            state.home_bar_state.as_mut().map(|hb| &mut hb.window)
+                        }
+                        SurfaceRole::EdgeSwipe => {
+                            state.edge_wave_state.as_mut().map(|ew| &mut ew.window)
                         }
                     };
                     let _ = (conn, qh);
@@ -8770,6 +10907,11 @@ impl Dispatch<wl_buffer::WlBuffer, (SurfaceRole, usize)> for AppState {
                         kb.window.mark_buffer_released(*slot_id);
                     }
                 }
+                SurfaceRole::NineGrid => {
+                    if let Some(ng) = &mut state.nine_grid_state {
+                        ng.window.mark_buffer_released(*slot_id);
+                    }
+                }
                 SurfaceRole::Agent => {
                     if let Some(ag) = &mut state.agent_state {
                         ag.window.mark_buffer_released(*slot_id);
@@ -8793,6 +10935,21 @@ impl Dispatch<wl_buffer::WlBuffer, (SurfaceRole, usize)> for AppState {
                 SurfaceRole::SelHandleEnd => {
                     if let Some(sh) = &mut state.selection_handles_state {
                         sh.end_win.mark_buffer_released(*slot_id);
+                    }
+                }
+                SurfaceRole::HomeBar => {
+                    for slot in &mut state.home_bar_grabs {
+                        slot.window.mark_buffer_released(*slot_id);
+                    }
+                }
+                SurfaceRole::HomeBarHud => {
+                    if let Some(hb) = &mut state.home_bar_state {
+                        hb.window.mark_buffer_released(*slot_id);
+                    }
+                }
+                SurfaceRole::EdgeSwipe => {
+                    if let Some(ew) = &mut state.edge_wave_state {
+                        ew.window.mark_buffer_released(*slot_id);
                     }
                 }
             }
@@ -8823,6 +10980,9 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     Some(SurfaceRole::Keyboard) => {
                         state.on_keyboard_touch_down(id, x, y, conn, qh)
                     }
+                    Some(SurfaceRole::NineGrid) => {
+                        state.on_nine_grid_touch_down(id, x, y, conn, qh)
+                    }
                     Some(SurfaceRole::Agent) => {
                         state.on_agent_touch_down(id, x, y, conn, qh)
                     }
@@ -8832,7 +10992,14 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     Some(SurfaceRole::ContextBar) => {
                         state.on_context_bar_touch_down(id, x, y, conn, qh)
                     }
-                    Some(SurfaceRole::SelHandleStart | SurfaceRole::SelHandleEnd) | None => {}
+                    Some(
+                        SurfaceRole::SelHandleStart
+                        | SurfaceRole::SelHandleEnd
+                        | SurfaceRole::HomeBar
+                        | SurfaceRole::HomeBarHud
+                        | SurfaceRole::EdgeSwipe,
+                    )
+                    | None => {}
                 }
             }
             wl_touch::Event::Motion { id, x, y, .. } => {
@@ -8868,6 +11035,13 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     .unwrap_or(false)
                 {
                     state.on_keyboard_touch_motion(id, x, y, conn, qh);
+                } else if state
+                    .nine_grid_state
+                    .as_ref()
+                    .map(|n| n.touches.contains_key(&id))
+                    .unwrap_or(false)
+                {
+                    state.on_nine_grid_touch_motion(id, x, y, conn, qh);
                 } else if state
                     .agent_state
                     .as_ref()
@@ -8924,6 +11098,13 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                 {
                     state.on_keyboard_touch_up(id, qh);
                 } else if state
+                    .nine_grid_state
+                    .as_ref()
+                    .map(|n| n.touches.contains_key(&id))
+                    .unwrap_or(false)
+                {
+                    state.on_nine_grid_touch_up(id, conn, qh);
+                } else if state
                     .agent_state
                     .as_ref()
                     .map(|a| a.touches.contains_key(&id))
@@ -8961,6 +11142,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     tp.window.needs_redraw = true;
                 }
                 state.on_keyboard_touch_cancel();
+                state.on_nine_grid_touch_cancel();
                 state.on_agent_touch_cancel(conn);
                 state.on_settings_touch_cancel();
                 state.on_context_bar_touch_cancel(conn);
@@ -9015,6 +11197,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                         Some(SurfaceRole::Keyboard) => {
                             state.on_keyboard_touch_motion(-100, surface_x, surface_y, conn, qh);
                         }
+                        Some(SurfaceRole::NineGrid) => {
+                            state.on_nine_grid_touch_motion(-100, surface_x, surface_y, conn, qh);
+                        }
                         Some(SurfaceRole::Agent) => {
                             state.on_agent_touch_motion(-100, surface_x, surface_y, conn, qh);
                         }
@@ -9054,6 +11239,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                                 Some(SurfaceRole::Keyboard) => {
                                     state.on_keyboard_touch_down(-100, lx, ly, conn, qh);
                                 }
+                                Some(SurfaceRole::NineGrid) => {
+                                    state.on_nine_grid_touch_down(-100, lx, ly, conn, qh);
+                                }
                                 Some(SurfaceRole::Agent) => {
                                     state.on_agent_touch_down(-100, lx, ly, conn, qh);
                                 }
@@ -9063,7 +11251,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                                 Some(SurfaceRole::ContextBar) => {
                                     state.on_context_bar_touch_down(-100, lx, ly, conn, qh);
                                 }
-                                Some(SurfaceRole::SelHandleStart | SurfaceRole::SelHandleEnd)
+                                Some(
+                                    SurfaceRole::SelHandleStart
+                                    | SurfaceRole::SelHandleEnd
+                                    | SurfaceRole::HomeBar
+                                    | SurfaceRole::HomeBarHud
+                                    | SurfaceRole::EdgeSwipe,
+                                )
                                 | None => {}
                             }
                         }
@@ -9076,6 +11270,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                                 }
                                 Some(SurfaceRole::Keyboard) => {
                                     state.on_keyboard_touch_up(-100, qh);
+                                }
+                                Some(SurfaceRole::NineGrid) => {
+                                    state.on_nine_grid_touch_up(-100, conn, qh);
                                 }
                                 Some(SurfaceRole::Agent) => {
                                     state.on_agent_touch_up(-100, conn, qh);
@@ -9237,9 +11434,13 @@ mod tests {
     #[test]
     fn auto_tiled_multi_panel_layouts_never_overlap_and_fit_screen_bounds() {
         let combos: &[&[ModeId]] = &[
+            &[ModeId::Agent, ModeId::NineGrid],
+            &[ModeId::Mouse, ModeId::NineGrid],
+            &[ModeId::NineGrid, ModeId::Keyboard],
             &[ModeId::Agent, ModeId::Keyboard],
             &[ModeId::Mouse, ModeId::Keyboard],
             &[ModeId::Mouse, ModeId::Agent],
+            &[ModeId::Mouse, ModeId::Agent, ModeId::NineGrid],
             &[ModeId::Mouse, ModeId::Agent, ModeId::Keyboard],
         ];
         let resolutions = [
@@ -9385,7 +11586,9 @@ mod tests {
             ))
         );
         let picker = app.build_layout_picker_items();
-        assert_eq!(picker.len(), 7);
+        assert_eq!(picker.len(), 10);
+        assert!(picker.iter().any(|i| i.action == "layout:nine_grid"));
+        assert!(picker.iter().any(|i| i.action == "layout:agent+nine_grid"));
         assert!(picker.iter().any(|i| i.action == "layout:agent+keyboard"));
         assert!(picker
             .iter()

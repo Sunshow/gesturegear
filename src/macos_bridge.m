@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <IOKit/hidsystem/IOLLEvent.h>
@@ -46,7 +47,23 @@ enum {
     GG_EV_TRAY_MISSION_CONTROL = 17,
     GG_EV_KEY_CAPTURED = 18,
     GG_EV_TOUCH_SELECT_FINISHED = 19,
+    GG_EV_EDGE_GESTURE_BEGIN = 20,
+    GG_EV_EDGE_GESTURE_UPDATE = 21,
+    GG_EV_EDGE_GESTURE_HOLD = 22,
+    GG_EV_EDGE_GESTURE_END = 23,
+    GG_EV_EDGE_GESTURE_CANCEL = 24,
+    GG_EV_TRAY_OPEN_EDGE_SETTINGS = 25,
 };
+
+enum {
+    GG_EDGE_ROLE_BOTTOM_UP = 1,
+    GG_EDGE_ROLE_BOTTOM_HORIZ = 2,
+    GG_EDGE_ROLE_SIDE_LEFT = 3,
+    GG_EDGE_ROLE_SIDE_RIGHT = 4,
+    GG_EDGE_ROLE_FS_WAKE_HINT = 5,
+};
+
+static const int64_t GG_PASS_USER_DATA = 0x474750415353LL;
 
 enum {
     GG_WIN_ACT_LEFT_HALF = 1,
@@ -131,7 +148,16 @@ static void gg_post_wakeup_event(void) {
 - (BOOL)acceptsFirstResponder {
     return YES;
 }
+- (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)screen {
+    (void)screen;
+    return frameRect;
+}
 @end
+
+static void gg_homebar_direct_mouse_down(NSWindow *win, double gx, double gy, uint8_t isTouch,
+                                         CGEventFlags flags);
+static void gg_homebar_direct_mouse_dragged(double gx, double gy);
+static void gg_homebar_direct_mouse_up(NSWindow *win, double gx, double gy);
 
 @interface GGView : NSView
 @property(nonatomic, assign) uint32_t role;
@@ -198,6 +224,11 @@ static uint8_t gg_event_is_touch_or_tablet(NSEvent *event) {
     ev.win_id = self.winId;
     ev.flags = gg_event_is_touch_or_tablet(event);
     gg_fill_mouse_coords(self, event, &ev);
+    if (self.role == 12) {
+        gg_homebar_direct_mouse_down(self.window, ev.global_x, ev.global_y, ev.flags,
+                                     (CGEventFlags)event.modifierFlags);
+        return;
+    }
     gg_rust_push_macos_event(ev);
 }
 
@@ -210,6 +241,10 @@ static uint8_t gg_event_is_touch_or_tablet(NSEvent *event) {
     ev.delta_y = event.deltaY;
     ev.flags = gg_event_is_touch_or_tablet(event);
     gg_fill_mouse_coords(self, event, &ev);
+    if (self.role == 12) {
+        gg_homebar_direct_mouse_dragged(ev.global_x, ev.global_y);
+        return;
+    }
     gg_rust_push_macos_event(ev);
 }
 
@@ -220,6 +255,10 @@ static uint8_t gg_event_is_touch_or_tablet(NSEvent *event) {
     ev.win_id = self.winId;
     ev.flags = gg_event_is_touch_or_tablet(event);
     gg_fill_mouse_coords(self, event, &ev);
+    if (self.role == 12) {
+        gg_homebar_direct_mouse_up(self.window, ev.global_x, ev.global_y);
+        return;
+    }
     gg_rust_push_macos_event(ev);
 }
 
@@ -315,6 +354,9 @@ static CFRunLoopSourceRef g_touch_select_tap_source = NULL;
 
 void gg_macos_set_finder_multiselect(bool enabled);
 void gg_macos_set_touch_select_armed(bool armed);
+static void gg_refresh_cached_edge_screens(void);
+static void gg_apply_edge_taps_state(void);
+static bool g_front_window_is_fullscreen = false;
 
 static void gg_push_context_changed_now(void) {
     GgMacRawEvent ev = {0};
@@ -531,6 +573,7 @@ static CGEventRef gg_multiselect_tap_cb(CGEventTapProxy proxy, CGEventType type,
 - (void)onOpenMissionControl:(id)sender;
 - (void)onToggleHideBall:(id)sender;
 - (void)onOpenSettings:(id)sender;
+- (void)onOpenEdgeSettings:(id)sender;
 - (void)onOpenContextConfig:(id)sender;
 - (void)onOpenAgentConfig:(id)sender;
 - (void)onCheckUpdate:(id)sender;
@@ -564,6 +607,13 @@ static CGEventRef gg_multiselect_tap_cb(CGEventTapProxy proxy, CGEventType type,
     (void)sender;
     GgMacRawEvent ev = {0};
     ev.kind = GG_EV_TRAY_OPEN_SETTINGS;
+    gg_rust_push_macos_event(ev);
+    gg_post_wakeup_event();
+}
+- (void)onOpenEdgeSettings:(id)sender {
+    (void)sender;
+    GgMacRawEvent ev = {0};
+    ev.kind = GG_EV_TRAY_OPEN_EDGE_SETTINGS;
     gg_rust_push_macos_event(ev);
     gg_post_wakeup_event();
 }
@@ -664,6 +714,12 @@ static void gg_setup_status_bar_item(void) {
                                                    keyEquivalent:@","];
     settingsItem.target = g_tray_target;
     [menu addItem:settingsItem];
+
+    NSMenuItem *edgeCfgItem = [[NSMenuItem alloc] initWithTitle:@"手机边缘手势设置…"
+                                                         action:@selector(onOpenEdgeSettings:)
+                                                  keyEquivalent:@""];
+    edgeCfgItem.target = g_tray_target;
+    [menu addItem:edgeCfgItem];
 
     NSMenuItem *ctxCfgItem = [[NSMenuItem alloc] initWithTitle:@"智能感应场景动作配置…"
                                                         action:@selector(onOpenContextConfig:)
@@ -855,6 +911,7 @@ void gg_macos_init(void) {
                     }];
 
         gg_rebind_ax_observer_for_frontmost();
+        gg_refresh_cached_edge_screens();
         gg_schedule_context_notify(60);
 
         g_screen_observer = [[NSNotificationCenter defaultCenter]
@@ -863,6 +920,7 @@ void gg_macos_init(void) {
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification *note) {
                         (void)note;
+                        gg_refresh_cached_edge_screens();
                         uint32_t sw = 1440, sh = 900;
                         int32_t sc = 2;
                         gg_macos_get_screen_info(&sw, &sh, &sc);
@@ -935,14 +993,17 @@ void *gg_macos_window_create(uint32_t role, uint64_t win_id, int32_t x, int32_t 
         [panel setOpaque:NO];
         [panel setBackgroundColor:[NSColor clearColor]];
         [panel setHasShadow:NO];
-        NSInteger winLevel = (role == 1 || role == 5 || role == 8 || role == 9)
-                                 ? (NSPopUpMenuWindowLevel + 1)
-                                 : NSPopUpMenuWindowLevel;
+        NSInteger winLevel = (role == 12 || role == 13 || role == 15)
+                                 ? (NSPopUpMenuWindowLevel + 2)
+                                 : ((role == 1 || role == 5 || role == 8 || role == 9)
+                                        ? (NSPopUpMenuWindowLevel + 1)
+                                        : NSPopUpMenuWindowLevel);
         [panel setLevel:winLevel];
         [panel setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces |
                                       NSWindowCollectionBehaviorFullScreenAuxiliary |
                                       NSWindowCollectionBehaviorStationary |
                                       NSWindowCollectionBehaviorIgnoresCycle)];
+        [panel setFrame:rect display:NO];
         [panel setAcceptsMouseMovedEvents:YES];
         [panel setMovable:NO];
 
@@ -1105,6 +1166,7 @@ void gg_macos_move_mouse(double *inout_x, double *inout_y, bool left_down) {
     CGEventType evType = left_down ? kCGEventLeftMouseDragged : kCGEventMouseMoved;
     CGEventRef ev = CGEventCreateMouseEvent(gg_get_event_source(), evType, pt, kCGMouseButtonLeft);
     if (ev != NULL) {
+        CGEventSetIntegerValueField(ev, kCGEventSourceUserData, GG_PASS_USER_DATA);
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
     }
@@ -1126,6 +1188,7 @@ void gg_macos_mouse_button(double x, double y, uint32_t btn, bool pressed, int64
     }
     CGEventRef ev = CGEventCreateMouseEvent(gg_get_event_source(), evType, pt, cgBtn);
     if (ev != NULL) {
+        CGEventSetIntegerValueField(ev, kCGEventSourceUserData, GG_PASS_USER_DATA);
         CGEventSetIntegerValueField(ev, kCGMouseEventClickState, click_state > 0 ? click_state : 1);
         if (g_finder_multiselect_enabled && btn == 0 && gg_frontmost_is_finder() &&
             !gg_point_in_live_panels(pt) && !gg_point_in_frontmost_finder_titlebar(pt)) {
@@ -1388,6 +1451,233 @@ void gg_macos_open_accessibility_settings(void) {
 
 bool gg_macos_clipboard_set_plain_utf8(const uint8_t *utf8_ptr, size_t utf8_len) {
     return gg_macos_clipboard_set_utf8(utf8_ptr, utf8_len) >= 0;
+}
+
+// ====================== 零按键泄漏 · 防输入法冲突文本上屏管线 ======================
+
+static NSString *gg_ax_copy_string_attr(AXUIElementRef el, CFStringRef attr);
+
+static NSArray<NSDictionary<NSString *, NSData *> *> *g_t9_saved_clipboard = nil;
+static uint64_t g_t9_clipboard_gen = 0;
+static int64_t g_t9_last_change_count = -1;
+
+static bool gg_macos_current_ime_is_cjk(void) {
+    TISInputSourceRef src = TISCopyCurrentKeyboardInputSource();
+    if (src == NULL) return false;
+    bool is_ime = false;
+    CFStringRef stype = TISGetInputSourceProperty(src, kTISPropertyInputSourceType);
+    if (stype != NULL && !CFEqual(stype, kTISTypeKeyboardLayout)) {
+        is_ime = true;
+    }
+    if (!is_ime) {
+        CFStringRef sid = TISGetInputSourceProperty(src, kTISPropertyInputSourceID);
+        if (sid != NULL) {
+            NSString *nsId = (__bridge NSString *)sid;
+            if ([nsId rangeOfString:@"inputmethod" options:NSCaseInsensitiveSearch].location !=
+                NSNotFound) {
+                is_ime = true;
+            }
+        }
+    }
+    CFRelease(src);
+    return is_ime;
+}
+
+static bool gg_nsstring_has_ime_sensitive_ascii(NSString *str) {
+    NSUInteger len = str.length;
+    for (NSUInteger i = 0; i < len; i++) {
+        unichar c = [str characterAtIndex:i];
+        if (c >= 0x21 && c <= 0x7E) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool gg_macos_try_ax_direct_insert(NSString *str) {
+    if (!AXIsProcessTrusted() || gg_macos_frontmost_is_terminal()) {
+        return false;
+    }
+    NSRunningApplication *app = [[NSWorkspace sharedWorkspace] frontmostApplication];
+    if (app == nil || app.processIdentifier <= 0) return false;
+
+    NSString *bid = app.bundleIdentifier.lowercaseString ?: @"";
+    // Chromium / Electron / Web 视图依赖真实输入事件触发 JS input 回调，跳过 AX 属性直写
+    if ([bid containsString:@"chrome"] || [bid containsString:@"safari"] ||
+        [bid containsString:@"firefox"] || [bid containsString:@"arc"] ||
+        [bid containsString:@"edge"] || [bid containsString:@"code"] ||
+        [bid containsString:@"cursor"] || [bid containsString:@"kettu"] ||
+        [bid containsString:@"electron"] || [bid containsString:@"obsidian"] ||
+        [bid containsString:@"slack"] || [bid containsString:@"discord"]) {
+        return false;
+    }
+
+    AXUIElementRef axApp = AXUIElementCreateApplication(app.processIdentifier);
+    if (axApp == NULL) return false;
+
+    CFTypeRef focVal = NULL;
+    AXError err = AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute, &focVal);
+    CFRelease(axApp);
+    if (err != kAXErrorSuccess || focVal == NULL) {
+        return false;
+    }
+    AXUIElementRef axFocused = (AXUIElementRef)focVal;
+    NSString *role = gg_ax_copy_string_attr(axFocused, kAXRoleAttribute) ?: @"";
+    bool isNativeText = [role isEqualToString:(__bridge NSString *)kAXTextFieldRole] ||
+                        [role isEqualToString:(__bridge NSString *)kAXTextAreaRole] ||
+                        [role isEqualToString:@"AXSearchField"] ||
+                        [role isEqualToString:(__bridge NSString *)kAXComboBoxRole];
+    Boolean settable = false;
+    bool ok = false;
+    if (isNativeText &&
+        AXUIElementIsAttributeSettable(axFocused, kAXSelectedTextAttribute, &settable) ==
+            kAXErrorSuccess &&
+        settable) {
+        if (AXUIElementSetAttributeValue(axFocused, kAXSelectedTextAttribute,
+                                         (__bridge CFTypeRef)str) == kAXErrorSuccess) {
+            ok = true;
+        }
+    }
+    CFRelease(axFocused);
+    return ok;
+}
+
+static void gg_macos_post_unicode_chunks(NSString *str) {
+    NSUInteger total = str.length;
+    if (total == 0) return;
+
+    // 使用 0xFF 非映射哑键码（避开 0x00 = 物理 A 键，防止第三方输入法按 keyCode 误拦截）
+    const CGKeyCode kDummyKeyCode = (CGKeyCode)0xFF;
+    NSUInteger pos = 0;
+    UniChar buf[16];
+
+    while (pos < total) {
+        NSUInteger take = total - pos;
+        if (take > 16) take = 16;
+        // 保护 UTF-16 Surrogate Pair（绝不在高代理项 0xD800..0xDBFF 处截断 Emoji 或扩展汉字）
+        if (pos + take < total) {
+            unichar last = [str characterAtIndex:(pos + take - 1)];
+            if (last >= 0xD800 && last <= 0xDBFF && take > 1) {
+                take -= 1;
+            }
+        }
+        [str getCharacters:buf range:NSMakeRange(pos, take)];
+
+        CGEventRef downEv = CGEventCreateKeyboardEvent(gg_get_event_source(), kDummyKeyCode, true);
+        if (downEv != NULL) {
+            CGEventSetFlags(downEv, (CGEventFlags)0);
+            CGEventKeyboardSetUnicodeString(downEv, (UniCharCount)take, buf);
+            CGEventPost(kCGHIDEventTap, downEv);
+            CFRelease(downEv);
+        }
+
+        CGEventRef upEv = CGEventCreateKeyboardEvent(gg_get_event_source(), kDummyKeyCode, false);
+        if (upEv != NULL) {
+            CGEventSetFlags(upEv, (CGEventFlags)0);
+            CGEventKeyboardSetUnicodeString(upEv, (UniCharCount)take, buf);
+            CGEventPost(kCGHIDEventTap, upEv);
+            CFRelease(upEv);
+        }
+        pos += take;
+    }
+    gg_schedule_context_notify(48);
+}
+
+static void gg_macos_transient_paste(NSString *str) {
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+
+    // 仅在当前无未完成的连打还原任务时保存用户真实原剪贴板，彻底消除连打竞态覆盖
+    if (g_t9_saved_clipboard == nil) {
+        void *snap = gg_macos_clipboard_snapshot();
+        if (snap != NULL) {
+            g_t9_saved_clipboard =
+                (__bridge_transfer NSArray<NSDictionary<NSString *, NSData *> *> *)snap;
+        } else {
+            g_t9_saved_clipboard = @[];
+        }
+    }
+
+    NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+    [item setString:str forType:NSPasteboardTypeString];
+    NSData *empty = [NSData data];
+    // 标准隐身标记：通知 Raycast / Maccy / Paste / Alfred 忽略此次临时上屏写入
+    [item setData:empty forType:@"org.nspasteboard.TransientType"];
+    [item setData:empty forType:@"org.nspasteboard.AutoGeneratedType"];
+
+    [pb clearContents];
+    [pb writeObjects:@[ item ]];
+    g_t9_last_change_count = (int64_t)pb.changeCount;
+
+    usleep(10000);
+    // 发送 Cmd+V（带 Command 修饰键的事件不会被任何中文输入法拦截进拼音编码框）
+    gg_macos_key_event(0x37, true, false, true, kCGEventFlagMaskCommand);
+    gg_macos_key_event(0x09, true, false, false, kCGEventFlagMaskCommand);
+    usleep(8000);
+    gg_macos_key_event(0x09, false, false, false, kCGEventFlagMaskCommand);
+    gg_macos_key_event(0x37, false, false, true, 0);
+
+    uint64_t my_gen = ++g_t9_clipboard_gen;
+    int64_t expected_cc = g_t9_last_change_count;
+    dispatch_time_t when = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(220 * NSEC_PER_MSEC));
+    dispatch_after(when, dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            if (my_gen != g_t9_clipboard_gen) {
+                return;
+            }
+            NSArray<NSDictionary<NSString *, NSData *> *> *saved = g_t9_saved_clipboard;
+            g_t9_saved_clipboard = nil;
+            NSPasteboard *curPb = [NSPasteboard generalPasteboard];
+            if (expected_cc >= 0 && (int64_t)curPb.changeCount != expected_cc) {
+                return;
+            }
+            if (saved == nil || saved.count == 0) {
+                [curPb clearContents];
+                return;
+            }
+            NSMutableArray<NSPasteboardItem *> *restoreItems =
+                [NSMutableArray arrayWithCapacity:saved.count];
+            for (NSDictionary<NSString *, NSData *> *dict in saved) {
+                NSPasteboardItem *rItem = [[NSPasteboardItem alloc] init];
+                for (NSString *type in dict) {
+                    [rItem setData:dict[type] forType:type];
+                }
+                [restoreItems addObject:rItem];
+            }
+            if (restoreItems.count > 0) {
+                [curPb clearContents];
+                [curPb writeObjects:restoreItems];
+            }
+        }
+    });
+}
+
+bool gg_macos_commit_text_utf8(const uint8_t *utf8_ptr, size_t utf8_len) {
+    if (!utf8_ptr || utf8_len == 0) return true;
+    @autoreleasepool {
+        NSString *str = [[NSString alloc] initWithBytes:utf8_ptr
+                                                 length:utf8_len
+                                               encoding:NSUTF8StringEncoding];
+        if (str == nil || str.length == 0) return false;
+
+        // 1. 原生 Cocoa 输入框优先尝试 AX 内存属性直写（零事件、零剪贴板、100% 免疫任何输入法）
+        if (gg_macos_try_ax_direct_insert(str)) {
+            gg_schedule_context_notify(48);
+            return true;
+        }
+
+        // 2. 若包含可触发中文输入法编码/标点转换的可见 ASCII 且系统当前正处于中文/CJK 输入法态，
+        //    自动切入带 TransientType 隐身标记的防竞态粘贴，杜绝英文/半角标点被系统输入法劫持
+        bool has_sensitive_ascii = gg_nsstring_has_ime_sensitive_ascii(str);
+        if (has_sensitive_ascii && gg_macos_current_ime_is_cjk()) {
+            gg_macos_transient_paste(str);
+            return true;
+        }
+
+        // 3. 其余场景（所有中文汉字/全角标点，或英文 ABC 输入源下的任意文本）：
+        //    直接通过 0xFF 哑键码 + CGEventKeyboardSetUnicodeString 零剪贴板上屏
+        gg_macos_post_unicode_chunks(str);
+        return true;
+    }
 }
 
 void gg_macos_set_finder_multiselect(bool enabled) {
@@ -2112,8 +2402,10 @@ size_t gg_macos_query_context(GgMacContextRaw *out_raw, uint8_t *utf8_buf, size_
         NSMutableArray<NSString *> *selectedPaths = [NSMutableArray array];
         bool trusted = AXIsProcessTrusted();
         out_raw->ax_trusted = trusted ? 1 : 0;
+        bool foundFullscreen = false;
 
         if (trusted && pid > 0) {
+            gg_apply_edge_taps_state();
             gg_rebind_ax_observer_for_frontmost();
 
             AXUIElementRef axApp = AXUIElementCreateApplication(pid);
@@ -2147,6 +2439,14 @@ size_t gg_macos_query_context(GgMacContextRaw *out_raw, uint8_t *utf8_buf, size_
                             if (gg_rect_is_nearly_equal(winRect, vis, 18.0)) {
                                 out_raw->window_is_maximized = 1;
                             }
+                            CGRect fullSr = gg_screen_full_ax_rect(screens[sIdx]);
+                            if (gg_rect_is_nearly_equal(winRect, fullSr, 4.0)) {
+                                foundFullscreen = true;
+                            }
+                        }
+                        bool axFs = false;
+                        if (gg_ax_copy_bool_attr(axWin, CFSTR("AXFullScreen"), &axFs) && axFs) {
+                            foundFullscreen = true;
                         }
                         if (gg_evaluate_click_hits_window_chrome(pid, axWin, winRect)) {
                             out_raw->hit_window_chrome = 1;
@@ -2358,6 +2658,7 @@ size_t gg_macos_query_context(GgMacContextRaw *out_raw, uint8_t *utf8_buf, size_
                 CFRelease(axApp);
             }
         }
+        g_front_window_is_fullscreen = foundFullscreen;
 
         // 组装 NUL 分隔的 UTF-8 缓冲区:
         // [0] bundleId \0 [1] appName \0 [2] currentDir \0 [3] selectedText \0 [4..] selectedPaths...
@@ -2615,6 +2916,793 @@ void gg_macos_open_app_expose(void) {
     }
 }
 
+void gg_macos_show_desktop(void) {
+    @autoreleasepool {
+        gg_send_core_dock_expose_notification(CFSTR("com.apple.showdesktop.awake"));
+    }
+}
+
+void gg_macos_toggle_launchpad(void) {
+    @autoreleasepool {
+        if (gg_send_core_dock_expose_notification(CFSTR("com.apple.launchpad.toggle"))) {
+            return;
+        }
+        NSURL *lpURL = [NSURL fileURLWithPath:@"/System/Applications/Launchpad.app"];
+        [[NSWorkspace sharedWorkspace] openApplicationAtURL:lpURL
+                                              configuration:[NSWorkspaceOpenConfiguration configuration]
+                                          completionHandler:nil];
+    }
+}
+
+// ====================== 手机式屏幕边缘手势（双阶段低功耗 CGEventTap + 延迟点击回放） ======================
+
+#define GG_MAX_CACHED_SCREENS 12
+
+typedef struct {
+    CGRect rect;
+    bool is_primary;
+} GgCachedEdgeScreen;
+
+enum {
+    GG_EDGE_CAND_NONE = 0,
+    GG_EDGE_CAND_BOTTOM = 1,
+    GG_EDGE_CAND_LEFT = 2,
+    GG_EDGE_CAND_RIGHT = 3,
+};
+
+enum {
+    GG_EDGE_PHASE_IDLE = 0,
+    GG_EDGE_PHASE_CANDIDATE = 1,
+    GG_EDGE_PHASE_ACTIVE = 2,
+    GG_EDGE_PHASE_FS_WAKE = 3,
+};
+
+static GgCachedEdgeScreen g_edge_screens[GG_MAX_CACHED_SCREENS];
+static size_t g_edge_screen_count = 0;
+
+static bool g_edge_cfg_enabled = false;
+static bool g_edge_cfg_bottom = true;
+static bool g_edge_cfg_side = true;
+static bool g_edge_cfg_touch_only = false;
+static bool g_edge_cfg_fs_double = false;
+static uint32_t g_edge_cfg_display_scope = 0; // 0: all, 1: external, 2: primary
+
+static CFMachPortRef g_edge_down_tap = NULL;
+static CFRunLoopSourceRef g_edge_down_tap_source = NULL;
+static CFMachPortRef g_edge_track_tap = NULL;
+static CFRunLoopSourceRef g_edge_track_tap_source = NULL;
+
+static int g_edge_phase = GG_EDGE_PHASE_IDLE;
+static int g_edge_cand_kind = GG_EDGE_CAND_NONE;
+static uint32_t g_edge_active_role = 0;
+static CGPoint g_edge_start_pt = {0.0, 0.0};
+static CGPoint g_edge_cur_pt = {0.0, 0.0};
+static CGEventFlags g_edge_start_flags = 0;
+static uint8_t g_edge_is_touch = 0;
+static CGRect g_edge_active_screen = {{0.0, 0.0}, {1440.0, 900.0}};
+static uint64_t g_edge_session_token = 0;
+static uint64_t g_edge_hold_token = 0;
+static CGPoint g_edge_hold_anchor_pt = {0.0, 0.0};
+static bool g_edge_hold_armed = false;
+static bool g_edge_hold_fired = false;
+static CFAbsoluteTime g_edge_last_fs_wake_at = 0.0;
+
+static void gg_refresh_cached_edge_screens(void) {
+    @autoreleasepool {
+        NSArray<NSScreen *> *screens = [NSScreen screens];
+        size_t n = 0;
+        for (NSUInteger i = 0; i < screens.count && n < GG_MAX_CACHED_SCREENS; i++) {
+            CGRect r = gg_screen_full_ax_rect(screens[i]);
+            if (r.size.width >= 200.0 && r.size.height >= 200.0) {
+                g_edge_screens[n].rect = r;
+                g_edge_screens[n].is_primary = (i == 0);
+                n++;
+            }
+        }
+        g_edge_screen_count = n;
+    }
+}
+
+static bool gg_point_in_any_other_cached_screen(CGPoint probe, size_t selfIdx) {
+    for (size_t j = 0; j < g_edge_screen_count; j++) {
+        if (j == selfIdx) continue;
+        if (CGRectContainsPoint(g_edge_screens[j].rect, probe)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool gg_screen_matches_edge_scope(size_t idx) {
+    if (g_edge_cfg_display_scope == 2) {
+        return g_edge_screens[idx].is_primary;
+    }
+    if (g_edge_cfg_display_scope == 1) {
+        if (g_edge_screen_count <= 1) {
+            return true;
+        }
+        return !g_edge_screens[idx].is_primary;
+    }
+    return true;
+}
+
+static int gg_hit_test_edge_zone(CGPoint pt, CGRect *outScreenRect) {
+    for (size_t i = 0; i < g_edge_screen_count; i++) {
+        if (!gg_screen_matches_edge_scope(i)) continue;
+        CGRect sr = g_edge_screens[i].rect;
+        if (!CGRectContainsPoint(CGRectInset(sr, -2.0, -2.0), pt)) {
+            continue;
+        }
+
+        // 1. 屏幕底边居中手势带（覆盖触屏从最底边 0..34pt 直接上划，避开四角 64pt 窗口缩放区与双屏接缝）
+        if (g_edge_cfg_bottom) {
+            double bot_y = CGRectGetMaxY(sr);
+            if (pt.y >= bot_y - 34.0 && pt.y <= bot_y + 2.0) {
+                double mid_x = CGRectGetMidX(sr);
+                double half_w = fmin(fmax(sr.size.width * 0.24, 130.0), 300.0);
+                double corner_guard = 64.0;
+                double min_x = fmax(CGRectGetMinX(sr) + corner_guard, mid_x - half_w);
+                double max_x = fmin(CGRectGetMaxX(sr) - corner_guard, mid_x + half_w);
+                if (pt.x >= min_x && pt.x <= max_x &&
+                    !gg_point_in_any_other_cached_screen(CGPointMake(pt.x, bot_y + 8.0), i)) {
+                    if (outScreenRect) *outScreenRect = sr;
+                    return GG_EDGE_CAND_BOTTOM;
+                }
+            }
+        }
+
+        // 2. 屏幕左/右边缘中段向内侧滑带（垂直取 16% ~ 84% 中段，宽 26pt，避开顶栏、Dock 与四角）
+        if (g_edge_cfg_side) {
+            double min_y = sr.origin.y + sr.size.height * 0.16;
+            double max_y = sr.origin.y + sr.size.height * 0.84;
+            if (pt.y >= min_y && pt.y <= max_y) {
+                double left_x = CGRectGetMinX(sr);
+                double right_x = CGRectGetMaxX(sr);
+                if (pt.x >= left_x - 2.0 && pt.x <= left_x + 26.0 &&
+                    !gg_point_in_any_other_cached_screen(CGPointMake(left_x - 8.0, pt.y), i)) {
+                    if (outScreenRect) *outScreenRect = sr;
+                    return GG_EDGE_CAND_LEFT;
+                }
+                if (pt.x >= right_x - 26.0 && pt.x <= right_x + 2.0 &&
+                    !gg_point_in_any_other_cached_screen(CGPointMake(right_x + 8.0, pt.y), i)) {
+                    if (outScreenRect) *outScreenRect = sr;
+                    return GG_EDGE_CAND_RIGHT;
+                }
+            }
+        }
+    }
+    return GG_EDGE_CAND_NONE;
+}
+
+static uint8_t gg_cgevent_is_touch_or_tablet(CGEventRef event) {
+    if (event == NULL) return 0;
+    int64_t sub = CGEventGetIntegerValueField(event, kCGMouseEventSubtype);
+    if (sub == kCGEventMouseSubtypeTabletPoint || sub == kCGEventMouseSubtypeTabletProximity ||
+        sub == 3 /* NSEventSubtypeTouch */) {
+        return 1;
+    }
+    return 0;
+}
+
+static void gg_edge_set_track_tap_enabled(bool enabled) {
+    if (g_edge_track_tap != NULL) {
+        CGEventTapEnable(g_edge_track_tap, enabled);
+    }
+}
+
+static void gg_edge_reset_state(void) {
+    g_edge_phase = GG_EDGE_PHASE_IDLE;
+    g_edge_cand_kind = GG_EDGE_CAND_NONE;
+    g_edge_active_role = 0;
+    g_edge_hold_armed = false;
+    g_edge_hold_fired = false;
+    g_edge_session_token++;
+    g_edge_hold_token++;
+    gg_edge_set_track_tap_enabled(false);
+}
+
+static void gg_edge_push_event(uint32_t kind, uint32_t role, CGPoint curPt, bool wakeup) {
+    GgMacRawEvent ev = {0};
+    ev.kind = kind;
+    ev.role = role;
+    ev.global_x = curPt.x;
+    ev.global_y = curPt.y;
+    ev.local_x = g_edge_active_screen.origin.x;
+    ev.local_y = g_edge_active_screen.origin.y;
+    ev.delta_x = curPt.x - g_edge_start_pt.x;
+    ev.delta_y = curPt.y - g_edge_start_pt.y;
+    ev.width = (uint32_t)llround(fmax(g_edge_active_screen.size.width, 320.0));
+    ev.height = (uint32_t)llround(fmax(g_edge_active_screen.size.height, 240.0));
+    ev.flags = (g_edge_is_touch & 1) | (g_edge_hold_fired ? 2 : 0);
+    gg_rust_push_macos_event(ev);
+    if (wakeup) {
+        gg_post_wakeup_event();
+    }
+}
+
+static void gg_edge_replay_down_and_optional_second(CGPoint downPt, bool sendSecond,
+                                                    CGEventType secondType, CGPoint secondPt,
+                                                    CGEventFlags flags) {
+    CGEventRef dEv = CGEventCreateMouseEvent(gg_get_event_source(), kCGEventLeftMouseDown, downPt,
+                                             kCGMouseButtonLeft);
+    if (dEv != NULL) {
+        CGEventSetIntegerValueField(dEv, kCGEventSourceUserData, GG_PASS_USER_DATA);
+        CGEventSetIntegerValueField(dEv, kCGMouseEventClickState, 1);
+        CGEventSetFlags(dEv, flags);
+        CGEventPost(kCGHIDEventTap, dEv);
+        CFRelease(dEv);
+    }
+    if (sendSecond) {
+        CGEventRef sEv =
+            CGEventCreateMouseEvent(gg_get_event_source(), secondType, secondPt, kCGMouseButtonLeft);
+        if (sEv != NULL) {
+            CGEventSetIntegerValueField(sEv, kCGEventSourceUserData, GG_PASS_USER_DATA);
+            CGEventSetIntegerValueField(sEv, kCGMouseEventClickState, 1);
+            CGEventSetFlags(sEv, flags);
+            CGEventPost(kCGHIDEventTap, sEv);
+            CFRelease(sEv);
+        }
+    }
+}
+
+static void gg_edge_arm_bottom_hold_timer_if_needed(CGPoint pt) {
+    double dy = pt.y - g_edge_start_pt.y;
+    if (g_edge_hold_fired) return;
+    if (dy > -48.0) {
+        if (g_edge_hold_armed) {
+            g_edge_hold_armed = false;
+            g_edge_hold_token++;
+        }
+        return;
+    }
+    double adx = pt.x - g_edge_hold_anchor_pt.x;
+    double ady = pt.y - g_edge_hold_anchor_pt.y;
+    if (g_edge_hold_armed && (adx * adx + ady * ady) <= 81.0) {
+        return;
+    }
+    g_edge_hold_anchor_pt = pt;
+    g_edge_hold_armed = true;
+    uint64_t htok = ++g_edge_hold_token;
+    uint64_t stok = g_edge_session_token;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(235 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+                       if (g_edge_phase == GG_EDGE_PHASE_ACTIVE &&
+                           g_edge_active_role == GG_EDGE_ROLE_BOTTOM_UP &&
+                           !g_edge_hold_fired && g_edge_session_token == stok &&
+                           g_edge_hold_token == htok &&
+                           (g_edge_cur_pt.y - g_edge_start_pt.y) <= -48.0) {
+                           g_edge_hold_fired = true;
+                           gg_edge_push_event(GG_EV_EDGE_GESTURE_HOLD, GG_EDGE_ROLE_BOTTOM_UP,
+                                              g_edge_cur_pt, true);
+                       }
+                   });
+}
+
+// ---------- 底部小白条浮窗直连拖拽状态机（免 CGEventTap 竞争、零触发自动隐藏 Dock、零抢窗口底边缩放） ----------
+
+static bool g_bar_direct_down = false;
+static CFAbsoluteTime g_bar_direct_down_at = 0.0;
+static double g_bar_direct_max_dist = 0.0;
+
+static CGRect gg_find_screen_for_point(CGPoint pt) {
+    if (g_edge_screen_count == 0) {
+        gg_refresh_cached_edge_screens();
+    }
+    for (size_t i = 0; i < g_edge_screen_count; i++) {
+        if (CGRectContainsPoint(CGRectInset(g_edge_screens[i].rect, -8.0, -8.0), pt)) {
+            return g_edge_screens[i].rect;
+        }
+    }
+    if (g_edge_screen_count > 0) {
+        return g_edge_screens[0].rect;
+    }
+    return CGRectMake(0.0, 0.0, 1440.0, 900.0);
+}
+
+static void gg_homebar_direct_mouse_down(NSWindow *win, double gx, double gy, uint8_t isTouch,
+                                         CGEventFlags flags) {
+    if (g_edge_cfg_touch_only && !isTouch) {
+        // 仅触屏模式下对物理鼠标直接穿透点击
+        if (win != nil) {
+            [win setIgnoresMouseEvents:YES];
+            gg_edge_replay_down_and_optional_second(CGPointMake(gx, gy), false, kCGEventNull,
+                                                    CGPointZero, flags);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(220 * NSEC_PER_MSEC)),
+                           dispatch_get_main_queue(), ^{
+                               [win setIgnoresMouseEvents:NO];
+                           });
+        }
+        return;
+    }
+    gg_edge_reset_state();
+    CGPoint pt = CGPointMake(gx, gy);
+    g_bar_direct_down = true;
+    g_bar_direct_down_at = CFAbsoluteTimeGetCurrent();
+    g_bar_direct_max_dist = 0.0;
+    g_edge_phase = GG_EDGE_PHASE_CANDIDATE;
+    g_edge_cand_kind = GG_EDGE_CAND_BOTTOM;
+    g_edge_active_role = 0;
+    g_edge_start_pt = pt;
+    g_edge_cur_pt = pt;
+    g_edge_start_flags = flags;
+    g_edge_is_touch = isTouch;
+    g_edge_active_screen = gg_find_screen_for_point(pt);
+    g_edge_hold_armed = false;
+    g_edge_hold_fired = false;
+    g_edge_session_token++;
+}
+
+static void gg_homebar_direct_mouse_dragged(double gx, double gy) {
+    if (!g_bar_direct_down) return;
+    CGPoint pt = CGPointMake(gx, gy);
+    g_edge_cur_pt = pt;
+    double dx = pt.x - g_edge_start_pt.x;
+    double dy = pt.y - g_edge_start_pt.y;
+    double dist = sqrt(dx * dx + dy * dy);
+    if (dist > g_bar_direct_max_dist) {
+        g_bar_direct_max_dist = dist;
+    }
+
+    if (g_edge_phase == GG_EDGE_PHASE_CANDIDATE) {
+        uint32_t committedRole = 0;
+        if (dy <= -7.0 && fabs(dy) >= fabs(dx) * 0.72) {
+            committedRole = GG_EDGE_ROLE_BOTTOM_UP;
+        } else if (fabs(dx) >= 12.0 && fabs(dx) > fabs(dy) * 1.25) {
+            committedRole = GG_EDGE_ROLE_BOTTOM_HORIZ;
+        }
+        if (committedRole != 0) {
+            if (committedRole == GG_EDGE_ROLE_BOTTOM_UP && g_edge_cfg_fs_double &&
+                g_front_window_is_fullscreen) {
+                CFAbsoluteTime nowTs = CFAbsoluteTimeGetCurrent();
+                if ((nowTs - g_edge_last_fs_wake_at) > 2.2) {
+                    g_edge_last_fs_wake_at = nowTs;
+                    g_edge_phase = GG_EDGE_PHASE_FS_WAKE;
+                    g_edge_active_role = GG_EDGE_ROLE_FS_WAKE_HINT;
+                    gg_edge_push_event(GG_EV_EDGE_GESTURE_BEGIN, GG_EDGE_ROLE_FS_WAKE_HINT, pt,
+                                       true);
+                    return;
+                }
+            }
+            g_edge_phase = GG_EDGE_PHASE_ACTIVE;
+            g_edge_active_role = committedRole;
+            g_edge_hold_armed = false;
+            g_edge_hold_fired = false;
+            gg_edge_push_event(GG_EV_EDGE_GESTURE_BEGIN, committedRole, pt, false);
+            gg_edge_push_event(GG_EV_EDGE_GESTURE_UPDATE, committedRole, pt, true);
+            if (committedRole == GG_EDGE_ROLE_BOTTOM_UP) {
+                gg_edge_arm_bottom_hold_timer_if_needed(pt);
+            }
+        }
+        return;
+    }
+
+    if (g_edge_phase == GG_EDGE_PHASE_ACTIVE) {
+        if (g_edge_active_role == GG_EDGE_ROLE_BOTTOM_UP) {
+            gg_edge_arm_bottom_hold_timer_if_needed(pt);
+        }
+        gg_edge_push_event(GG_EV_EDGE_GESTURE_UPDATE, g_edge_active_role, pt, true);
+    }
+}
+
+static void gg_homebar_direct_mouse_up(NSWindow *win, double gx, double gy) {
+    if (!g_bar_direct_down) return;
+    g_bar_direct_down = false;
+    CGPoint pt = CGPointMake(gx, gy);
+    g_edge_cur_pt = pt;
+
+    if (g_edge_phase == GG_EDGE_PHASE_CANDIDATE) {
+        // 原地轻点小白条未拖动：临时设为点击穿透并把这一下点击无损回放给底层按钮或 Dock
+        CFAbsoluteTime dt = CFAbsoluteTimeGetCurrent() - g_bar_direct_down_at;
+        CGPoint downPt = g_edge_start_pt;
+        CGEventFlags fl = g_edge_start_flags;
+        double maxDist = g_bar_direct_max_dist;
+        gg_edge_reset_state();
+        if (maxDist < 8.0 && dt < 0.30 && win != nil && AXIsProcessTrusted()) {
+            [win setIgnoresMouseEvents:YES];
+            gg_edge_replay_down_and_optional_second(downPt, true, kCGEventLeftMouseUp, pt, fl);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(38 * NSEC_PER_MSEC)),
+                           dispatch_get_main_queue(), ^{
+                               [win setIgnoresMouseEvents:NO];
+                           });
+        }
+        return;
+    }
+
+    if (g_edge_phase == GG_EDGE_PHASE_FS_WAKE) {
+        gg_edge_reset_state();
+        gg_edge_push_event(GG_EV_EDGE_GESTURE_END, GG_EDGE_ROLE_FS_WAKE_HINT, pt, true);
+        return;
+    }
+
+    if (g_edge_phase == GG_EDGE_PHASE_ACTIVE) {
+        uint32_t role = g_edge_active_role;
+        bool holdFired = g_edge_hold_fired;
+        uint8_t isTouch = g_edge_is_touch;
+        CGPoint startPt = g_edge_start_pt;
+        CGRect actScr = g_edge_active_screen;
+        gg_edge_reset_state();
+
+        GgMacRawEvent ev = {0};
+        ev.kind = GG_EV_EDGE_GESTURE_END;
+        ev.role = role;
+        ev.global_x = pt.x;
+        ev.global_y = pt.y;
+        ev.local_x = actScr.origin.x;
+        ev.local_y = actScr.origin.y;
+        ev.delta_x = pt.x - startPt.x;
+        ev.delta_y = pt.y - startPt.y;
+        ev.width = (uint32_t)llround(fmax(actScr.size.width, 320.0));
+        ev.height = (uint32_t)llround(fmax(actScr.size.height, 240.0));
+        ev.flags = (isTouch & 1) | (holdFired ? 2 : 0);
+        gg_rust_push_macos_event(ev);
+        gg_post_wakeup_event();
+        return;
+    }
+    gg_edge_reset_state();
+}
+
+static CGEventRef gg_edge_track_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef event,
+                                       void *refcon) {
+    (void)proxy;
+    (void)refcon;
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (g_edge_phase != GG_EDGE_PHASE_IDLE && g_edge_track_tap != NULL) {
+            CGEventTapEnable(g_edge_track_tap, true);
+        }
+        return event;
+    }
+    if (event == NULL) return event;
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == GG_PASS_USER_DATA) {
+        return event;
+    }
+    if (g_edge_phase == GG_EDGE_PHASE_IDLE) {
+        gg_edge_set_track_tap_enabled(false);
+        return event;
+    }
+
+    if (type == kCGEventScrollWheel) {
+        // 手势激活态屏蔽触屏驱动误转换的滚轮事件
+        return (g_edge_phase == GG_EDGE_PHASE_ACTIVE || g_edge_phase == GG_EDGE_PHASE_FS_WAKE)
+                   ? NULL
+                   : event;
+    }
+
+    if (type == kCGEventRightMouseDown) {
+        bool wasActive =
+            (g_edge_phase == GG_EDGE_PHASE_ACTIVE || g_edge_phase == GG_EDGE_PHASE_FS_WAKE);
+        uint32_t role = g_edge_active_role;
+        CGPoint cur = g_edge_cur_pt;
+        gg_edge_reset_state();
+        if (wasActive) {
+            gg_edge_push_event(GG_EV_EDGE_GESTURE_CANCEL, role, cur, true);
+        }
+        return event;
+    }
+
+    CGPoint pt = CGEventGetLocation(event);
+    g_edge_cur_pt = pt;
+    double dx = pt.x - g_edge_start_pt.x;
+    double dy = pt.y - g_edge_start_pt.y;
+
+    if (g_edge_phase == GG_EDGE_PHASE_CANDIDATE) {
+        if (type == kCGEventLeftMouseUp) {
+            // 快速轻点未构成手势：原坐标补发完整 LeftMouseDown + LeftMouseUp，Dock 与底部按钮 100% 正常点击
+            CGPoint downPt = g_edge_start_pt;
+            CGEventFlags fl = g_edge_start_flags;
+            gg_edge_reset_state();
+            gg_edge_replay_down_and_optional_second(downPt, true, kCGEventLeftMouseUp, pt, fl);
+            return NULL;
+        }
+
+        if (type == kCGEventLeftMouseDragged || type == kCGEventMouseMoved) {
+            uint32_t committedRole = 0;
+            bool abortToNormalDrag = false;
+
+            if (g_edge_cand_kind == GG_EDGE_CAND_BOTTOM) {
+                if (dy <= -12.0 && fabs(dy) >= fabs(dx) * 0.82) {
+                    committedRole = GG_EDGE_ROLE_BOTTOM_UP;
+                } else if (fabs(dx) >= 16.0 && fabs(dx) > fabs(dy) * 1.35 && dy > -18.0) {
+                    committedRole = GG_EDGE_ROLE_BOTTOM_HORIZ;
+                } else if (dy >= 10.0) {
+                    abortToNormalDrag = true;
+                }
+            } else if (g_edge_cand_kind == GG_EDGE_CAND_LEFT) {
+                if (dx >= 12.0 && dx >= fabs(dy) * 0.82) {
+                    committedRole = GG_EDGE_ROLE_SIDE_LEFT;
+                } else if (dx <= -8.0 || (fabs(dy) >= 15.0 && fabs(dy) > fmax(dx, 0.0) * 1.25)) {
+                    abortToNormalDrag = true;
+                }
+            } else if (g_edge_cand_kind == GG_EDGE_CAND_RIGHT) {
+                if (dx <= -12.0 && fabs(dx) >= fabs(dy) * 0.82) {
+                    committedRole = GG_EDGE_ROLE_SIDE_RIGHT;
+                } else if (dx >= 8.0 ||
+                           (fabs(dy) >= 15.0 && fabs(dy) > fmax(-dx, 0.0) * 1.25)) {
+                    abortToNormalDrag = true;
+                }
+            }
+
+            if (abortToNormalDrag) {
+                CGPoint downPt = g_edge_start_pt;
+                CGEventFlags fl = g_edge_start_flags;
+                gg_edge_reset_state();
+                gg_edge_replay_down_and_optional_second(downPt, true, kCGEventLeftMouseDragged, pt,
+                                                        fl);
+                return NULL;
+            }
+
+            if (committedRole != 0) {
+                // 全屏防误触二次上拉：首次底部上拉仅唤醒高亮小白条，2.2 秒内二次上拉才真正触发
+                if (committedRole == GG_EDGE_ROLE_BOTTOM_UP && g_edge_cfg_fs_double &&
+                    g_front_window_is_fullscreen) {
+                    CFAbsoluteTime nowTs = CFAbsoluteTimeGetCurrent();
+                    if ((nowTs - g_edge_last_fs_wake_at) > 2.2) {
+                        g_edge_last_fs_wake_at = nowTs;
+                        g_edge_phase = GG_EDGE_PHASE_FS_WAKE;
+                        g_edge_active_role = GG_EDGE_ROLE_FS_WAKE_HINT;
+                        gg_edge_push_event(GG_EV_EDGE_GESTURE_BEGIN, GG_EDGE_ROLE_FS_WAKE_HINT, pt,
+                                           true);
+                        return NULL;
+                    }
+                }
+
+                g_edge_phase = GG_EDGE_PHASE_ACTIVE;
+                g_edge_active_role = committedRole;
+                g_edge_hold_armed = false;
+                g_edge_hold_fired = false;
+                gg_edge_push_event(GG_EV_EDGE_GESTURE_BEGIN, committedRole, pt, false);
+                gg_edge_push_event(GG_EV_EDGE_GESTURE_UPDATE, committedRole, pt, true);
+                if (committedRole == GG_EDGE_ROLE_BOTTOM_UP) {
+                    gg_edge_arm_bottom_hold_timer_if_needed(pt);
+                }
+                return NULL;
+            }
+        }
+        return NULL;
+    }
+
+    if (g_edge_phase == GG_EDGE_PHASE_FS_WAKE) {
+        if (type == kCGEventLeftMouseUp) {
+            gg_edge_reset_state();
+            gg_edge_push_event(GG_EV_EDGE_GESTURE_END, GG_EDGE_ROLE_FS_WAKE_HINT, pt, true);
+        }
+        return NULL;
+    }
+
+    if (g_edge_phase == GG_EDGE_PHASE_ACTIVE) {
+        if (type == kCGEventLeftMouseDragged || type == kCGEventMouseMoved) {
+            if (g_edge_active_role == GG_EDGE_ROLE_BOTTOM_UP) {
+                gg_edge_arm_bottom_hold_timer_if_needed(pt);
+            }
+            gg_edge_push_event(GG_EV_EDGE_GESTURE_UPDATE, g_edge_active_role, pt, true);
+            return NULL;
+        }
+        if (type == kCGEventLeftMouseUp) {
+            uint32_t role = g_edge_active_role;
+            bool holdFired = g_edge_hold_fired;
+            uint8_t isTouch = g_edge_is_touch;
+            CGPoint startPt = g_edge_start_pt;
+            CGRect actScr = g_edge_active_screen;
+            gg_edge_reset_state();
+
+            GgMacRawEvent ev = {0};
+            ev.kind = GG_EV_EDGE_GESTURE_END;
+            ev.role = role;
+            ev.global_x = pt.x;
+            ev.global_y = pt.y;
+            ev.local_x = actScr.origin.x;
+            ev.local_y = actScr.origin.y;
+            ev.delta_x = pt.x - startPt.x;
+            ev.delta_y = pt.y - startPt.y;
+            ev.width = (uint32_t)llround(fmax(actScr.size.width, 320.0));
+            ev.height = (uint32_t)llround(fmax(actScr.size.height, 240.0));
+            ev.flags = (isTouch & 1) | (holdFired ? 2 : 0);
+            gg_rust_push_macos_event(ev);
+            gg_post_wakeup_event();
+            return NULL;
+        }
+    }
+
+    return event;
+}
+
+static CGEventRef gg_edge_down_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef event,
+                                      void *refcon) {
+    (void)proxy;
+    (void)refcon;
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (g_edge_cfg_enabled && (g_edge_cfg_bottom || g_edge_cfg_side) &&
+            g_edge_down_tap != NULL) {
+            CGEventTapEnable(g_edge_down_tap, true);
+        }
+        return event;
+    }
+    if (type != kCGEventLeftMouseDown || event == NULL) {
+        return event;
+    }
+    if (!g_edge_cfg_enabled || (!g_edge_cfg_bottom && !g_edge_cfg_side)) {
+        return event;
+    }
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == GG_PASS_USER_DATA) {
+        return event;
+    }
+    if (g_key_capture_active || g_touch_select_armed || g_touch_select_stroking ||
+        g_sel_handle_dragging) {
+        return event;
+    }
+
+    uint8_t isTouch = gg_cgevent_is_touch_or_tablet(event);
+    if (g_edge_cfg_touch_only && !isTouch) {
+        return event;
+    }
+
+    CGPoint pt = CGEventGetLocation(event);
+    if (gg_point_in_live_panels(pt)) {
+        return event;
+    }
+
+    CGRect hitScreen = CGRectZero;
+    int candKind = gg_hit_test_edge_zone(pt, &hitScreen);
+    if (candKind == GG_EDGE_CAND_NONE) {
+        return event;
+    }
+
+    g_edge_phase = GG_EDGE_PHASE_CANDIDATE;
+    g_edge_cand_kind = candKind;
+    g_edge_active_role = 0;
+    g_edge_start_pt = pt;
+    g_edge_cur_pt = pt;
+    g_edge_start_flags = CGEventGetFlags(event);
+    g_edge_is_touch = isTouch;
+    g_edge_active_screen = hitScreen;
+    g_edge_hold_armed = false;
+    g_edge_hold_fired = false;
+    uint64_t stok = ++g_edge_session_token;
+    gg_edge_set_track_tap_enabled(true);
+
+    // 340ms 候选超时：若用户已有向内拉动趋势则继续等待，仅当原地按住不动时才无损补发按下事件给底层
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(340 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+                       if (g_edge_phase == GG_EDGE_PHASE_CANDIDATE &&
+                           g_edge_session_token == stok) {
+                           CGPoint downPt = g_edge_start_pt;
+                           CGPoint curPt = g_edge_cur_pt;
+                           double mdx = curPt.x - downPt.x;
+                           double mdy = curPt.y - downPt.y;
+                           bool pullingInward =
+                               (g_edge_cand_kind == GG_EDGE_CAND_BOTTOM && mdy <= -3.0) ||
+                               (g_edge_cand_kind == GG_EDGE_CAND_LEFT && mdx >= 3.0) ||
+                               (g_edge_cand_kind == GG_EDGE_CAND_RIGHT && mdx <= -3.0);
+                           if (pullingInward) {
+                               return;
+                           }
+                           CGEventFlags fl = g_edge_start_flags;
+                           bool moved = (mdx * mdx + mdy * mdy) > 2.25;
+                           gg_edge_reset_state();
+                           gg_edge_replay_down_and_optional_second(
+                               downPt, moved, kCGEventLeftMouseDragged, curPt, fl);
+                       }
+                   });
+
+    return NULL;
+}
+
+static void gg_apply_edge_taps_state(void) {
+    bool wantActive =
+        g_edge_cfg_enabled && (g_edge_cfg_bottom || g_edge_cfg_side) && AXIsProcessTrusted();
+    if (wantActive) {
+        if (g_edge_screen_count == 0) {
+            gg_refresh_cached_edge_screens();
+        }
+        if (g_edge_track_tap == NULL) {
+            CGEventMask trackMask = CGEventMaskBit(kCGEventLeftMouseDragged) |
+                                    CGEventMaskBit(kCGEventMouseMoved) |
+                                    CGEventMaskBit(kCGEventLeftMouseUp) |
+                                    CGEventMaskBit(kCGEventRightMouseDown) |
+                                    CGEventMaskBit(kCGEventScrollWheel);
+            g_edge_track_tap =
+                CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
+                                 trackMask, gg_edge_track_tap_cb, NULL);
+            if (g_edge_track_tap != NULL) {
+                CGEventTapEnable(g_edge_track_tap, false);
+                g_edge_track_tap_source =
+                    CFMachPortCreateRunLoopSource(kCFAllocatorDefault, g_edge_track_tap, 0);
+                if (g_edge_track_tap_source != NULL) {
+                    CFRunLoopAddSource(CFRunLoopGetMain(), g_edge_track_tap_source,
+                                       kCFRunLoopCommonModes);
+                }
+            }
+        }
+        if (g_edge_down_tap == NULL && g_edge_track_tap != NULL) {
+            CGEventMask downMask = CGEventMaskBit(kCGEventLeftMouseDown);
+            g_edge_down_tap =
+                CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
+                                 downMask, gg_edge_down_tap_cb, NULL);
+            if (g_edge_down_tap != NULL) {
+                g_edge_down_tap_source =
+                    CFMachPortCreateRunLoopSource(kCFAllocatorDefault, g_edge_down_tap, 0);
+                if (g_edge_down_tap_source != NULL) {
+                    CFRunLoopAddSource(CFRunLoopGetMain(), g_edge_down_tap_source,
+                                       kCFRunLoopCommonModes);
+                }
+            }
+        }
+        if (g_edge_down_tap != NULL) {
+            CGEventTapEnable(g_edge_down_tap, true);
+        }
+    } else {
+        gg_edge_reset_state();
+        if (g_edge_down_tap != NULL) {
+            CGEventTapEnable(g_edge_down_tap, false);
+        }
+    }
+}
+
+void gg_macos_sync_edge_gesture_config(bool enabled, bool bottom_enabled, bool side_enabled,
+                                       bool touch_only, bool fullscreen_double_swipe,
+                                       uint32_t display_scope) {
+    @autoreleasepool {
+        g_edge_cfg_enabled = enabled;
+        g_edge_cfg_bottom = bottom_enabled;
+        g_edge_cfg_side = side_enabled;
+        g_edge_cfg_touch_only = touch_only;
+        g_edge_cfg_fs_double = fullscreen_double_swipe;
+        g_edge_cfg_display_scope = display_scope;
+        gg_refresh_cached_edge_screens();
+        gg_apply_edge_taps_state();
+    }
+}
+
+void gg_macos_get_edge_home_screen_rect(uint32_t display_scope, double *out_x, double *out_y,
+                                        double *out_w, double *out_h) {
+    if (g_edge_screen_count == 0) {
+        gg_refresh_cached_edge_screens();
+    }
+    CGRect chosen = CGRectMake(0.0, 0.0, 1440.0, 900.0);
+    if (g_edge_screen_count > 0) {
+        chosen = g_edge_screens[0].rect;
+        if (display_scope == 1 && g_edge_screen_count > 1) {
+            for (size_t i = 0; i < g_edge_screen_count; i++) {
+                if (!g_edge_screens[i].is_primary) {
+                    chosen = g_edge_screens[i].rect;
+                    break;
+                }
+            }
+        }
+    }
+    if (out_x) *out_x = chosen.origin.x;
+    if (out_y) *out_y = chosen.origin.y;
+    if (out_w) *out_w = chosen.size.width;
+    if (out_h) *out_h = chosen.size.height;
+}
+
+size_t gg_macos_list_edge_screens(uint32_t display_scope, double *out_xywh4, size_t max_screens) {
+    if (g_edge_screen_count == 0) {
+        gg_refresh_cached_edge_screens();
+    }
+    uint32_t saved_scope = g_edge_cfg_display_scope;
+    g_edge_cfg_display_scope = display_scope;
+    size_t written = 0;
+    for (size_t i = 0; i < g_edge_screen_count && written < max_screens; i++) {
+        if (!gg_screen_matches_edge_scope(i)) continue;
+        CGRect sr = g_edge_screens[i].rect;
+        double mid_x = CGRectGetMidX(sr);
+        double bot_y = CGRectGetMaxY(sr);
+        // 剔除正下方紧邻另一块显示器的内部拼接边
+        if (gg_point_in_any_other_cached_screen(CGPointMake(mid_x, bot_y + 8.0), i)) {
+            continue;
+        }
+        if (out_xywh4 != NULL) {
+            out_xywh4[written * 4 + 0] = sr.origin.x;
+            out_xywh4[written * 4 + 1] = sr.origin.y;
+            out_xywh4[written * 4 + 2] = sr.size.width;
+            out_xywh4[written * 4 + 3] = sr.size.height;
+        }
+        written++;
+    }
+    g_edge_cfg_display_scope = saved_scope;
+    return written;
+}
+
 // ====================== 物理按键录制与网页触屏单次划词拦截 ======================
 
 static uint8_t gg_cg_flags_to_mod_bits(CGEventFlags flags) {
@@ -2808,6 +3896,10 @@ static CGEventRef gg_touch_select_tap_cb(CGEventTapProxy proxy, CGEventType type
                                    gg_get_event_source(), kCGEventLeftMouseUp, tapPt,
                                    kCGMouseButtonLeft);
                                if (dDown && dUp) {
+                                   CGEventSetIntegerValueField(dDown, kCGEventSourceUserData,
+                                                               GG_PASS_USER_DATA);
+                                   CGEventSetIntegerValueField(dUp, kCGEventSourceUserData,
+                                                               GG_PASS_USER_DATA);
                                    CGEventSetIntegerValueField(dDown, kCGMouseEventClickState, 2);
                                    CGEventSetIntegerValueField(dUp, kCGMouseEventClickState, 2);
                                    CGEventPost(kCGHIDEventTap, dDown);
@@ -2891,6 +3983,7 @@ void gg_macos_selection_drag_begin(double anchor_x, double anchor_y, double targ
     CGEventRef downEv = CGEventCreateMouseEvent(gg_get_event_source(), kCGEventLeftMouseDown, anc,
                                                 kCGMouseButtonLeft);
     if (downEv != NULL) {
+        CGEventSetIntegerValueField(downEv, kCGEventSourceUserData, GG_PASS_USER_DATA);
         CGEventSetIntegerValueField(downEv, kCGMouseEventClickState, 1);
         CGEventPost(kCGHIDEventTap, downEv);
         CFRelease(downEv);
@@ -2898,6 +3991,7 @@ void gg_macos_selection_drag_begin(double anchor_x, double anchor_y, double targ
     CGEventRef dragEv = CGEventCreateMouseEvent(gg_get_event_source(), kCGEventLeftMouseDragged,
                                                 tgt, kCGMouseButtonLeft);
     if (dragEv != NULL) {
+        CGEventSetIntegerValueField(dragEv, kCGEventSourceUserData, GG_PASS_USER_DATA);
         CGEventSetIntegerValueField(dragEv, kCGMouseEventClickState, 1);
         CGEventPost(kCGHIDEventTap, dragEv);
         CFRelease(dragEv);
@@ -2914,6 +4008,7 @@ void gg_macos_selection_drag_move(double target_x, double target_y, bool draggin
     CGEventRef dragEv = CGEventCreateMouseEvent(gg_get_event_source(), kCGEventLeftMouseDragged,
                                                 tgt, kCGMouseButtonLeft);
     if (dragEv != NULL) {
+        CGEventSetIntegerValueField(dragEv, kCGEventSourceUserData, GG_PASS_USER_DATA);
         CGEventSetIntegerValueField(dragEv, kCGMouseEventClickState, 1);
         CGEventPost(kCGHIDEventTap, dragEv);
         CFRelease(dragEv);
@@ -2930,6 +4025,7 @@ void gg_macos_selection_drag_end(double target_x, double target_y, bool dragging
     CGEventRef upEv =
         CGEventCreateMouseEvent(gg_get_event_source(), kCGEventLeftMouseUp, tgt, kCGMouseButtonLeft);
     if (upEv != NULL) {
+        CGEventSetIntegerValueField(upEv, kCGEventSourceUserData, GG_PASS_USER_DATA);
         CGEventSetIntegerValueField(upEv, kCGMouseEventClickState, 1);
         CGEventPost(kCGHIDEventTap, upEv);
         CFRelease(upEv);

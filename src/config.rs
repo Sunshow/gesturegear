@@ -22,7 +22,7 @@ pub struct AppConfig {
     pub edge_snap: bool,
     /// 触发边缘自动吸附的距离阈值（逻辑像素，仅拖到距边缘该距离内才吸附）
     pub edge_snap_distance_px: i32,
-    /// 点击切换的形态列表（可选: "ball", "mouse", "keyboard", "agent"）
+    /// 点击切换的形态列表（可选: "ball", "mouse", "keyboard", "nine_grid", "agent"）
     pub modes: Vec<ModeId>,
     /// 启动时自动恢复上次打开的面板形态（由 state.toml 中的 last_mode 记忆）
     pub restore_last_mode: bool,
@@ -39,14 +39,63 @@ pub struct AppConfig {
     pub trackpad: TrackpadConfig,
     /// 悬浮 87 键虚拟键盘配置
     pub keyboard: KeyboardConfig,
+    /// 手机式九宫格输入法（T9）配置
+    pub nine_grid: NineGridConfig,
     /// 无传统按键、全区域可自定义的 AI Agent 键盘配置
     pub agent: AgentConfig,
     /// 环形轮盘菜单配置
     pub radial: RadialConfig,
     /// 智能情境感应浮球与灵动胶囊栏配置（macOS 首期支持）
     pub smart_context: SmartContextConfig,
+    /// 手机式屏幕边缘手势（底部小白条上拉多任务/悬停/横滑 + 左右侧滑水滴返回）
+    pub edge_gesture: EdgeGestureConfig,
     /// 主题配色配置
     pub theme: ThemeConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EdgeGestureConfig {
+    /// 是否启用手机式屏幕边缘手势总开关
+    pub enabled: bool,
+    /// 是否启用底部边缘手势（上拉多任务 / 上拉悬停 / 底部横滑切桌面）
+    pub bottom_enabled: bool,
+    /// 是否在屏幕底边常驻显示 iOS 风格半透明视觉小白条（关闭时仅在滑动过程中浮现反馈）
+    pub show_home_bar: bool,
+    /// 是否启用左右屏幕边缘向内侧滑手势（弹性流体水滴箭头）
+    pub side_enabled: bool,
+    /// 是否仅响应触屏与手写笔事件（false = 触屏与鼠标拖拽均可触发，普通短按自动无损回放点击）
+    pub touch_only: bool,
+    /// 全屏应用防误触：开启后在全屏窗口下首次底部上拉仅唤醒高亮小白条，2.2 秒内二次上拉才触发动作
+    pub fullscreen_double_swipe: bool,
+    /// 生效显示器范围："all"（全部屏幕）| "external"（仅外接触控副屏，单屏时自动回退主屏）| "primary"（仅主屏幕）
+    pub display_scope: String,
+    /// 底部快滑上拉动作："mission_control"（调度中心多窗口）| "app_expose"（当前应用多窗）| "show_desktop"（显示桌面）
+    pub swipe_up_action: String,
+    /// 底部上拉并停顿（~235ms）动作："app_expose"（应用多窗）| "quick_ring"（原地呼出快捷圆环）| "toggle_panels"（开关上次面板）| "show_desktop"（显示桌面）
+    pub swipe_up_hold_action: String,
+    /// 底部小白条左右横滑动作："switch_space"（切换左右桌面 Space）| "switch_app"（⌘+Tab 切回上个应用）| "none"（关闭）
+    pub bottom_horiz_action: String,
+    /// 左右边缘内滑分工："back_forward"（左滑返回 ⌘[ · 右滑前进 ⌘]）| "both_back"（左右双边皆返回 ⌘[）| "back_ring"（左滑返回 · 右滑呼出快捷圆环）
+    pub side_mode: String,
+}
+
+impl Default for EdgeGestureConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bottom_enabled: true,
+            show_home_bar: true,
+            side_enabled: true,
+            touch_only: false,
+            fullscreen_double_swipe: false,
+            display_scope: "all".into(),
+            swipe_up_action: "mission_control".into(),
+            swipe_up_hold_action: "app_expose".into(),
+            bottom_horiz_action: "switch_space".into(),
+            side_mode: "back_forward".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,6 +349,33 @@ fn is_false(b: &bool) -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct NineGridConfig {
+    /// 九宫格输入法默认缩放倍率 (0.62 ~ 1.85)
+    pub scale: f32,
+    /// 点击顶栏 [-]/[+] 时的单步缩放变化量
+    pub scale_step: f32,
+    /// 长按退格键首次触发连发的延迟毫秒数
+    pub repeat_delay_ms: u64,
+    /// 退格连发触发间隔毫秒数
+    pub repeat_interval_ms: u64,
+    /// 初始子模式: "zh" (默认中文 T9) | "en" (英文 T9) | "123"
+    pub default_sub_mode: String,
+}
+
+impl Default for NineGridConfig {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            scale_step: 0.12,
+            repeat_delay_ms: 380,
+            repeat_interval_ms: 52,
+            default_sub_mode: "zh".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct KeyboardConfig {
     /// 虚拟键盘默认缩放倍率 (0.55 ~ 1.90)
     pub scale: f32,
@@ -441,6 +517,8 @@ pub struct SavedLayoutGeometry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyboard: Option<PanelPlacement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nine_grid: Option<PanelPlacement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<PanelPlacement>,
 }
 
@@ -449,6 +527,7 @@ impl SavedLayoutGeometry {
         match mode {
             ModeId::Mouse => self.trackpad,
             ModeId::Keyboard => self.keyboard,
+            ModeId::NineGrid => self.nine_grid,
             ModeId::Agent => self.agent,
             ModeId::Ball => None,
         }
@@ -458,6 +537,7 @@ impl SavedLayoutGeometry {
         match mode {
             ModeId::Mouse => self.trackpad = Some(placement),
             ModeId::Keyboard => self.keyboard = Some(placement),
+            ModeId::NineGrid => self.nine_grid = Some(placement),
             ModeId::Agent => self.agent = Some(placement),
             ModeId::Ball => {}
         }
@@ -476,6 +556,9 @@ pub struct PersistentState {
     pub keyboard_x: Option<i32>,
     pub keyboard_y: Option<i32>,
     pub keyboard_scale: Option<f32>,
+    pub nine_grid_x: Option<i32>,
+    pub nine_grid_y: Option<i32>,
+    pub nine_grid_scale: Option<f32>,
     pub agent_x: Option<i32>,
     pub agent_y: Option<i32>,
     pub agent_scale: Option<f32>,
@@ -510,6 +593,7 @@ impl Default for AppConfig {
             modes: vec![
                 ModeId::Ball,
                 ModeId::Mouse,
+                ModeId::NineGrid,
                 ModeId::Keyboard,
                 ModeId::Agent,
             ],
@@ -519,9 +603,11 @@ impl Default for AppConfig {
             default_keyboard: "agent".into(),
             trackpad: TrackpadConfig::default(),
             keyboard: KeyboardConfig::default(),
+            nine_grid: NineGridConfig::default(),
             agent: AgentConfig::default(),
             radial: RadialConfig::default(),
             smart_context: SmartContextConfig::default(),
+            edge_gesture: EdgeGestureConfig::default(),
             theme: ThemeConfig::default(),
         }
     }
@@ -1053,9 +1139,9 @@ impl AppConfig {
 
     pub fn load_or_create(custom: Option<&str>) -> Self {
         const CONFIG_HEADER: &str = "# GestureGear 配置文件\n\
-            # modes 可选: \"ball\", \"mouse\", \"keyboard\", \"agent\"\n\
+            # modes 可选: \"ball\", \"mouse\", \"nine_grid\", \"keyboard\", \"agent\"\n\
             # 单击模式 ball_tap_mode 可选: \"ring\"(默认:展开快捷圆环,双击开关面板), \"last\"(单击开关上次面板), \"cycle\"(循环切换面板)\n\
-            # 动作支持: submit:<文本>(注入并回车), draft:<文本>(仅注入不回车), voice(语音输入), seq:<动作1>;<动作2>, layouts(二级布局菜单), layout:<mouse|keyboard|agent|agent+keyboard|all>, mission_control(系统调度中心多窗口), settings(统一设置), copy, paste, cut, select_all, right_click, middle_click, undo, redo, save, find, new_tab, close_tab, close_window, key:CTRL+C, exec:命令\n\n";
+            # 动作支持: submit:<文本>(注入并回车), draft:<文本>(仅注入不回车), voice(语音输入), seq:<动作1>;<动作2>, layouts(二级布局菜单), layout:<mouse|nine_grid|keyboard|agent|agent+nine_grid|agent+keyboard|all>, mission_control(系统调度中心多窗口), settings(统一设置), copy, paste, cut, select_all, right_click, middle_click, undo, redo, save, find, new_tab, close_tab, close_window, key:CTRL+C, exec:命令\n\n";
 
         let path = Self::config_path(custom);
         if path.exists() {
@@ -1073,6 +1159,10 @@ impl AppConfig {
                             if !cfg.modes.contains(&ModeId::Agent) {
                                 cfg.modes.push(ModeId::Agent);
                             }
+                            migrated = true;
+                        }
+                        if !raw.contains("nine_grid") && !cfg.modes.contains(&ModeId::NineGrid) {
+                            cfg.modes.push(ModeId::NineGrid);
                             migrated = true;
                         }
                         // 旧版默认 ball_tap_mode = "last" 平滑升级一次为 "ring"（纯净单球 + 单击展开快捷圆环 + 双击开关面板；用户可在设置中心随时切回 "last"）
@@ -1378,6 +1468,21 @@ impl PersistentState {
                             x,
                             y,
                             scale: self.keyboard_scale.unwrap_or(1.0),
+                        }),
+                        ..SavedLayoutGeometry::default()
+                    },
+                );
+            }
+        }
+        if !self.layouts.contains_key("nine_grid") {
+            if let (Some(x), Some(y)) = (self.nine_grid_x, self.nine_grid_y) {
+                self.layouts.insert(
+                    "nine_grid".into(),
+                    SavedLayoutGeometry {
+                        nine_grid: Some(PanelPlacement {
+                            x,
+                            y,
+                            scale: self.nine_grid_scale.unwrap_or(1.0),
                         }),
                         ..SavedLayoutGeometry::default()
                     },

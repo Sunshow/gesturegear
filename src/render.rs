@@ -17,8 +17,8 @@ use crate::config_ui::{
     VOICE_KEY_PRESETS,
 };
 use crate::config::{
-    ContextActionItemConfig, RadialItemConfig, ResolvedPalette, RgbaColor, ShortcutItemConfig,
-    SmartContextConfig, TrackpadConfig,
+    ContextActionItemConfig, EdgeGestureConfig, RadialItemConfig, ResolvedPalette, RgbaColor,
+    ShortcutItemConfig, SmartContextConfig, TrackpadConfig,
 };
 use crate::context::{
     is_builtin_scene_enabled, library_candidates_for_app_scene,
@@ -1269,6 +1269,26 @@ pub fn draw_ball(
                     );
                 }
             }
+            ModeId::NineGrid => {
+                let step = r * 0.44;
+                let dot_r = (2.4 * scale).max(1.6);
+                let dot_col = palette.accent.scale_alpha(opacity);
+                for gr in -1..=1 {
+                    for gc in -1..=1 {
+                        fill_circle(
+                            pixmap,
+                            cx + (gc as f32) * step,
+                            cy + (gr as f32) * step,
+                            dot_r,
+                            if gr == 0 && gc == 0 {
+                                palette.fg.scale_alpha(opacity)
+                            } else {
+                                dot_col
+                            },
+                        );
+                    }
+                }
+            }
             ModeId::Agent => {
                 draw_sparkle_star(
                     pixmap,
@@ -1944,6 +1964,8 @@ pub struct TrackpadZones {
     pub zoom_reset_btn: (f64, f64, f64, f64),
     pub zoom_in_btn: (f64, f64, f64, f64),
     pub switch_keyboard_btn: Option<(f64, f64, f64, f64)>,
+    pub switch_nine_grid_btn: Option<(f64, f64, f64, f64)>,
+    pub nine_grid_active: bool,
     pub switch_agent_btn: Option<(f64, f64, f64, f64)>,
     pub settings_btn: (f64, f64, f64, f64),
     pub resize_handle: (f64, f64, f64, f64),
@@ -1962,6 +1984,7 @@ pub enum TrackpadHit {
     ZoomResetBtn,
     ZoomInBtn,
     SwitchKeyboardBtn,
+    SwitchNineGridBtn,
     SwitchAgentBtn,
     SettingsBtn,
     ResizeHandle,
@@ -1983,6 +2006,24 @@ impl TrackpadZones {
         cfg: &TrackpadConfig,
         scale: f32,
         show_keyboard_switch: bool,
+        show_agent_switch: bool,
+    ) -> Self {
+        Self::compute_all_switches(
+            cfg,
+            scale,
+            show_keyboard_switch,
+            false,
+            false,
+            show_agent_switch,
+        )
+    }
+
+    pub fn compute_all_switches(
+        cfg: &TrackpadConfig,
+        scale: f32,
+        show_keyboard_switch: bool,
+        show_nine_grid_switch: bool,
+        nine_grid_active: bool,
         show_agent_switch: bool,
     ) -> Self {
         let s = scale.clamp(TRACKPAD_MIN_SCALE, TRACKPAD_MAX_SCALE) as f64;
@@ -2037,9 +2078,22 @@ impl TrackpadZones {
         } else {
             None
         };
+        let switch_nine_grid_btn = if show_nine_grid_switch {
+            let tw = (44.0 * s).max(25.0);
+            let gap_m = if switch_keyboard_btn.is_some() { 1.0 } else { 1.3 };
+            let tx = anchor_x - hb_gap * gap_m - tw;
+            anchor_x = tx;
+            Some((tx, hb_y, tw, hb_h))
+        } else {
+            None
+        };
         let switch_agent_btn = if show_agent_switch {
             let aw = (43.0 * s).max(25.0);
-            let gap_mult = if switch_keyboard_btn.is_some() { 1.0 } else { 1.3 };
+            let gap_mult = if switch_keyboard_btn.is_some() || switch_nine_grid_btn.is_some() {
+                1.0
+            } else {
+                1.3
+            };
             let ax = anchor_x - hb_gap * gap_mult - aw;
             anchor_x = ax;
             Some((ax, hb_y, aw, hb_h))
@@ -2064,6 +2118,8 @@ impl TrackpadZones {
             zoom_reset_btn,
             zoom_in_btn,
             switch_keyboard_btn,
+            switch_nine_grid_btn,
+            nine_grid_active,
             switch_agent_btn,
             settings_btn,
             resize_handle,
@@ -2126,6 +2182,11 @@ impl TrackpadZones {
         if let Some(r) = self.switch_keyboard_btn {
             if point_in_rect(lx, ly, r) {
                 return TrackpadHit::SwitchKeyboardBtn;
+            }
+        }
+        if let Some(r) = self.switch_nine_grid_btn {
+            if point_in_rect(lx, ly, r) {
+                return TrackpadHit::SwitchNineGridBtn;
             }
         }
         if let Some(r) = self.switch_agent_btn {
@@ -2273,6 +2334,19 @@ pub fn draw_trackpad(
             "Agent",
             10.4 * hs * out_scale,
             agent_active,
+            palette,
+            font,
+        );
+    }
+    if let Some(r) = zones.switch_nine_grid_btn {
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs * out_scale,
+            r,
+            "九宫格",
+            10.2 * hs * out_scale,
+            zones.nine_grid_active,
             palette,
             font,
         );
@@ -2603,6 +2677,7 @@ pub fn draw_keyboard(
 
     let right_controls_x = layout
         .settings_btn
+        .or(layout.switch_nine_grid_btn)
         .or(layout.switch_agent_btn)
         .or(layout.switch_mouse_btn)
         .unwrap_or(layout.zoom_out_btn)
@@ -2621,6 +2696,19 @@ pub fn draw_keyboard(
         title_col,
     );
 
+    if let Some(t9_rect) = layout.switch_nine_grid_btn {
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs,
+            t9_rect,
+            "九宫格",
+            11.0 * hs,
+            layout.nine_grid_active,
+            palette,
+            font,
+        );
+    }
     if let Some(ag_rect) = layout.switch_agent_btn {
         draw_header_chip(
             pixmap,
@@ -3106,6 +3194,19 @@ pub fn draw_agent_pad(
         }
     }
 
+    if let Some(t9_rect) = layout.switch_nine_grid_btn {
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs,
+            t9_rect,
+            "九宫格",
+            11.0 * hs,
+            layout.nine_grid_active,
+            palette,
+            font,
+        );
+    }
     if let Some(kb_rect) = layout.switch_keyboard_btn {
         draw_header_chip(
             pixmap,
@@ -4325,7 +4426,7 @@ fn draw_style_chip(
 
 pub const SETTINGS_BASE_W: f64 = 768.0;
 pub const SETTINGS_BASE_H: f64 = 540.0;
-pub const SETTINGS_NAV_VISIBLE_ROWS: usize = 9;
+pub const SETTINGS_NAV_VISIBLE_ROWS: usize = 8;
 pub const SETTINGS_ACTIVE_VISIBLE_ROWS: usize = 7;
 pub const SETTINGS_LIB_VISIBLE_ROWS: usize = 7;
 pub const SETTINGS_NOTES_VISIBLE_ROWS: usize = 8;
@@ -4353,6 +4454,7 @@ pub const SETTINGS_ITEM_STYLES: [(&str, &str); 6] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsNavTarget {
     General,
+    EdgeGestures,
     Updates,
     BuiltinScene(usize),
     AppScene(usize),
@@ -4386,6 +4488,8 @@ pub struct SettingsCenterViewState {
     pub voice_mode_tap: bool,
     pub capturing_voice_key: bool,
     pub ball_hidden: bool,
+    pub nine_grid_open: bool,
+    pub edge_cfg: EdgeGestureConfig,
 }
 
 impl Default for SettingsCenterViewState {
@@ -4407,6 +4511,8 @@ impl Default for SettingsCenterViewState {
             voice_mode_tap: false,
             capturing_voice_key: false,
             ball_hidden: false,
+            nine_grid_open: false,
+            edge_cfg: EdgeGestureConfig::default(),
         }
     }
 }
@@ -4446,7 +4552,9 @@ impl SettingsCenterViewState {
 
     pub fn ensure_nav_visible(&mut self, cfg: &SmartContextConfig) {
         let idx = match self.nav {
-            SettingsNavTarget::General | SettingsNavTarget::Updates => return,
+            SettingsNavTarget::General
+            | SettingsNavTarget::EdgeGestures
+            | SettingsNavTarget::Updates => return,
             SettingsNavTarget::BuiltinScene(i) => i.min(ALL_CONTEXT_SCENES.len() - 1),
             SettingsNavTarget::AppScene(i) => ALL_CONTEXT_SCENES.len() + i,
         };
@@ -4479,7 +4587,9 @@ pub fn settings_active_items_for_nav(
     nav: SettingsNavTarget,
 ) -> Vec<ContextActionItemConfig> {
     match nav {
-        SettingsNavTarget::General | SettingsNavTarget::Updates => Vec::new(),
+        SettingsNavTarget::General
+        | SettingsNavTarget::EdgeGestures
+        | SettingsNavTarget::Updates => Vec::new(),
         SettingsNavTarget::BuiltinScene(idx) => {
             let sc = ALL_CONTEXT_SCENES[idx.min(ALL_CONTEXT_SCENES.len() - 1)];
             resolved_builtin_scene_items(cfg, sc)
@@ -4494,7 +4604,9 @@ pub fn settings_active_items_for_nav(
 
 pub fn settings_library_for_nav(nav: SettingsNavTarget) -> Vec<ActionCandidate> {
     match nav {
-        SettingsNavTarget::General | SettingsNavTarget::Updates => Vec::new(),
+        SettingsNavTarget::General
+        | SettingsNavTarget::EdgeGestures
+        | SettingsNavTarget::Updates => Vec::new(),
         SettingsNavTarget::BuiltinScene(idx) => {
             let sc = ALL_CONTEXT_SCENES[idx.min(ALL_CONTEXT_SCENES.len() - 1)];
             library_candidates_for_builtin_scene(sc)
@@ -4523,6 +4635,7 @@ pub enum SettingsHit {
     AddAppScene,
     // 通用与面板设置页
     ToggleMousePanel,
+    ToggleNineGridPanel,
     ToggleKeyboardPanel,
     ToggleAgentPanel,
     RetileLayout,
@@ -4545,6 +4658,32 @@ pub enum SettingsHit {
     ToggleHideBall,
     ResetAllPositions,
     QuitApp,
+    // 手机边缘手势设置页
+    EdgeToggleEnabled,
+    EdgeShowBarAlways,
+    EdgeShowBarSwipeOnly,
+    EdgeToggleBottom,
+    EdgeUpMissionControl,
+    EdgeUpAppExpose,
+    EdgeUpShowDesktop,
+    EdgeHoldAppExpose,
+    EdgeHoldQuickRing,
+    EdgeHoldTogglePanels,
+    EdgeHoldShowDesktop,
+    EdgeHorizSpace,
+    EdgeHorizApp,
+    EdgeHorizOff,
+    EdgeToggleSide,
+    EdgeSideBackForward,
+    EdgeSideBothBack,
+    EdgeSideBackRing,
+    EdgeScopeAll,
+    EdgeScopeExternal,
+    EdgeScopePrimary,
+    EdgeInputAll,
+    EdgeInputTouchOnly,
+    EdgeFsSingle,
+    EdgeFsDouble,
     // 版本与自动更新页
     AutoUpdateOn,
     AutoUpdateOff,
@@ -4591,6 +4730,7 @@ pub struct SettingsUiLayout {
     // 左侧导航几何
     pub sidebar_rect: (f64, f64, f64, f64),
     pub nav_general_btn: (f64, f64, f64, f64),
+    pub nav_edge_btn: (f64, f64, f64, f64),
     pub nav_updates_btn: (f64, f64, f64, f64),
     pub nav_section_y: f64,
     pub nav_scroll_prev: (f64, f64, f64, f64),
@@ -4603,6 +4743,7 @@ pub struct SettingsUiLayout {
     pub detail_col_x: f64,
     // 通用与面板设置控件（General 视图）
     pub toggle_mouse: (f64, f64, f64, f64),
+    pub toggle_nine_grid: (f64, f64, f64, f64),
     pub toggle_kb: (f64, f64, f64, f64),
     pub toggle_agent: (f64, f64, f64, f64),
     pub retile_btn: (f64, f64, f64, f64),
@@ -4629,6 +4770,32 @@ pub struct SettingsUiLayout {
     pub gen_label_w: f64,
     pub gen_rows_y: [f64; 8],
     pub gen_note_y: f64,
+    // 手机边缘手势设置页几何（EdgeGestures 视图）
+    pub edge_toggle_btn: (f64, f64, f64, f64),
+    pub edge_bar_always_btn: (f64, f64, f64, f64),
+    pub edge_bar_swipe_btn: (f64, f64, f64, f64),
+    pub edge_bottom_toggle_btn: (f64, f64, f64, f64),
+    pub edge_up_mc_btn: (f64, f64, f64, f64),
+    pub edge_up_expose_btn: (f64, f64, f64, f64),
+    pub edge_up_desktop_btn: (f64, f64, f64, f64),
+    pub edge_hold_expose_btn: (f64, f64, f64, f64),
+    pub edge_hold_ring_btn: (f64, f64, f64, f64),
+    pub edge_hold_panels_btn: (f64, f64, f64, f64),
+    pub edge_hold_desktop_btn: (f64, f64, f64, f64),
+    pub edge_horiz_space_btn: (f64, f64, f64, f64),
+    pub edge_horiz_app_btn: (f64, f64, f64, f64),
+    pub edge_horiz_off_btn: (f64, f64, f64, f64),
+    pub edge_side_toggle_btn: (f64, f64, f64, f64),
+    pub edge_side_bf_btn: (f64, f64, f64, f64),
+    pub edge_side_bb_btn: (f64, f64, f64, f64),
+    pub edge_side_br_btn: (f64, f64, f64, f64),
+    pub edge_scope_all_btn: (f64, f64, f64, f64),
+    pub edge_scope_ext_btn: (f64, f64, f64, f64),
+    pub edge_scope_pri_btn: (f64, f64, f64, f64),
+    pub edge_input_all_btn: (f64, f64, f64, f64),
+    pub edge_input_touch_btn: (f64, f64, f64, f64),
+    pub edge_fs_single_btn: (f64, f64, f64, f64),
+    pub edge_fs_double_btn: (f64, f64, f64, f64),
     // 版本与自动更新页几何（Updates 视图）
     pub upd_auto_row_y: f64,
     pub upd_auto_on: (f64, f64, f64, f64),
@@ -4704,16 +4871,22 @@ impl SettingsUiLayout {
         let sb_inner_x = pad + (6.0 * s).max(3.5);
         let sb_inner_w = (sidebar_w - (12.0 * s).max(7.0)).max(80.0);
 
-        let nav_btn_h = (31.0 * s).max(19.0);
+        let nav_btn_h = (30.0 * s).max(19.0);
         let nav_general_btn = (
             sb_inner_x,
             body_y + (6.0 * s).max(3.5),
             sb_inner_w,
             nav_btn_h,
         );
+        let nav_edge_btn = (
+            sb_inner_x,
+            nav_general_btn.1 + nav_general_btn.3 + (4.0 * s).max(2.2),
+            sb_inner_w,
+            nav_btn_h,
+        );
         let nav_updates_btn = (
             sb_inner_x,
-            nav_general_btn.1 + nav_general_btn.3 + (4.5 * s).max(2.5),
+            nav_edge_btn.1 + nav_edge_btn.3 + (4.0 * s).max(2.2),
             sb_inner_w,
             nav_btn_h,
         );
@@ -4782,14 +4955,21 @@ impl SettingsUiLayout {
         }
         let gen_right = right_edge - (10.0 * s).max(5.0);
 
-        let w_retile = (54.0 * s).max(32.0);
-        let w_agent = (62.0 * s).max(36.0);
-        let w_kb = (56.0 * s).max(32.0);
-        let w_mouse = (62.0 * s).max(36.0);
+        let w_retile = (50.0 * s).max(30.0);
+        let w_agent = (56.0 * s).max(34.0);
+        let w_kb = (50.0 * s).max(30.0);
+        let w_t9 = (56.0 * s).max(34.0);
+        let w_mouse = (56.0 * s).max(34.0);
         let retile_btn = (gen_right - w_retile, gen_rows_y[0], w_retile, gen_btn_h);
         let toggle_agent = (retile_btn.0 - gap - w_agent, gen_rows_y[0], w_agent, gen_btn_h);
         let toggle_kb = (toggle_agent.0 - gap - w_kb, gen_rows_y[0], w_kb, gen_btn_h);
-        let toggle_mouse = (toggle_kb.0 - gap - w_mouse, gen_rows_y[0], w_mouse, gen_btn_h);
+        let toggle_nine_grid = (toggle_kb.0 - gap - w_t9, gen_rows_y[0], w_t9, gen_btn_h);
+        let toggle_mouse = (
+            toggle_nine_grid.0 - gap - w_mouse,
+            gen_rows_y[0],
+            w_mouse,
+            gen_btn_h,
+        );
 
         let w72 = (74.0 * s).max(42.0);
         let restore_off = (gen_right - w72, gen_rows_y[1], w72, gen_btn_h);
@@ -4859,6 +5039,130 @@ impl SettingsUiLayout {
         let hide_ball_btn = (reset_pos_btn.0 - gap - w92, gen_rows_y[7], w92, gen_btn_h);
 
         let gen_label_x = right_pane_x + (12.0 * s).max(6.0);
+        let ew58 = (58.0 * s).max(34.0);
+        let ew60 = (60.0 * s).max(36.0);
+        let ew62 = (62.0 * s).max(37.0);
+        let ew76 = (76.0 * s).max(45.0);
+        let ew112 = (112.0 * s).max(66.0);
+
+        let edge_bar_swipe_btn = (gen_right - ew76, gen_rows_y[0], ew76, gen_btn_h);
+        let edge_bar_always_btn = (
+            edge_bar_swipe_btn.0 - gap - ew76,
+            gen_rows_y[0],
+            ew76,
+            gen_btn_h,
+        );
+        let edge_toggle_btn = (
+            edge_bar_always_btn.0 - gap - ew76,
+            gen_rows_y[0],
+            ew76,
+            gen_btn_h,
+        );
+
+        let edge_up_desktop_btn = (gen_right - ew62, gen_rows_y[1], ew62, gen_btn_h);
+        let edge_up_expose_btn = (
+            edge_up_desktop_btn.0 - gap - ew62,
+            gen_rows_y[1],
+            ew62,
+            gen_btn_h,
+        );
+        let edge_up_mc_btn = (
+            edge_up_expose_btn.0 - gap - ew62,
+            gen_rows_y[1],
+            ew62,
+            gen_btn_h,
+        );
+        let edge_bottom_toggle_btn = (
+            edge_up_mc_btn.0 - gap - ew58,
+            gen_rows_y[1],
+            ew58,
+            gen_btn_h,
+        );
+
+        let edge_hold_desktop_btn = (gen_right - ew60, gen_rows_y[2], ew60, gen_btn_h);
+        let edge_hold_panels_btn = (
+            edge_hold_desktop_btn.0 - gap - ew60,
+            gen_rows_y[2],
+            ew60,
+            gen_btn_h,
+        );
+        let edge_hold_ring_btn = (
+            edge_hold_panels_btn.0 - gap - ew60,
+            gen_rows_y[2],
+            ew60,
+            gen_btn_h,
+        );
+        let edge_hold_expose_btn = (
+            edge_hold_ring_btn.0 - gap - ew60,
+            gen_rows_y[2],
+            ew60,
+            gen_btn_h,
+        );
+
+        let edge_horiz_off_btn = (gen_right - ew76, gen_rows_y[3], ew76, gen_btn_h);
+        let edge_horiz_app_btn = (
+            edge_horiz_off_btn.0 - gap - ew76,
+            gen_rows_y[3],
+            ew76,
+            gen_btn_h,
+        );
+        let edge_horiz_space_btn = (
+            edge_horiz_app_btn.0 - gap - ew76,
+            gen_rows_y[3],
+            ew76,
+            gen_btn_h,
+        );
+
+        let edge_side_br_btn = (gen_right - ew62, gen_rows_y[4], ew62, gen_btn_h);
+        let edge_side_bb_btn = (
+            edge_side_br_btn.0 - gap - ew62,
+            gen_rows_y[4],
+            ew62,
+            gen_btn_h,
+        );
+        let edge_side_bf_btn = (
+            edge_side_bb_btn.0 - gap - ew62,
+            gen_rows_y[4],
+            ew62,
+            gen_btn_h,
+        );
+        let edge_side_toggle_btn = (
+            edge_side_bf_btn.0 - gap - ew58,
+            gen_rows_y[4],
+            ew58,
+            gen_btn_h,
+        );
+
+        let edge_scope_pri_btn = (gen_right - ew76, gen_rows_y[5], ew76, gen_btn_h);
+        let edge_scope_ext_btn = (
+            edge_scope_pri_btn.0 - gap - ew76,
+            gen_rows_y[5],
+            ew76,
+            gen_btn_h,
+        );
+        let edge_scope_all_btn = (
+            edge_scope_ext_btn.0 - gap - ew76,
+            gen_rows_y[5],
+            ew76,
+            gen_btn_h,
+        );
+
+        let edge_input_touch_btn = (gen_right - ew112, gen_rows_y[6], ew112, gen_btn_h);
+        let edge_input_all_btn = (
+            edge_input_touch_btn.0 - gap_std - ew112,
+            gen_rows_y[6],
+            ew112,
+            gen_btn_h,
+        );
+
+        let edge_fs_double_btn = (gen_right - ew112, gen_rows_y[7], ew112, gen_btn_h);
+        let edge_fs_single_btn = (
+            edge_fs_double_btn.0 - gap_std - ew112,
+            gen_rows_y[7],
+            ew112,
+            gen_btn_h,
+        );
+
         let min_ctrl_x = toggle_mouse
             .0
             .min(restore_on.0)
@@ -4867,7 +5171,9 @@ impl SettingsUiLayout {
             .min(ctx_scale_out.0)
             .min(voice_mode_hold_btn.0)
             .min(agent_config_btn.0)
-            .min(hide_ball_btn.0);
+            .min(hide_ball_btn.0)
+            .min(edge_bottom_toggle_btn.0)
+            .min(edge_hold_expose_btn.0);
         let gen_label_w = (min_ctrl_x - gen_label_x - (10.0 * s)).max(60.0);
         let gen_note_y = body_y + body_h - (12.0 * s).max(7.0);
 
@@ -5148,6 +5454,7 @@ impl SettingsUiLayout {
             close_btn,
             sidebar_rect,
             nav_general_btn,
+            nav_edge_btn,
             nav_updates_btn,
             nav_section_y,
             nav_scroll_prev,
@@ -5158,6 +5465,7 @@ impl SettingsUiLayout {
             right_pane_w,
             detail_col_x,
             toggle_mouse,
+            toggle_nine_grid,
             toggle_kb,
             toggle_agent,
             retile_btn,
@@ -5184,6 +5492,31 @@ impl SettingsUiLayout {
             gen_label_w,
             gen_rows_y,
             gen_note_y,
+            edge_toggle_btn,
+            edge_bar_always_btn,
+            edge_bar_swipe_btn,
+            edge_bottom_toggle_btn,
+            edge_up_mc_btn,
+            edge_up_expose_btn,
+            edge_up_desktop_btn,
+            edge_hold_expose_btn,
+            edge_hold_ring_btn,
+            edge_hold_panels_btn,
+            edge_hold_desktop_btn,
+            edge_horiz_space_btn,
+            edge_horiz_app_btn,
+            edge_horiz_off_btn,
+            edge_side_toggle_btn,
+            edge_side_bf_btn,
+            edge_side_bb_btn,
+            edge_side_br_btn,
+            edge_scope_all_btn,
+            edge_scope_ext_btn,
+            edge_scope_pri_btn,
+            edge_input_all_btn,
+            edge_input_touch_btn,
+            edge_fs_single_btn,
+            edge_fs_double_btn,
             upd_auto_row_y,
             upd_auto_on,
             upd_auto_off,
@@ -5241,6 +5574,9 @@ impl SettingsUiLayout {
         if point_in_rect(lx, ly, self.nav_general_btn) {
             return SettingsHit::SelectNav(SettingsNavTarget::General);
         }
+        if point_in_rect(lx, ly, self.nav_edge_btn) {
+            return SettingsHit::SelectNav(SettingsNavTarget::EdgeGestures);
+        }
         if point_in_rect(lx, ly, self.nav_updates_btn) {
             return SettingsHit::SelectNav(SettingsNavTarget::Updates);
         }
@@ -5264,6 +5600,9 @@ impl SettingsUiLayout {
             SettingsNavTarget::General => {
                 if point_in_rect(lx, ly, self.toggle_mouse) {
                     return SettingsHit::ToggleMousePanel;
+                }
+                if point_in_rect(lx, ly, self.toggle_nine_grid) {
+                    return SettingsHit::ToggleNineGridPanel;
                 }
                 if point_in_rect(lx, ly, self.toggle_kb) {
                     return SettingsHit::ToggleKeyboardPanel;
@@ -5330,6 +5669,83 @@ impl SettingsUiLayout {
                 }
                 if point_in_rect(lx, ly, self.quit_btn) {
                     return SettingsHit::QuitApp;
+                }
+            }
+            SettingsNavTarget::EdgeGestures => {
+                if point_in_rect(lx, ly, self.edge_toggle_btn) {
+                    return SettingsHit::EdgeToggleEnabled;
+                }
+                if point_in_rect(lx, ly, self.edge_bar_always_btn) {
+                    return SettingsHit::EdgeShowBarAlways;
+                }
+                if point_in_rect(lx, ly, self.edge_bar_swipe_btn) {
+                    return SettingsHit::EdgeShowBarSwipeOnly;
+                }
+                if point_in_rect(lx, ly, self.edge_bottom_toggle_btn) {
+                    return SettingsHit::EdgeToggleBottom;
+                }
+                if point_in_rect(lx, ly, self.edge_up_mc_btn) {
+                    return SettingsHit::EdgeUpMissionControl;
+                }
+                if point_in_rect(lx, ly, self.edge_up_expose_btn) {
+                    return SettingsHit::EdgeUpAppExpose;
+                }
+                if point_in_rect(lx, ly, self.edge_up_desktop_btn) {
+                    return SettingsHit::EdgeUpShowDesktop;
+                }
+                if point_in_rect(lx, ly, self.edge_hold_expose_btn) {
+                    return SettingsHit::EdgeHoldAppExpose;
+                }
+                if point_in_rect(lx, ly, self.edge_hold_ring_btn) {
+                    return SettingsHit::EdgeHoldQuickRing;
+                }
+                if point_in_rect(lx, ly, self.edge_hold_panels_btn) {
+                    return SettingsHit::EdgeHoldTogglePanels;
+                }
+                if point_in_rect(lx, ly, self.edge_hold_desktop_btn) {
+                    return SettingsHit::EdgeHoldShowDesktop;
+                }
+                if point_in_rect(lx, ly, self.edge_horiz_space_btn) {
+                    return SettingsHit::EdgeHorizSpace;
+                }
+                if point_in_rect(lx, ly, self.edge_horiz_app_btn) {
+                    return SettingsHit::EdgeHorizApp;
+                }
+                if point_in_rect(lx, ly, self.edge_horiz_off_btn) {
+                    return SettingsHit::EdgeHorizOff;
+                }
+                if point_in_rect(lx, ly, self.edge_side_toggle_btn) {
+                    return SettingsHit::EdgeToggleSide;
+                }
+                if point_in_rect(lx, ly, self.edge_side_bf_btn) {
+                    return SettingsHit::EdgeSideBackForward;
+                }
+                if point_in_rect(lx, ly, self.edge_side_bb_btn) {
+                    return SettingsHit::EdgeSideBothBack;
+                }
+                if point_in_rect(lx, ly, self.edge_side_br_btn) {
+                    return SettingsHit::EdgeSideBackRing;
+                }
+                if point_in_rect(lx, ly, self.edge_scope_all_btn) {
+                    return SettingsHit::EdgeScopeAll;
+                }
+                if point_in_rect(lx, ly, self.edge_scope_ext_btn) {
+                    return SettingsHit::EdgeScopeExternal;
+                }
+                if point_in_rect(lx, ly, self.edge_scope_pri_btn) {
+                    return SettingsHit::EdgeScopePrimary;
+                }
+                if point_in_rect(lx, ly, self.edge_input_all_btn) {
+                    return SettingsHit::EdgeInputAll;
+                }
+                if point_in_rect(lx, ly, self.edge_input_touch_btn) {
+                    return SettingsHit::EdgeInputTouchOnly;
+                }
+                if point_in_rect(lx, ly, self.edge_fs_single_btn) {
+                    return SettingsHit::EdgeFsSingle;
+                }
+                if point_in_rect(lx, ly, self.edge_fs_double_btn) {
+                    return SettingsHit::EdgeFsDouble;
                 }
             }
             SettingsNavTarget::Updates => {
@@ -5701,6 +6117,23 @@ pub fn draw_settings(
             font,
         );
 
+        let edge_nav_lbl = if view.edge_cfg.enabled {
+            "⇄  手机边缘手势"
+        } else {
+            "⇄  手机边缘手势 (关)"
+        };
+        draw_header_chip(
+            pixmap,
+            out_scale,
+            hs * out_scale,
+            layout.nav_edge_btn,
+            edge_nav_lbl,
+            10.5 * hs * out_scale,
+            view.nav == SettingsNavTarget::EdgeGestures,
+            palette,
+            font,
+        );
+
         let upd_nav_label = match update_status.state {
             UpdateState::Available if !update_status.latest_version.is_empty() => {
                 format!("↑  版本更新 (新 v{})", update_status.latest_version)
@@ -5825,7 +6258,9 @@ pub fn draw_settings(
                         ("✦ 应用".to_string(), false, 0)
                     }
                 }
-                SettingsNavTarget::General | SettingsNavTarget::Updates => continue,
+                SettingsNavTarget::General
+                | SettingsNavTarget::EdgeGestures
+                | SettingsNavTarget::Updates => continue,
             };
 
             let (rx, ry, rw, rh) = scale_rect(rect, out_scale);
@@ -5930,8 +6365,19 @@ pub fn draw_settings(
                 hs * out_scale,
                 layout.toggle_mouse,
                 "触控板",
-                10.6 * hs * out_scale,
+                10.4 * hs * out_scale,
                 mouse_open,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.toggle_nine_grid,
+                "九宫格",
+                10.4 * hs * out_scale,
+                view.nine_grid_open,
                 palette,
                 font,
             );
@@ -6272,6 +6718,404 @@ pub fn draw_settings(
             font.draw_text_fitted(
                 &mut pixmap.as_mut(),
                 "← 点击左侧任意场景（或底部「+ 按 App 新增场景」）即可自定义环状扇区与快捷键命令",
+                note_cx,
+                (layout.gen_note_y as f32) * out_scale,
+                9.8 * hs * out_scale,
+                (layout.right_pane_w as f32 - 20.0 * s) * out_scale,
+                palette.accent.with_alpha(215),
+            );
+        }
+
+        SettingsNavTarget::EdgeGestures => {
+            let ec = &view.edge_cfg;
+            draw_settings_row(
+                pixmap,
+                out_scale,
+                layout,
+                layout.gen_rows_y[0],
+                "手机边缘手势总开关",
+                "底部小白条与左右边缘侧滑（短按无损穿透，不挡程序坞点击）",
+                font,
+                palette,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_toggle_btn,
+                if ec.enabled { "✓ 已开启" } else { "已关闭" },
+                10.4 * hs * out_scale,
+                ec.enabled,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_bar_always_btn,
+                "常显小白条",
+                10.0 * hs * out_scale,
+                ec.enabled && ec.show_home_bar,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_bar_swipe_btn,
+                "滑时才显",
+                10.0 * hs * out_scale,
+                ec.enabled && !ec.show_home_bar,
+                palette,
+                font,
+            );
+
+            draw_settings_row(
+                pixmap,
+                out_scale,
+                layout,
+                layout.gen_rows_y[1],
+                "底部快滑上拉 (松手)",
+                "从屏幕底边居中区域向上滑动后直接松手触发",
+                font,
+                palette,
+            );
+            let up_act = ec.swipe_up_action.trim().to_ascii_lowercase();
+            let up_expose = up_act == "app_expose";
+            let up_desktop = up_act == "show_desktop";
+            let up_mc = !up_expose && !up_desktop;
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_bottom_toggle_btn,
+                if ec.bottom_enabled { "启用" } else { "停用" },
+                10.0 * hs * out_scale,
+                ec.enabled && ec.bottom_enabled,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_up_mc_btn,
+                "调度中心",
+                10.0 * hs * out_scale,
+                ec.enabled && ec.bottom_enabled && up_mc,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_up_expose_btn,
+                "应用多窗",
+                10.0 * hs * out_scale,
+                ec.enabled && ec.bottom_enabled && up_expose,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_up_desktop_btn,
+                "显示桌面",
+                10.0 * hs * out_scale,
+                ec.enabled && ec.bottom_enabled && up_desktop,
+                palette,
+                font,
+            );
+
+            draw_settings_row(
+                pixmap,
+                out_scale,
+                layout,
+                layout.gen_rows_y[2],
+                "底部上拉悬停 (0.23s)",
+                "上滑后手指停住即可触发（隐藏悬浮球时推荐设为快捷圆环）",
+                font,
+                palette,
+            );
+            let hold_act = ec.swipe_up_hold_action.trim().to_ascii_lowercase();
+            let hold_ring = hold_act == "quick_ring";
+            let hold_panels = hold_act == "toggle_panels";
+            let hold_desktop = hold_act == "show_desktop";
+            let hold_expose = !hold_ring && !hold_panels && !hold_desktop;
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_hold_expose_btn,
+                "应用多窗",
+                10.0 * hs * out_scale,
+                ec.enabled && ec.bottom_enabled && hold_expose,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_hold_ring_btn,
+                "快捷圆环",
+                10.0 * hs * out_scale,
+                ec.enabled && ec.bottom_enabled && hold_ring,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_hold_panels_btn,
+                "开关面板",
+                10.0 * hs * out_scale,
+                ec.enabled && ec.bottom_enabled && hold_panels,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_hold_desktop_btn,
+                "显示桌面",
+                10.0 * hs * out_scale,
+                ec.enabled && ec.bottom_enabled && hold_desktop,
+                palette,
+                font,
+            );
+
+            draw_settings_row(
+                pixmap,
+                out_scale,
+                layout,
+                layout.gen_rows_y[3],
+                "底部小白条左右横滑",
+                "仿手机底栏横滑快速切换左右全屏空间或切回上一个应用",
+                font,
+                palette,
+            );
+            let hz_act = ec.bottom_horiz_action.trim().to_ascii_lowercase();
+            let hz_app = hz_act == "switch_app";
+            let hz_off = hz_act == "none" || hz_act == "off";
+            let hz_space = !hz_app && !hz_off;
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_horiz_space_btn,
+                "切换桌面",
+                10.2 * hs * out_scale,
+                ec.enabled && ec.bottom_enabled && hz_space,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_horiz_app_btn,
+                "切换应用",
+                10.2 * hs * out_scale,
+                ec.enabled && ec.bottom_enabled && hz_app,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_horiz_off_btn,
+                "关闭横滑",
+                10.2 * hs * out_scale,
+                ec.enabled && ec.bottom_enabled && hz_off,
+                palette,
+                font,
+            );
+
+            draw_settings_row(
+                pixmap,
+                out_scale,
+                layout,
+                layout.gen_rows_y[4],
+                "左右边缘水滴侧滑",
+                "屏幕左右中段向内拉出弹性箭头（浏览器/Finder/IDE 返回）",
+                font,
+                palette,
+            );
+            let sm = ec.side_mode.trim().to_ascii_lowercase();
+            let sm_bb = sm == "both_back";
+            let sm_br = sm == "back_ring";
+            let sm_bf = !sm_bb && !sm_br;
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_side_toggle_btn,
+                if ec.side_enabled { "启用" } else { "停用" },
+                10.0 * hs * out_scale,
+                ec.enabled && ec.side_enabled,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_side_bf_btn,
+                "左退右进",
+                10.0 * hs * out_scale,
+                ec.enabled && ec.side_enabled && sm_bf,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_side_bb_btn,
+                "双边返回",
+                10.0 * hs * out_scale,
+                ec.enabled && ec.side_enabled && sm_bb,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_side_br_btn,
+                "右滑圆环",
+                10.0 * hs * out_scale,
+                ec.enabled && ec.side_enabled && sm_br,
+                palette,
+                font,
+            );
+
+            draw_settings_row(
+                pixmap,
+                out_scale,
+                layout,
+                layout.gen_rows_y[5],
+                "生效显示器范围",
+                "接便携触控副屏或 Sidecar 时可选仅在外接副屏响应",
+                font,
+                palette,
+            );
+            let sc_str = ec.display_scope.trim().to_ascii_lowercase();
+            let sc_ext = sc_str == "external";
+            let sc_pri = sc_str == "primary";
+            let sc_all = !sc_ext && !sc_pri;
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_scope_all_btn,
+                "全部屏幕",
+                10.2 * hs * out_scale,
+                ec.enabled && sc_all,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_scope_ext_btn,
+                "仅外接屏",
+                10.2 * hs * out_scale,
+                ec.enabled && sc_ext,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_scope_pri_btn,
+                "仅主屏幕",
+                10.2 * hs * out_scale,
+                ec.enabled && sc_pri,
+                palette,
+                font,
+            );
+
+            draw_settings_row(
+                pixmap,
+                out_scale,
+                layout,
+                layout.gen_rows_y[6],
+                "输入设备识别过滤",
+                "默认触屏与鼠标拖拽均可体验；纯触屏办公可锁仅触屏与笔",
+                font,
+                palette,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_input_all_btn,
+                "全部指针 (触屏+鼠标)",
+                10.0 * hs * out_scale,
+                ec.enabled && !ec.touch_only,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_input_touch_btn,
+                "仅触屏与手写笔",
+                10.0 * hs * out_scale,
+                ec.enabled && ec.touch_only,
+                palette,
+                font,
+            );
+
+            draw_settings_row(
+                pixmap,
+                out_scale,
+                layout,
+                layout.gen_rows_y[7],
+                "全屏应用防误触",
+                "开启二次确认后，全屏游戏/视频下首次上拉仅先唤醒小白条",
+                font,
+                palette,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_fs_single_btn,
+                "单次上拉直达",
+                10.2 * hs * out_scale,
+                ec.enabled && !ec.fullscreen_double_swipe,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.edge_fs_double_btn,
+                "全屏需滑两次",
+                10.2 * hs * out_scale,
+                ec.enabled && ec.fullscreen_double_swipe,
+                palette,
+                font,
+            );
+
+            let note_cx = (layout.right_pane_x + layout.right_pane_w * 0.5) as f32 * out_scale;
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                "提示：滑动未松手前退回屏幕边缘即可随时取消触发；隐藏悬浮球时边缘手势依然全程可用",
                 note_cx,
                 (layout.gen_note_y as f32) * out_scale,
                 9.8 * hs * out_scale,
@@ -7649,6 +8493,375 @@ pub fn draw_selection_teardrop(
     );
 }
 
+// ============================================================================
+// 手机式屏幕边缘手势浮层（iOS 弹性底部小白条 Home Bar + 左右边缘流体水滴返回弧）
+// ============================================================================
+
+pub const HOME_BAR_WIN_W: u32 = 340;
+pub const HOME_BAR_WIN_H: u32 = 104;
+pub const HOME_BAR_GRAB_W: u32 = 280;
+pub const HOME_BAR_GRAB_H: u32 = 24;
+pub const EDGE_WAVE_WIN_W: u32 = 92;
+pub const EDGE_WAVE_WIN_H: u32 = 184;
+
+/// 渲染每块屏幕底部的直连交互式小白条热区（6% 微透明触控握垫确保免像素瞄准直接抓取，不触发自动收缩 Dock 与最大化窗口底边缩放）
+pub fn draw_home_bar_grab_pill(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    show_pill: bool,
+    hidden_during_drag: bool,
+    dimmed: bool,
+    idle_opacity: f32,
+) {
+    pixmap.fill(Color::TRANSPARENT);
+    let s = out_scale.max(1.0);
+    let w = (HOME_BAR_GRAB_W as f32) * s;
+    let h = (HOME_BAR_GRAB_H as f32) * s;
+
+    // 铺设肉眼近乎透明但高于 macOS WindowServer 5% Alpha 命中阈值的抓取缓冲垫（252×20pt）
+    let pad_w = 252.0 * s;
+    let pad_h = 20.0 * s;
+    fill_rounded_rect(
+        pixmap,
+        (w - pad_w) * 0.5,
+        (h - pad_h) * 0.5,
+        pad_w,
+        pad_h,
+        pad_h * 0.5,
+        RgbaColor::new(15, 23, 42, 15),
+    );
+
+    if !show_pill || hidden_during_drag {
+        return;
+    }
+
+    let op = if dimmed {
+        (idle_opacity * 0.66).clamp(0.26, 0.76)
+    } else {
+        0.92
+    };
+    let pill_w = 144.0 * s;
+    let pill_h = 5.4 * s;
+    let pill_cx = w * 0.5;
+    let pill_cy = h * 0.54;
+    let pill_r = pill_h * 0.5;
+
+    fill_rounded_rect(
+        pixmap,
+        pill_cx - pill_w * 0.5 - 1.5 * s,
+        pill_cy - pill_h * 0.5 - 1.3 * s,
+        pill_w + 3.0 * s,
+        pill_h + 2.6 * s,
+        pill_r + 1.5 * s,
+        RgbaColor::new(8, 15, 28, (138.0 * op).round() as u8),
+    );
+    fill_rounded_rect(
+        pixmap,
+        pill_cx - pill_w * 0.5,
+        pill_cy - pill_h * 0.5,
+        pill_w,
+        pill_h,
+        pill_r,
+        RgbaColor::new(248, 250, 252, (238.0 * op).round() as u8),
+    );
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HomeBarVisualState {
+    pub show_idle_pill: bool,
+    pub dimmed: bool,
+    pub active: bool,
+    pub active_dx: f32,
+    pub active_dy: f32,
+    pub ready: bool,
+    pub hold_triggered: bool,
+    pub wake_hint: bool,
+    pub badge_text: String,
+}
+
+/// 渲染底部 iOS/iPadOS 风格非抢焦点小白条及 120Hz 跟手弹性胶囊提示
+pub fn draw_home_bar(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    state: &HomeBarVisualState,
+    idle_opacity: f32,
+    palette: &ResolvedPalette,
+    font: &FontRenderer,
+) {
+    pixmap.fill(Color::TRANSPARENT);
+    let s = out_scale.max(1.0);
+    let w = (HOME_BAR_WIN_W as f32) * s;
+    let h = (HOME_BAR_WIN_H as f32) * s;
+
+    let is_busy = state.active || state.hold_triggered || state.wake_hint || !state.badge_text.is_empty();
+    if !is_busy && !state.show_idle_pill {
+        return;
+    }
+
+    let op = if is_busy {
+        1.0
+    } else if state.dimmed {
+        (idle_opacity * 0.62).clamp(0.22, 0.72)
+    } else {
+        0.88
+    };
+
+    let lift_y = if state.active {
+        (-state.active_dy * 0.48).clamp(0.0, 42.0) * s
+    } else if state.wake_hint || state.hold_triggered {
+        6.0 * s
+    } else {
+        0.0
+    };
+    let shift_x = if state.active {
+        (state.active_dx * 0.44).clamp(-84.0, 84.0) * s
+    } else {
+        0.0
+    };
+
+    let pull_ratio = ((-state.active_dy) / 56.0)
+        .max(state.active_dx.abs() / 64.0)
+        .clamp(0.0, 1.0);
+    let pill_w = (144.0 + pull_ratio * 22.0) * s;
+    let pill_h = (5.4 + pull_ratio * 2.2) * s;
+    let pill_cx = (w * 0.5 + shift_x).clamp(pill_w * 0.5 + 8.0 * s, w - pill_w * 0.5 - 8.0 * s);
+    let pill_cy = h - 15.0 * s - lift_y;
+    let pill_r = pill_h * 0.5;
+
+    let emerald = RgbaColor::new(52, 211, 153, 255);
+    let amber = RgbaColor::new(251, 191, 36, 255);
+
+    let core_col = if state.hold_triggered {
+        emerald
+    } else if state.wake_hint {
+        amber
+    } else if state.ready {
+        palette.accent
+    } else {
+        RgbaColor::new(248, 250, 252, (232.0 * op).round() as u8)
+    };
+
+    // 双层反差衬底（确保在纯白网页与纯黑终端背景上均清晰柔和）
+    fill_rounded_rect(
+        pixmap,
+        pill_cx - pill_w * 0.5 - 1.4 * s,
+        pill_cy - pill_h * 0.5 - 1.2 * s,
+        pill_w + 2.8 * s,
+        pill_h + 2.4 * s,
+        pill_r + 1.4 * s,
+        RgbaColor::new(8, 15, 28, (128.0 * op).round() as u8),
+    );
+    fill_rounded_rect(
+        pixmap,
+        pill_cx - pill_w * 0.5,
+        pill_cy - pill_h * 0.5,
+        pill_w,
+        pill_h,
+        pill_r,
+        core_col,
+    );
+
+    if !state.badge_text.is_empty() {
+        let badge_w = (186.0 * s).min(w - 16.0 * s);
+        let badge_h = 28.0 * s;
+        let badge_cx = pill_cx.clamp(badge_w * 0.5 + 8.0 * s, w - badge_w * 0.5 - 8.0 * s);
+        let badge_y = (pill_cy - pill_h * 0.5 - 8.0 * s - badge_h).max(4.0 * s);
+        let badge_r = 14.0 * s;
+
+        let border_col = if state.hold_triggered {
+            emerald
+        } else if state.wake_hint {
+            amber
+        } else if state.ready {
+            palette.accent
+        } else {
+            palette.fg.with_alpha(95)
+        };
+        let text_col = if state.hold_triggered {
+            emerald
+        } else if state.wake_hint {
+            amber
+        } else if state.ready {
+            palette.accent
+        } else {
+            palette.fg.with_alpha(232)
+        };
+
+        fill_rounded_rect(
+            pixmap,
+            badge_cx - badge_w * 0.5,
+            badge_y,
+            badge_w,
+            badge_h,
+            badge_r,
+            palette.bg.with_alpha(236),
+        );
+        stroke_rounded_rect(
+            pixmap,
+            badge_cx - badge_w * 0.5,
+            badge_y,
+            badge_w,
+            badge_h,
+            badge_r,
+            (if state.ready || state.hold_triggered || state.wake_hint {
+                1.65
+            } else {
+                1.1
+            }) * s,
+            border_col,
+        );
+        font.draw_text_fitted(
+            &mut pixmap.as_mut(),
+            &state.badge_text,
+            badge_cx,
+            badge_y + badge_h * 0.53,
+            11.2 * s,
+            badge_w - 18.0 * s,
+            text_col,
+        );
+    }
+}
+
+/// 渲染手机式屏幕左/右边缘侧滑流体水滴波峰与矢量导航箭头
+pub fn draw_edge_swipe_wave(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    is_left: bool,
+    pull_px: f32,
+    ready: bool,
+    points_left: bool,
+    use_ring_icon: bool,
+    palette: &ResolvedPalette,
+) {
+    pixmap.fill(Color::TRANSPARENT);
+    let s = out_scale.max(1.0);
+    let w = (EDGE_WAVE_WIN_W as f32) * s;
+    let h = (EDGE_WAVE_WIN_H as f32) * s;
+    let cy = h * 0.5;
+
+    let peak = (pull_px * 0.62).clamp(9.0, 48.0) * s;
+    let half_span = (56.0 + (pull_px * 0.22).clamp(0.0, 22.0)) * s;
+    let dir = if is_left { 1.0f32 } else { -1.0f32 };
+    let base_x = if is_left { 0.0 } else { w };
+    let build_wave = |extra_peak: f32, extra_span: f32| -> Option<tiny_skia::Path> {
+        let pk = (peak + extra_peak).max(4.0);
+        let sp = half_span + extra_span;
+        let tip_x = base_x + dir * pk;
+        let mut pb = PathBuilder::new();
+        pb.move_to(base_x, cy - sp);
+        pb.cubic_to(
+            base_x,
+            cy - sp * 0.48,
+            tip_x,
+            cy - sp * 0.30,
+            tip_x,
+            cy,
+        );
+        pb.cubic_to(
+            tip_x,
+            cy + sp * 0.30,
+            base_x,
+            cy + sp * 0.48,
+            base_x,
+            cy + sp,
+        );
+        pb.close();
+        pb.finish()
+    };
+
+    if let Some(shadow_path) = build_wave(2.0 * s, 2.0 * s) {
+        let mut sp = Paint::default();
+        sp.set_color(Color::from_rgba8(0, 0, 0, if ready { 112 } else { 78 }));
+        sp.anti_alias = true;
+        pixmap.fill_path(
+            &shadow_path,
+            &sp,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    if let Some(wave_path) = build_wave(0.0, 0.0) {
+        let fill_col = palette.bg.with_alpha(if ready { 238 } else { 196 });
+        let mut fp = Paint::default();
+        fp.set_color(to_skia_color(fill_col));
+        fp.anti_alias = true;
+        pixmap.fill_path(
+            &wave_path,
+            &fp,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+
+        let rim_col = if ready {
+            palette.accent.with_alpha(238)
+        } else {
+            palette.fg.with_alpha(95)
+        };
+        let mut rp = Paint::default();
+        rp.set_color(to_skia_color(rim_col));
+        rp.anti_alias = true;
+        let stroke = Stroke {
+            width: (if ready { 1.75 } else { 1.15 }) * s,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(
+            &wave_path,
+            &rp,
+            &stroke,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    // 波峰内部绘制高对比矢量箭头（‹ 返回 / › 前进）或快捷圆环星标
+    if peak >= 13.0 * s {
+        let icon_cx = base_x + dir * (peak * 0.52);
+        let icon_scale = ((peak / (32.0 * s)).clamp(0.58, 1.06)) * s;
+        let icon_col = if ready {
+            palette.accent
+        } else {
+            palette.fg.with_alpha(205)
+        };
+
+        if use_ring_icon {
+            fill_circle(pixmap, icon_cx, cy, 4.6 * icon_scale, icon_col);
+            stroke_circle(
+                pixmap,
+                icon_cx,
+                cy,
+                8.2 * icon_scale,
+                1.6 * s,
+                icon_col.with_alpha(190),
+            );
+        } else {
+            let mut pb = PathBuilder::new();
+            let arm_x = 3.8 * icon_scale;
+            let arm_y = 6.6 * icon_scale;
+            let point_dir = if points_left { -1.0f32 } else { 1.0f32 };
+            pb.move_to(icon_cx - point_dir * arm_x, cy - arm_y);
+            pb.line_to(icon_cx + point_dir * arm_x, cy);
+            pb.line_to(icon_cx - point_dir * arm_x, cy + arm_y);
+            if let Some(chev) = pb.finish() {
+                let mut cp = Paint::default();
+                cp.set_color(to_skia_color(icon_col));
+                cp.anti_alias = true;
+                let stroke = Stroke {
+                    width: (if ready { 2.5 } else { 2.0 }) * s,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&chev, &cp, &stroke, Transform::identity(), None);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8296,6 +9509,96 @@ mod tests {
             let mut h_px = Pixmap::new(SEL_HANDLE_W * 2, SEL_HANDLE_H * 2).unwrap();
             draw_selection_teardrop(&mut h_px, 2.0, is_start, is_start);
             assert!(h_px.data().chunks_exact(4).any(|p| p[3] > 0));
+        }
+    }
+
+    #[test]
+    fn edge_gestures_settings_home_bar_and_side_wave_render_and_hit_test() {
+        use crate::config::AppConfig;
+
+        let cfg = AppConfig::default();
+        let palette = cfg.resolve_palette();
+        let font = FontRenderer::load_system_cjk();
+        let upd = UpdateStatus::default();
+
+        let mut view = SettingsCenterViewState {
+            nav: SettingsNavTarget::EdgeGestures,
+            ..SettingsCenterViewState::default()
+        };
+        let layout = SettingsUiLayout::compute(1696, 1200, &cfg.smart_context, &view);
+
+        let nav_cx = layout.nav_edge_btn.0 + layout.nav_edge_btn.2 * 0.5;
+        let nav_cy = layout.nav_edge_btn.1 + layout.nav_edge_btn.3 * 0.5;
+        assert_eq!(
+            layout.hit_test(nav_cx, nav_cy, &view, false, &upd),
+            SettingsHit::SelectNav(SettingsNavTarget::EdgeGestures)
+        );
+
+        let hold_ring_cx = layout.edge_hold_ring_btn.0 + layout.edge_hold_ring_btn.2 * 0.5;
+        let hold_ring_cy = layout.edge_hold_ring_btn.1 + layout.edge_hold_ring_btn.3 * 0.5;
+        assert_eq!(
+            layout.hit_test(hold_ring_cx, hold_ring_cy, &view, false, &upd),
+            SettingsHit::EdgeHoldQuickRing
+        );
+
+        let side_bb_cx = layout.edge_side_bb_btn.0 + layout.edge_side_bb_btn.2 * 0.5;
+        let side_bb_cy = layout.edge_side_bb_btn.1 + layout.edge_side_bb_btn.3 * 0.5;
+        assert_eq!(
+            layout.hit_test(side_bb_cx, side_bb_cy, &view, false, &upd),
+            SettingsHit::EdgeSideBothBack
+        );
+
+        let mut spx = Pixmap::new((layout.width as u32) * 2, (layout.height as u32) * 2).unwrap();
+        view.edge_cfg.swipe_up_hold_action = "quick_ring".into();
+        draw_settings(
+            &mut spx,
+            2.0,
+            &layout,
+            &view,
+            &cfg.smart_context,
+            false,
+            false,
+            false,
+            true,
+            true,
+            &upd,
+            "ring",
+            None,
+            false,
+            &palette,
+            &font,
+        );
+        assert!(spx.data().chunks_exact(4).any(|p| p[3] > 0));
+
+        // 1. 底部小白条：隐藏常驻白条且空闲时应完全透明，滑动激活时绘出弹性白条与胶囊
+        let mut hb_px = Pixmap::new(HOME_BAR_WIN_W * 2, HOME_BAR_WIN_H * 2).unwrap();
+        let hidden_idle = HomeBarVisualState {
+            show_idle_pill: false,
+            ..HomeBarVisualState::default()
+        };
+        draw_home_bar(&mut hb_px, 2.0, &hidden_idle, 0.68, &palette, &font);
+        assert!(hb_px.data().chunks_exact(4).all(|p| p[3] == 0));
+
+        let active_hb = HomeBarVisualState {
+            show_idle_pill: true,
+            active: true,
+            active_dy: -48.0,
+            ready: true,
+            badge_text: "🗂 松手 · 调度中心".into(),
+            ..HomeBarVisualState::default()
+        };
+        draw_home_bar(&mut hb_px, 2.0, &active_hb, 0.68, &palette, &font);
+        assert!(hb_px.data().chunks_exact(4).any(|p| p[3] > 0));
+
+        // 2. 左右边缘流体水滴侧滑波峰渲染
+        for (is_left, pts_left, ring_icon) in
+            [(true, true, false), (false, false, false), (false, true, true)]
+        {
+            let mut ew_px = Pixmap::new(EDGE_WAVE_WIN_W * 2, EDGE_WAVE_WIN_H * 2).unwrap();
+            draw_edge_swipe_wave(
+                &mut ew_px, 2.0, is_left, 44.0, true, pts_left, ring_icon, &palette,
+            );
+            assert!(ew_px.data().chunks_exact(4).any(|p| p[3] > 0));
         }
     }
 }

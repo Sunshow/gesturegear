@@ -40,6 +40,18 @@ pub const GG_EV_TRAY_TOGGLE_HIDE_BALL: u32 = 16;
 pub const GG_EV_TRAY_MISSION_CONTROL: u32 = 17;
 pub const GG_EV_KEY_CAPTURED: u32 = 18;
 pub const GG_EV_TOUCH_SELECT_FINISHED: u32 = 19;
+pub const GG_EV_EDGE_GESTURE_BEGIN: u32 = 20;
+pub const GG_EV_EDGE_GESTURE_UPDATE: u32 = 21;
+pub const GG_EV_EDGE_GESTURE_HOLD: u32 = 22;
+pub const GG_EV_EDGE_GESTURE_END: u32 = 23;
+pub const GG_EV_EDGE_GESTURE_CANCEL: u32 = 24;
+pub const GG_EV_TRAY_OPEN_EDGE_SETTINGS: u32 = 25;
+
+pub const GG_EDGE_ROLE_BOTTOM_UP: u32 = 1;
+pub const GG_EDGE_ROLE_BOTTOM_HORIZ: u32 = 2;
+pub const GG_EDGE_ROLE_SIDE_LEFT: u32 = 3;
+pub const GG_EDGE_ROLE_SIDE_RIGHT: u32 = 4;
+pub const GG_EDGE_ROLE_FS_WAKE_HINT: u32 = 5;
 
 pub const GG_WIN_ACT_LEFT_HALF: u32 = 1;
 pub const GG_WIN_ACT_RIGHT_HALF: u32 = 2;
@@ -176,6 +188,7 @@ extern "C" {
     pub fn gg_macos_set_finder_multiselect(enabled: bool);
     pub fn gg_macos_get_finder_multiselect() -> bool;
     pub fn gg_macos_clipboard_set_plain_utf8(utf8_ptr: *const u8, utf8_len: usize) -> bool;
+    pub fn gg_macos_commit_text_utf8(utf8_ptr: *const u8, utf8_len: usize) -> bool;
     pub fn gg_macos_clipboard_get_utf8(utf8_buf: *mut u8, utf8_cap: usize) -> usize;
     pub fn gg_macos_open_accessibility_settings();
     pub fn gg_macos_post_wakeup();
@@ -183,6 +196,28 @@ extern "C" {
     pub fn gg_macos_set_tray_ball_hidden(hidden: bool);
     pub fn gg_macos_open_mission_control();
     pub fn gg_macos_open_app_expose();
+    pub fn gg_macos_show_desktop();
+    pub fn gg_macos_toggle_launchpad();
+    pub fn gg_macos_sync_edge_gesture_config(
+        enabled: bool,
+        bottom_enabled: bool,
+        side_enabled: bool,
+        touch_only: bool,
+        fullscreen_double_swipe: bool,
+        display_scope: u32,
+    );
+    pub fn gg_macos_get_edge_home_screen_rect(
+        display_scope: u32,
+        out_x: *mut f64,
+        out_y: *mut f64,
+        out_w: *mut f64,
+        out_h: *mut f64,
+    );
+    pub fn gg_macos_list_edge_screens(
+        display_scope: u32,
+        out_xywh4: *mut f64,
+        max_screens: usize,
+    ) -> usize;
     pub fn gg_macos_set_key_capture_active(active: bool);
     pub fn gg_macos_set_touch_select_armed(armed: bool);
     pub fn gg_macos_get_touch_select_armed() -> bool;

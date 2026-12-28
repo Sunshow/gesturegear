@@ -9,7 +9,11 @@ mod keyboard;
 #[cfg(target_os = "macos")]
 mod macos;
 mod modes;
+mod nine_grid;
+mod nine_grid_render;
 mod render;
+mod t9_dict;
+mod t9_engine;
 mod updater;
 
 use std::env;

@@ -715,8 +715,15 @@ const CATALOG_TEXT_INPUT: &[ActionCandidate] = &[
         default_on: true,
     },
     ActionCandidate {
+        action: "ctx:toggle_nine_grid",
+        label: "⌨ 九宫格",
+        desc: "按需展开或收起手机式 T9 九宫格输入法",
+        style: CapsuleActionStyle::Primary,
+        default_on: true,
+    },
+    ActionCandidate {
         action: "ctx:toggle_keyboard",
-        label: "⌨ 键盘",
+        label: "⌨ 87键",
         desc: "按需展开或收起 87 键软键盘",
         style: CapsuleActionStyle::Normal,
         default_on: true,
@@ -978,6 +985,13 @@ pub const UNIVERSAL_ACTION_CATALOG: &[ActionCandidate] = &[
         label: "🎤 语音",
         desc: "按住说话、松开停止语音输入",
         style: CapsuleActionStyle::Accent,
+        default_on: false,
+    },
+    ActionCandidate {
+        action: "ctx:toggle_nine_grid",
+        label: "⌨ 九宫格",
+        desc: "按需展开或收起手机式 T9 九宫格输入法",
+        style: CapsuleActionStyle::Primary,
         default_on: false,
     },
     ActionCandidate {
