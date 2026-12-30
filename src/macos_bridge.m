@@ -223,6 +223,13 @@ static const uint8_t GG_DIRECT_TOUCH = 2;
 
 static __weak GGDirectTouch *g_direct_touch = nil;
 
+// A direct touch can be consumed by AppKit inside nextEventMatchingMask:.
+// The Rust loop may be asleep indefinitely, with no mouse event to wake it.
+static void gg_queue_direct_touch(GgMacRawEvent ev) {
+    gg_rust_push_macos_event(ev);
+    gg_post_wakeup_event();
+}
+
 @implementation GGDirectTouch {
     id<NSObject, NSCopying> _finger;
     GgMacRawEvent _last;
@@ -238,7 +245,7 @@ static __weak GGDirectTouch *g_direct_touch = nil;
         .local_x = local.x, .local_y = view.bounds.size.height - local.y,
         .flags = GG_DIRECT_TOUCH | 1
     };
-    gg_rust_push_macos_event(_last);
+    gg_queue_direct_touch(_last);
 }
 
 - (void)touchesBeganWithEvent:(NSEvent *)event {
@@ -269,7 +276,7 @@ static __weak GGDirectTouch *g_direct_touch = nil;
         [self sendTouch:touch kind:GG_EV_MOUSE_UP];
     } else {
         _last.kind = GG_EV_TOUCH_CANCEL;
-        gg_rust_push_macos_event(_last);
+        gg_queue_direct_touch(_last);
     }
     _finger = nil;
     g_direct_touch = nil;
