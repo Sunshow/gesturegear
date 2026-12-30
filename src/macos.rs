@@ -122,7 +122,16 @@ pub fn pop_event() -> Option<GgMacRawEvent> {
     EVENT_QUEUE.lock().ok()?.pop_front()
 }
 
+pub fn pingfang_path() -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = [0u8; libc::PATH_MAX as usize];
+    // The bridge copies the file system representation into this buffer.
+    let len = unsafe { gg_macos_pingfang_path(buf.as_mut_ptr(), buf.len()) };
+    (len > 0).then(|| std::ffi::OsStr::from_bytes(&buf[..len]).into())
+}
+
 extern "C" {
+    fn gg_macos_pingfang_path(buffer: *mut u8, capacity: usize) -> usize;
     pub fn gg_macos_init();
     pub fn gg_macos_is_dark_mode() -> bool;
     pub fn gg_macos_check_accessibility(prompt: bool) -> bool;
