@@ -1273,6 +1273,31 @@ impl VirtualInputEngine {
         self.target_cursor
     }
 
+    pub fn begin_trackpad_capture(
+        &mut self,
+        role: u32,
+        win_id: u64,
+        start_gx: f64,
+        start_gy: f64,
+    ) -> bool {
+        let (tx, ty) = self.ensure_external_target();
+        let ok = unsafe {
+            crate::macos::gg_macos_begin_trackpad_capture(role, win_id, start_gx, start_gy, tx, ty)
+        };
+        if ok {
+            self.mouse_dissociated = true;
+        }
+        ok
+    }
+
+    pub fn end_trackpad_capture(&mut self) {
+        unsafe {
+            crate::macos::gg_macos_end_trackpad_capture();
+        }
+        self.mouse_dissociated = false;
+    }
+
+    #[allow(dead_code)]
     pub fn set_mouse_dissociated(&mut self, dissociated: bool) {
         if self.mouse_dissociated != dissociated {
             unsafe {
@@ -1679,7 +1704,7 @@ impl VirtualInputEngine {
 
     pub fn on_leave_mouse_mode(&mut self) {
         self.release_all_buttons();
-        self.set_mouse_dissociated(false);
+        self.end_trackpad_capture();
     }
 }
 
@@ -1688,7 +1713,7 @@ impl Drop for VirtualInputEngine {
     fn drop(&mut self) {
         self.release_all_vk_keys();
         self.on_leave_mouse_mode();
-        self.set_mouse_dissociated(false);
+        self.end_trackpad_capture();
     }
 }
 

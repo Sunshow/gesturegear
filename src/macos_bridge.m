@@ -189,6 +189,25 @@ static uint8_t gg_event_is_touch_or_tablet(NSEvent *event) {
     return 0;
 }
 
+static uint8_t gg_cgevent_is_touch_or_tablet(CGEventRef event) {
+    if (event == NULL) return 0;
+    int64_t sub = CGEventGetIntegerValueField(event, kCGMouseEventSubtype);
+    if (sub == kCGEventMouseSubtypeTabletPoint || sub == kCGEventMouseSubtypeTabletProximity ||
+        sub == 3 /* NSEventSubtypeTouch */) {
+        return 1;
+    }
+    return 0;
+}
+
+static bool gg_nsevent_is_synthetic(NSEvent *event) {
+    if (event == nil) return false;
+    CGEventRef cg = [event CGEvent];
+    if (cg == NULL) return false;
+    return CGEventGetIntegerValueField(cg, kCGEventSourceUserData) == GG_PASS_USER_DATA;
+}
+
+static uint64_t g_suppress_next_view_mouse_up_win_id = 0;
+
 @implementation GGView {
     NSTrackingArea *_trackingArea;
 }
@@ -218,6 +237,10 @@ static uint8_t gg_event_is_touch_or_tablet(NSEvent *event) {
 }
 
 - (void)mouseDown:(NSEvent *)event {
+    if (gg_nsevent_is_synthetic(event)) {
+        return;
+    }
+    g_suppress_next_view_mouse_up_win_id = 0;
     GgMacRawEvent ev = {0};
     ev.kind = GG_EV_MOUSE_DOWN;
     ev.role = self.role;
@@ -233,6 +256,9 @@ static uint8_t gg_event_is_touch_or_tablet(NSEvent *event) {
 }
 
 - (void)mouseDragged:(NSEvent *)event {
+    if (gg_nsevent_is_synthetic(event)) {
+        return;
+    }
     GgMacRawEvent ev = {0};
     ev.kind = GG_EV_MOUSE_DRAGGED;
     ev.role = self.role;
@@ -249,6 +275,14 @@ static uint8_t gg_event_is_touch_or_tablet(NSEvent *event) {
 }
 
 - (void)mouseUp:(NSEvent *)event {
+    if (gg_nsevent_is_synthetic(event)) {
+        return;
+    }
+    if (g_suppress_next_view_mouse_up_win_id != 0 &&
+        g_suppress_next_view_mouse_up_win_id == self.winId) {
+        g_suppress_next_view_mouse_up_win_id = 0;
+        return;
+    }
     GgMacRawEvent ev = {0};
     ev.kind = GG_EV_MOUSE_UP;
     ev.role = self.role;
@@ -263,6 +297,9 @@ static uint8_t gg_event_is_touch_or_tablet(NSEvent *event) {
 }
 
 - (void)mouseMoved:(NSEvent *)event {
+    if (gg_nsevent_is_synthetic(event)) {
+        return;
+    }
     GgMacRawEvent ev = {0};
     ev.kind = GG_EV_MOUSE_MOVED;
     ev.role = self.role;
@@ -272,6 +309,9 @@ static uint8_t gg_event_is_touch_or_tablet(NSEvent *event) {
 }
 
 - (void)rightMouseDown:(NSEvent *)event {
+    if (gg_nsevent_is_synthetic(event)) {
+        return;
+    }
     GgMacRawEvent ev = {0};
     ev.kind = GG_EV_RIGHT_MOUSE_DOWN;
     ev.role = self.role;
@@ -761,7 +801,14 @@ static void gg_setup_status_bar_item(void) {
 
 static CGEventSourceRef gg_get_event_source(void) {
     if (g_event_source == NULL) {
-        g_event_source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        // 先将系统 HID 源的本地事件抑制窗口设为 0，避免 CGWarpMouseCursorPosition 触发默认 250ms 硬件输入冻结
+        CGEventSourceRef hidSrc = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        if (hidSrc != NULL) {
+            CGEventSourceSetLocalEventsSuppressionInterval(hidSrc, 0.0);
+            CFRelease(hidSrc);
+        }
+        // 使用独立私有事件源合成键鼠与滚轮事件，避免按住浮层面板时将物理左键按下态混入合成事件
+        g_event_source = CGEventSourceCreate(kCGEventSourceStatePrivate);
         if (g_event_source != NULL) {
             CGEventSourceSetLocalEventsSuppressionInterval(g_event_source, 0.0);
         }
@@ -797,6 +844,21 @@ bool gg_macos_check_accessibility(bool prompt) {
     }
 }
 
+static bool g_trackpad_capture_active = false;
+static bool g_trackpad_detected_abs_hid = false;
+static uint32_t g_trackpad_capture_role = 0;
+static uint64_t g_trackpad_capture_win_id = 0;
+static CGPoint g_trackpad_last_abs_pt = {0.0, 0.0};
+static CGPoint g_trackpad_expected_cursor_pt = {0.0, 0.0};
+static CFMachPortRef g_trackpad_drag_tap = NULL;
+static CFRunLoopSourceRef g_trackpad_drag_tap_source = NULL;
+static bool g_bar_direct_down = false;
+
+static bool gg_has_active_pointer_interaction(void) {
+    return g_trackpad_capture_active || g_bar_direct_down || g_sel_handle_dragging ||
+           g_touch_select_stroking || ([NSEvent pressedMouseButtons] != 0);
+}
+
 static NSWindowCollectionBehavior gg_overlay_collection_behavior(void) {
     NSWindowCollectionBehavior behavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                           NSWindowCollectionBehaviorFullScreenAuxiliary |
@@ -811,20 +873,10 @@ static NSWindowCollectionBehavior gg_overlay_collection_behavior(void) {
     return behavior;
 }
 
-static NSWindowCollectionBehavior gg_active_space_recovery_collection_behavior(void) {
-    NSWindowCollectionBehavior behavior = NSWindowCollectionBehaviorMoveToActiveSpace |
-                                          NSWindowCollectionBehaviorFullScreenAuxiliary |
-                                          NSWindowCollectionBehaviorFullScreenDisallowsTiling |
-                                          NSWindowCollectionBehaviorStationary |
-                                          NSWindowCollectionBehaviorIgnoresCycle;
-    if (@available(macOS 13.0, *)) {
-        behavior |= NSWindowCollectionBehaviorCanJoinAllApplications;
+static void gg_reassert_live_panels_visibility(void) {
+    if (g_live_panels == nil || gg_has_active_pointer_interaction()) {
+        return;
     }
-    return behavior;
-}
-
-static void gg_reassert_live_panels_visibility(bool forceOrderFront) {
-    if (g_live_panels == nil) return;
     NSMutableArray<GGPanel *> *panels = [NSMutableArray array];
     for (NSWindow *win in g_live_panels) {
         if (win != nil && [win isKindOfClass:[GGPanel class]]) {
@@ -846,25 +898,19 @@ static void gg_reassert_live_panels_visibility(bool forceOrderFront) {
         return NSOrderedSame;
     }];
 
+    // 重要：绝不对已可见的 CanJoinAllSpaces | CanJoinAllApplications 浮层做无条件 orderFrontRegardless
+    // 或 orderOut + MoveToActiveSpace 强制拉拽——在多显示器独立空间或台前调度下，跨屏触控与光标注入会触发
+    // ActiveSpace 切换，强制重排所有面板会引发持续合成刷新、光标所有权闪烁及按住拖拽手势中断。
     NSWindowCollectionBehavior targetBehavior = gg_overlay_collection_behavior();
     for (GGPanel *panel in panels) {
-        BOOL onActive = [panel isOnActiveSpace];
-        BOOL visible = [panel isVisible];
-        if (!onActive) {
-            // 退出原生独占全屏 Space 或切换台前调度舞台导致 WindowServer 丢失活跃空间归属时，
-            // 先以互斥的 MoveToActiveSpace 将浮层拉回当前活跃空间，再恢复 CanJoinAllSpaces 常驻掩码。
-            [panel orderOut:nil];
-            [panel setCollectionBehavior:gg_active_space_recovery_collection_behavior()];
-            [panel setLevel:panel.ggDesiredLevel];
-            [panel orderFrontRegardless];
+        bool needOrderFront = ![panel isVisible];
+        if ([panel collectionBehavior] != targetBehavior) {
             [panel setCollectionBehavior:targetBehavior];
-        } else if (!visible || forceOrderFront) {
-            if ([panel collectionBehavior] != targetBehavior) {
-                [panel setCollectionBehavior:targetBehavior];
-            }
-            if ([panel level] != panel.ggDesiredLevel) {
-                [panel setLevel:panel.ggDesiredLevel];
-            }
+        }
+        if ([panel level] != panel.ggDesiredLevel) {
+            [panel setLevel:panel.ggDesiredLevel];
+        }
+        if (needOrderFront) {
             [panel orderFrontRegardless];
         }
     }
@@ -906,7 +952,8 @@ void gg_macos_init(void) {
         g_global_mouse_monitor = [NSEvent
             addGlobalMonitorForEventsMatchingMask:extMask
                                           handler:^(NSEvent *event) {
-                                              if (g_sel_handle_dragging) {
+                                              if (g_sel_handle_dragging ||
+                                                  gg_nsevent_is_synthetic(event)) {
                                                   return;
                                               }
                                               NSPoint loc = [NSEvent mouseLocation];
@@ -980,7 +1027,7 @@ void gg_macos_init(void) {
                         if (g_touch_select_armed) {
                             gg_macos_set_touch_select_armed(false);
                         }
-                        gg_reassert_live_panels_visibility(false);
+                        gg_reassert_live_panels_visibility();
                         gg_rebind_ax_observer_for_frontmost();
                         gg_schedule_context_notify(30);
                     }];
@@ -991,9 +1038,12 @@ void gg_macos_init(void) {
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification *note) {
                         (void)note;
-                        gg_reassert_live_panels_visibility(true);
+                        if (gg_has_active_pointer_interaction()) {
+                            return;
+                        }
+                        gg_reassert_live_panels_visibility();
                         gg_rebind_ax_observer_for_frontmost();
-                        gg_schedule_context_notify(40);
+                        gg_schedule_context_notify(60);
                     }];
 
         gg_rebind_ax_observer_for_frontmost();
@@ -1006,7 +1056,7 @@ void gg_macos_init(void) {
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification *note) {
                         (void)note;
-                        gg_reassert_live_panels_visibility(false);
+                        gg_reassert_live_panels_visibility();
                         gg_refresh_cached_edge_screens();
                         uint32_t sw = 1440, sh = 900;
                         int32_t sc = 2;
@@ -1060,8 +1110,8 @@ bool gg_macos_pump_pending_event(void) {
     }
 }
 
-void *gg_macos_window_create(uint32_t role, uint64_t win_id, int32_t x, int32_t y, uint32_t w,
-                             uint32_t h) {
+void *gg_macos_window_create_with_input(uint32_t role, uint64_t win_id, int32_t x, int32_t y,
+                                        uint32_t w, uint32_t h, bool ignores_mouse) {
     @autoreleasepool {
         double h0 = gg_primary_screen_height();
         double cocoa_x = (double)x;
@@ -1093,7 +1143,8 @@ void *gg_macos_window_create(uint32_t role, uint64_t win_id, int32_t x, int32_t 
         [panel setLevel:winLevel];
         [panel setCollectionBehavior:gg_overlay_collection_behavior()];
         [panel setFrame:rect display:NO];
-        [panel setAcceptsMouseMovedEvents:YES];
+        [panel setAcceptsMouseMovedEvents:!ignores_mouse];
+        [panel setIgnoresMouseEvents:ignores_mouse ? YES : NO];
         [panel setMovable:NO];
 
         GGView *view = [[GGView alloc] initWithFrame:NSMakeRect(0, 0, (double)w, (double)h)];
@@ -1112,6 +1163,11 @@ void *gg_macos_window_create(uint32_t role, uint64_t win_id, int32_t x, int32_t 
 
         return (__bridge_retained void *)panel;
     }
+}
+
+void *gg_macos_window_create(uint32_t role, uint64_t win_id, int32_t x, int32_t y, uint32_t w,
+                             uint32_t h) {
+    return gg_macos_window_create_with_input(role, win_id, x, y, w, h, false);
 }
 
 void gg_macos_window_set_rect(void *handle, int32_t x, int32_t y, uint32_t w, uint32_t h) {
@@ -1133,7 +1189,21 @@ void gg_macos_window_set_ignores_mouse(void *handle, bool ignores) {
     if (!handle) return;
     @autoreleasepool {
         GGPanel *panel = (__bridge GGPanel *)handle;
+        [panel setAcceptsMouseMovedEvents:!ignores];
         [panel setIgnoresMouseEvents:ignores ? YES : NO];
+    }
+}
+
+void gg_macos_window_clear_contents(void *handle) {
+    if (!handle) return;
+    @autoreleasepool {
+        GGPanel *panel = (__bridge GGPanel *)handle;
+        NSView *view = panel.contentView;
+        if (!view || !view.layer) return;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        view.layer.contents = nil;
+        [CATransaction commit];
     }
 }
 
@@ -1183,7 +1253,9 @@ void gg_macos_window_present_rgba(void *handle, const uint8_t *rgba_ptr, uint32_
         [CATransaction commit];
 
         CGImageRelease(img);
-        [panel invalidateShadow];
+        if ([panel hasShadow]) {
+            [panel invalidateShadow];
+        }
     }
 }
 
@@ -1239,22 +1311,180 @@ static CGPoint gg_clamp_to_displays(double x, double y) {
     return CGPointMake(cx, cy);
 }
 
+static CGEventRef gg_trackpad_drag_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef event,
+                                          void *refcon) {
+    (void)proxy;
+    (void)refcon;
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (g_trackpad_capture_active && g_trackpad_drag_tap != NULL) {
+            CGEventTapEnable(g_trackpad_drag_tap, true);
+        }
+        return event;
+    }
+    if (event == NULL) return event;
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == GG_PASS_USER_DATA) {
+        return event;
+    }
+    if (!g_trackpad_capture_active) {
+        if (g_trackpad_drag_tap != NULL) {
+            CGEventTapEnable(g_trackpad_drag_tap, false);
+        }
+        return event;
+    }
+
+    if (type == kCGEventLeftMouseDragged) {
+        CGPoint pt = CGEventGetLocation(event);
+        uint8_t isTouch = gg_cgevent_is_touch_or_tablet(event);
+        double dx = 0.0;
+        double dy = 0.0;
+        if (isTouch || g_trackpad_detected_abs_hid) {
+            isTouch = 1;
+            dx = pt.x - g_trackpad_last_abs_pt.x;
+            dy = pt.y - g_trackpad_last_abs_pt.y;
+            g_trackpad_last_abs_pt = pt;
+        } else {
+            double rawDx = CGEventGetDoubleValueField(event, kCGMouseEventDeltaX);
+            double rawDy = CGEventGetDoubleValueField(event, kCGMouseEventDeltaY);
+            double rawStep = hypot(rawDx, rawDy);
+            double distToLastFinger =
+                hypot(pt.x - g_trackpad_last_abs_pt.x, pt.y - g_trackpad_last_abs_pt.y);
+            double warpSpan = hypot(g_trackpad_expected_cursor_pt.x - g_trackpad_last_abs_pt.x,
+                                    g_trackpad_expected_cursor_pt.y - g_trackpad_last_abs_pt.y);
+            if (warpSpan > 120.0 && rawStep > 120.0 && distToLastFinger < 80.0) {
+                // 通用 USB HID 绝对坐标触控屏（subtype == 0，但 warp 后下一帧直接跳回手指物理屏幕坐标）
+                g_trackpad_detected_abs_hid = true;
+                isTouch = 1;
+                dx = pt.x - g_trackpad_last_abs_pt.x;
+                dy = pt.y - g_trackpad_last_abs_pt.y;
+                g_trackpad_last_abs_pt = pt;
+            } else {
+                dx = rawDx;
+                dy = rawDy;
+            }
+        }
+
+        if (fabs(dx) > 1e-5 || fabs(dy) > 1e-5) {
+            GgMacRawEvent ev = {0};
+            ev.kind = GG_EV_MOUSE_DRAGGED;
+            ev.role = g_trackpad_capture_role;
+            ev.win_id = g_trackpad_capture_win_id;
+            ev.global_x = isTouch ? pt.x : g_trackpad_expected_cursor_pt.x;
+            ev.global_y = isTouch ? pt.y : g_trackpad_expected_cursor_pt.y;
+            ev.delta_x = dx;
+            ev.delta_y = dy;
+            ev.flags = isTouch;
+            gg_rust_push_macos_event(ev);
+            gg_post_wakeup_event();
+        }
+        // 拦截物理拖拽事件，彻底避免触控屏硬件光标跳回触控板以及 GGPanel 与底层窗口争抢光标形状
+        return NULL;
+    }
+
+    if (type == kCGEventLeftMouseUp) {
+        CGPoint keepPt = g_trackpad_expected_cursor_pt;
+        uint32_t role = g_trackpad_capture_role;
+        uint64_t winId = g_trackpad_capture_win_id;
+        g_trackpad_capture_active = false;
+        if (g_trackpad_drag_tap != NULL) {
+            CGEventTapEnable(g_trackpad_drag_tap, false);
+        }
+        g_suppress_next_view_mouse_up_win_id = winId;
+
+        GgMacRawEvent upEv = {0};
+        upEv.kind = GG_EV_MOUSE_UP;
+        upEv.role = role;
+        upEv.win_id = winId;
+        upEv.global_x = keepPt.x;
+        upEv.global_y = keepPt.y;
+        upEv.flags = gg_cgevent_is_touch_or_tablet(event);
+        gg_rust_push_macos_event(upEv);
+        gg_post_wakeup_event();
+
+        CGEventSetLocation(event, keepPt);
+        CGEventSetIntegerValueField(event, kCGEventSourceUserData, GG_PASS_USER_DATA);
+        return event;
+    }
+
+    return event;
+}
+
+bool gg_macos_begin_trackpad_capture(uint32_t role, uint64_t win_id, double start_gx,
+                                     double start_gy, double target_x, double target_y) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted()) {
+            return false;
+        }
+        (void)gg_get_event_source();
+        CGPoint targetPt = gg_clamp_to_displays(target_x, target_y);
+        g_trackpad_detected_abs_hid = false;
+        g_trackpad_capture_role = role;
+        g_trackpad_capture_win_id = win_id;
+        g_trackpad_last_abs_pt = CGPointMake(start_gx, start_gy);
+        g_trackpad_expected_cursor_pt = targetPt;
+
+        CGWarpMouseCursorPosition(targetPt);
+        CGAssociateMouseAndMouseCursorPosition(false);
+
+        if (g_trackpad_drag_tap == NULL) {
+            CGEventMask mask =
+                CGEventMaskBit(kCGEventLeftMouseDragged) | CGEventMaskBit(kCGEventLeftMouseUp);
+            g_trackpad_drag_tap =
+                CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
+                                 mask, gg_trackpad_drag_tap_cb, NULL);
+            if (g_trackpad_drag_tap != NULL) {
+                g_trackpad_drag_tap_source =
+                    CFMachPortCreateRunLoopSource(kCFAllocatorDefault, g_trackpad_drag_tap, 0);
+                if (g_trackpad_drag_tap_source != NULL) {
+                    CFRunLoopAddSource(CFRunLoopGetMain(), g_trackpad_drag_tap_source,
+                                       kCFRunLoopCommonModes);
+                }
+            }
+        }
+        if (g_trackpad_drag_tap != NULL) {
+            g_trackpad_capture_active = true;
+            CGEventTapEnable(g_trackpad_drag_tap, true);
+        } else {
+            g_trackpad_capture_active = false;
+        }
+        return true;
+    }
+}
+
+void gg_macos_end_trackpad_capture(void) {
+    g_trackpad_capture_active = false;
+    g_trackpad_detected_abs_hid = false;
+    if (g_trackpad_drag_tap != NULL) {
+        CGEventTapEnable(g_trackpad_drag_tap, false);
+    }
+    CGAssociateMouseAndMouseCursorPosition(true);
+}
+
 void gg_macos_set_mouse_associated(bool associated) {
+    if (associated && g_trackpad_capture_active) {
+        g_trackpad_capture_active = false;
+        g_trackpad_detected_abs_hid = false;
+        if (g_trackpad_drag_tap != NULL) {
+            CGEventTapEnable(g_trackpad_drag_tap, false);
+        }
+    }
     CGAssociateMouseAndMouseCursorPosition(associated ? true : false);
-    CGDisplayShowCursor(kCGDirectMainDisplay);
 }
 
 void gg_macos_warp_cursor(double x, double y) {
+    if (!AXIsProcessTrusted()) return;
+    (void)gg_get_event_source();
     CGPoint pt = gg_clamp_to_displays(x, y);
+    g_trackpad_expected_cursor_pt = pt;
     CGWarpMouseCursorPosition(pt);
-    CGDisplayShowCursor(kCGDirectMainDisplay);
 }
 
 void gg_macos_move_mouse(double *inout_x, double *inout_y, bool left_down) {
     if (!inout_x || !inout_y) return;
+    if (!AXIsProcessTrusted()) return;
     CGPoint pt = gg_clamp_to_displays(*inout_x, *inout_y);
     *inout_x = pt.x;
     *inout_y = pt.y;
+    g_trackpad_expected_cursor_pt = pt;
 
     CGEventType evType = left_down ? kCGEventLeftMouseDragged : kCGEventMouseMoved;
     CGEventRef ev = CGEventCreateMouseEvent(gg_get_event_source(), evType, pt, kCGMouseButtonLeft);
@@ -1267,6 +1497,7 @@ void gg_macos_move_mouse(double *inout_x, double *inout_y, bool left_down) {
 
 void gg_macos_mouse_button(double x, double y, uint32_t btn, bool pressed, int64_t click_state) {
     CGPoint pt = gg_clamp_to_displays(x, y);
+    g_trackpad_expected_cursor_pt = pt;
     CGEventType evType;
     CGMouseButton cgBtn;
     if (btn == 1) {
@@ -1283,10 +1514,15 @@ void gg_macos_mouse_button(double x, double y, uint32_t btn, bool pressed, int64
     if (ev != NULL) {
         CGEventSetIntegerValueField(ev, kCGEventSourceUserData, GG_PASS_USER_DATA);
         CGEventSetIntegerValueField(ev, kCGMouseEventClickState, click_state > 0 ? click_state : 1);
+        CGEventFlags hwMods = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) &
+                              (kCGEventFlagMaskShift | kCGEventFlagMaskControl |
+                               kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand);
+        CGEventFlags mergedFlags = CGEventGetFlags(ev) | hwMods;
         if (g_finder_multiselect_enabled && btn == 0 && gg_frontmost_is_finder() &&
             !gg_point_in_live_panels(pt) && !gg_point_in_frontmost_finder_titlebar(pt)) {
-            CGEventSetFlags(ev, CGEventGetFlags(ev) | kCGEventFlagMaskCommand);
+            mergedFlags |= kCGEventFlagMaskCommand;
         }
+        CGEventSetFlags(ev, mergedFlags);
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
         if (!gg_point_in_live_panels(pt)) {
@@ -1305,6 +1541,7 @@ void gg_macos_scroll_pixel(int32_t wheel_y, int32_t wheel_x) {
     CGEventRef ev = CGEventCreateScrollWheelEvent(
         gg_get_event_source(), kCGScrollEventUnitPixel, 2, wheel_y, wheel_x);
     if (ev != NULL) {
+        CGEventSetIntegerValueField(ev, kCGEventSourceUserData, GG_PASS_USER_DATA);
         CGEventSetIntegerValueField(ev, kCGScrollWheelEventIsContinuous, 1);
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
@@ -3018,16 +3255,6 @@ static int gg_hit_test_edge_zone(CGPoint pt, CGRect *outScreenRect) {
     return GG_EDGE_CAND_NONE;
 }
 
-static uint8_t gg_cgevent_is_touch_or_tablet(CGEventRef event) {
-    if (event == NULL) return 0;
-    int64_t sub = CGEventGetIntegerValueField(event, kCGMouseEventSubtype);
-    if (sub == kCGEventMouseSubtypeTabletPoint || sub == kCGEventMouseSubtypeTabletProximity ||
-        sub == 3 /* NSEventSubtypeTouch */) {
-        return 1;
-    }
-    return 0;
-}
-
 static void gg_edge_set_track_tap_enabled(bool enabled) {
     if (g_edge_track_tap != NULL) {
         CGEventTapEnable(g_edge_track_tap, enabled);
@@ -3124,7 +3351,6 @@ static void gg_edge_arm_bottom_hold_timer_if_needed(CGPoint pt) {
 
 // ---------- 底部小白条浮窗直连拖拽状态机（免 CGEventTap 竞争、零触发自动隐藏 Dock、零抢窗口底边缩放） ----------
 
-static bool g_bar_direct_down = false;
 static CFAbsoluteTime g_bar_direct_down_at = 0.0;
 static double g_bar_direct_max_dist = 0.0;
 
