@@ -125,16 +125,18 @@ extern "C" {
     pub fn gg_macos_wait_events(timeout_ms: i32);
     pub fn gg_macos_pump_pending_event() -> bool;
 
-    pub fn gg_macos_window_create(
+    pub fn gg_macos_window_create_with_input(
         role: u32,
         win_id: u64,
         x: i32,
         y: i32,
         w: u32,
         h: u32,
+        ignores_mouse: bool,
     ) -> *mut c_void;
     pub fn gg_macos_window_set_rect(handle: *mut c_void, x: i32, y: i32, w: u32, h: u32);
     pub fn gg_macos_window_set_ignores_mouse(handle: *mut c_void, ignores: bool);
+    pub fn gg_macos_window_clear_contents(handle: *mut c_void);
     pub fn gg_macos_window_set_visible(handle: *mut c_void, visible: bool);
     pub fn gg_macos_window_present_rgba(
         handle: *mut c_void,
@@ -146,6 +148,15 @@ extern "C" {
     pub fn gg_macos_window_destroy(handle: *mut c_void);
 
     pub fn gg_macos_get_cursor_pos(out_x: *mut f64, out_y: *mut f64);
+    pub fn gg_macos_begin_trackpad_capture(
+        role: u32,
+        win_id: u64,
+        start_gx: f64,
+        start_gy: f64,
+        target_x: f64,
+        target_y: f64,
+    ) -> bool;
+    pub fn gg_macos_end_trackpad_capture();
     pub fn gg_macos_set_mouse_associated(associated: bool);
     pub fn gg_macos_warp_cursor(x: f64, y: f64);
     pub fn gg_macos_move_mouse(inout_x: *mut f64, inout_y: *mut f64, left_down: bool);

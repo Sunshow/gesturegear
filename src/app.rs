@@ -502,17 +502,26 @@ pub struct LayerWindow {
 
 #[cfg(target_os = "macos")]
 impl LayerWindow {
-    pub fn create_macos(
+    pub fn create_macos_with_input(
         role: SurfaceRole,
         _namespace: &str,
         x: i32,
         y: i32,
         w: u32,
         h: u32,
+        ignores_mouse: bool,
     ) -> Self {
         let win_id = crate::macos::next_window_id();
         let handle = unsafe {
-            crate::macos::gg_macos_window_create(role as u32, win_id, x, y, w.max(1), h.max(1))
+            crate::macos::gg_macos_window_create_with_input(
+                role as u32,
+                win_id,
+                x,
+                y,
+                w.max(1),
+                h.max(1),
+                ignores_mouse,
+            )
         };
         Self {
             role,
@@ -629,10 +638,19 @@ impl LayerWindow {
         self.needs_redraw = false;
     }
 
+    #[allow(dead_code)]
     pub fn set_empty_input_region_macos(&self) {
         if !self.handle.is_null() {
             unsafe {
                 crate::macos::gg_macos_window_set_ignores_mouse(self.handle, true);
+            }
+        }
+    }
+
+    pub fn clear_visual_contents_macos(&self) {
+        if !self.handle.is_null() {
+            unsafe {
+                crate::macos::gg_macos_window_clear_contents(self.handle);
             }
         }
     }
@@ -974,6 +992,7 @@ pub struct AppState {
     pub capturing_voice_key: bool,
     pending_context_refresh_at: Option<Instant>,
     context_ui_dirty: bool,
+    last_context_ball_visual: Option<(BallOrbVisual, bool)>,
     ball_press_from_ring_hub: bool,
     #[allow(dead_code)]
     last_ax_recheck: Instant,
@@ -990,6 +1009,8 @@ pub struct AppState {
 
     #[cfg(target_os = "macos")]
     mac_pointer_grab: Option<MacPointerGrab>,
+    #[cfg(target_os = "macos")]
+    mac_deferred_destroy_windows: Vec<LayerWindow>,
 
     // 闲置半透明控制
     pub last_activity: Instant,
@@ -1076,6 +1097,7 @@ impl AppState {
             capturing_voice_key: false,
             pending_context_refresh_at: None,
             context_ui_dirty: false,
+            last_context_ball_visual: None,
             ball_press_from_ring_hub: false,
             last_ax_recheck: Instant::now(),
             #[cfg(target_os = "linux")]
@@ -1088,6 +1110,8 @@ impl AppState {
             pointer_left_down: false,
             #[cfg(target_os = "macos")]
             mac_pointer_grab: None,
+            #[cfg(target_os = "macos")]
+            mac_deferred_destroy_windows: Vec::new(),
             last_activity: Instant::now(),
             is_idle_dimmed: false,
         }
@@ -1104,13 +1128,28 @@ impl AppState {
         w: u32,
         h: u32,
     ) -> Option<LayerWindow> {
+        self.create_overlay_window_with_input(role, namespace, qh, x, y, w, h, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_overlay_window_with_input(
+        &self,
+        role: SurfaceRole,
+        namespace: &str,
+        qh: &QueueHandle<Self>,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        empty_input: bool,
+    ) -> Option<LayerWindow> {
         #[cfg(target_os = "linux")]
         {
             let (Some(compositor), Some(layer_shell)) = (&self.compositor, &self.layer_shell)
             else {
                 return None;
             };
-            Some(LayerWindow::create(
+            let win = LayerWindow::create(
                 role,
                 namespace,
                 compositor,
@@ -1121,15 +1160,28 @@ impl AppState {
                 y,
                 w,
                 h,
-            ))
+            );
+            if empty_input {
+                self.set_window_empty_input(&win, qh);
+            }
+            Some(win)
         }
         #[cfg(target_os = "macos")]
         {
             let _ = qh;
-            Some(LayerWindow::create_macos(role, namespace, x, y, w, h))
+            Some(LayerWindow::create_macos_with_input(
+                role,
+                namespace,
+                x,
+                y,
+                w,
+                h,
+                empty_input,
+            ))
         }
     }
 
+    #[allow(dead_code)]
     fn set_window_empty_input(&self, win: &LayerWindow, qh: &QueueHandle<Self>) {
         #[cfg(target_os = "linux")]
         if let Some(compositor) = &self.compositor {
@@ -1139,6 +1191,22 @@ impl AppState {
         {
             let _ = qh;
             win.set_empty_input_region_macos();
+        }
+    }
+
+    fn dismiss_context_bar(&mut self) {
+        if let Some(mut cb) = self.context_bar_state.take() {
+            if cb.voice_touch_id.take().is_some() {
+                release_voice_key(&mut self.input_engine, None);
+            }
+            #[cfg(target_os = "macos")]
+            if self.mac_pointer_grab.is_some() {
+                // 若当前正处于按住拖拽手势（例如在感应环/快捷圆环中心长按呼出全局轮盘），
+                // 绝不可在按住中途 close/orderOut 承载 mouseDown 的 GGPanel，否则 AppKit 会中断后续
+                // mouseDragged / mouseUp 事件流导致长按后无法滑动选扇区；先清空像素隐身，待松手后再销毁。
+                cb.window.clear_visual_contents_macos();
+                self.mac_deferred_destroy_windows.push(cb.window);
+            }
         }
     }
 
@@ -2144,12 +2212,7 @@ impl AppState {
         self.quick_ring_open = false;
         self.quick_ring_anchor = None;
         self.last_ball_tap_at = None;
-        if let Some(cb) = &mut self.context_bar_state {
-            if cb.voice_touch_id.take().is_some() {
-                release_voice_key(&mut self.input_engine, None);
-            }
-        }
-        self.context_bar_state = None;
+        self.dismiss_context_bar();
 
         let Some(bw) = &self.ball_win else {
             return;
@@ -2168,7 +2231,8 @@ impl AppState {
             items.len(),
         );
 
-        let Some(win) = self.create_overlay_window(
+        // 长按按住滑动期间（!sticky），触点抓取在底层浮球/感应环窗口上，轮盘在 orderFront 前即设为点击穿透
+        let Some(win) = self.create_overlay_window_with_input(
             SurfaceRole::Radial,
             "gesturegear-radial",
             qh,
@@ -2176,13 +2240,10 @@ impl AppState {
             layout.surf_y,
             layout.surf_w,
             layout.surf_h,
+            !sticky,
         ) else {
             return;
         };
-        if !sticky {
-            // 长按按住滑动期间，触点抓取在 ball_surface 上，轮盘本身保持点击穿透即可
-            self.set_window_empty_input(&win, qh);
-        }
 
         self.radial_state = Some(RadialMenuState {
             window: win,
@@ -4848,7 +4909,8 @@ impl AppState {
             self.last_ball_tap_at = None;
             self.close_radial_menu();
             self.selection_handles_state = None;
-            self.context_bar_state = None;
+            self.dismiss_context_bar();
+            self.last_context_ball_visual = None;
             self.disarm_touch_select();
             self.cancel_voice_tap_recording_if_active(conn);
             self.collapse_all_panels();
@@ -7127,8 +7189,17 @@ impl AppState {
                     tp.touch_indicator = Some((cx as f32, cy as f32));
                     tp.window.needs_redraw = true;
                 } else if !tp.two_finger_gesture {
-                    tp.touch_indicator = Some((lx as f32, ly as f32));
-                    tp.window.needs_redraw = true;
+                    let pr = tp.zones.pad_rect;
+                    let ind_x = lx.clamp(pr.0 + 6.0, (pr.0 + pr.2 - 6.0).max(pr.0 + 6.0)) as f32;
+                    let ind_y = ly.clamp(pr.1 + 6.0, (pr.1 + pr.3 - 6.0).max(pr.1 + 6.0)) as f32;
+                    let ind_changed = tp
+                        .touch_indicator
+                        .map(|(px, py)| (px - ind_x).abs() >= 0.6 || (py - ind_y).abs() >= 0.6)
+                        .unwrap_or(true);
+                    tp.touch_indicator = Some((ind_x, ind_y));
+                    if ind_changed {
+                        tp.window.needs_redraw = true;
+                    }
                     self.input_engine.move_pointer_accel(
                         dx,
                         dy,
@@ -8380,19 +8451,31 @@ impl AppState {
     }
 
     pub fn sync_context_ui(&mut self, qh: &QueueHandle<Self>) {
-        if let Some(bw) = &mut self.ball_win {
-            bw.needs_redraw = true;
-        }
         if !self.quick_ring_open {
             self.quick_ring_anchor = None;
         }
-        if self.ball_hidden && !self.quick_ring_open {
-            if let Some(cb) = &mut self.context_bar_state {
-                if cb.voice_touch_id.take().is_some() {
-                    release_voice_key(&mut self.input_engine, None);
-                }
+        let effective_orb_vis = if self.quick_ring_open && self.context_engine.ring.is_none() {
+            BallOrbVisual {
+                center_icon: Some('✦'),
+                tint: Some(ContextThemeTint::Content),
+                badge_text: None,
+                badge_clickable_to_expand: false,
             }
-            self.context_bar_state = None;
+        } else {
+            self.context_engine.orb_visual.clone()
+        };
+        let next_ball_vis = (
+            effective_orb_vis,
+            self.context_engine.last_snapshot.touch_select_armed,
+        );
+        if self.last_context_ball_visual.as_ref() != Some(&next_ball_vis) {
+            self.last_context_ball_visual = Some(next_ball_vis);
+            if let Some(bw) = &mut self.ball_win {
+                bw.needs_redraw = true;
+            }
+        }
+        if self.ball_hidden && !self.quick_ring_open {
+            self.dismiss_context_bar();
             self.selection_handles_state = None;
             return;
         }
@@ -8403,12 +8486,7 @@ impl AppState {
 
         // 当长按/右键全局快捷轮盘处于展开态时，隐藏智能感应环以避免任何界面重叠
         if self.radial_state.is_some() {
-            if let Some(cb) = &mut self.context_bar_state {
-                if cb.voice_touch_id.take().is_some() {
-                    release_voice_key(&mut self.input_engine, None);
-                }
-            }
-            self.context_bar_state = None;
+            self.dismiss_context_bar();
             return;
         }
 
@@ -8492,12 +8570,7 @@ impl AppState {
                 });
             }
         } else {
-            if let Some(cb) = &mut self.context_bar_state {
-                if cb.voice_touch_id.take().is_some() {
-                    release_voice_key(&mut self.input_engine, None);
-                }
-            }
-            self.context_bar_state = None;
+            self.dismiss_context_bar();
         }
     }
 
@@ -9171,7 +9244,7 @@ impl AppState {
                         crate::macos::gg_macos_window_set_ignores_mouse(hb.window.handle, true);
                     }
                     hb.window.needs_redraw = true;
-                } else if let Some(win) = self.create_overlay_window(
+                } else if let Some(win) = self.create_overlay_window_with_input(
                     SurfaceRole::HomeBarHud,
                     "gesturegear-home-bar-hud",
                     qh,
@@ -9179,8 +9252,8 @@ impl AppState {
                     hy,
                     HOME_BAR_WIN_W,
                     HOME_BAR_WIN_H,
+                    true,
                 ) {
-                    self.set_window_empty_input(&win, qh);
                     self.home_bar_state = Some(HomeBarState {
                         window: win,
                         visual: HomeBarVisualState {
@@ -9948,6 +10021,7 @@ impl AppState {
                 }
             }
             GG_EV_MOUSE_DOWN => {
+                self.mac_deferred_destroy_windows.clear();
                 let Some(role) = SurfaceRole::from_u32(ev.role) else {
                     return;
                 };
@@ -9956,7 +10030,6 @@ impl AppState {
                 };
                 let lx = ev.global_x - wx as f64;
                 let ly = ev.global_y - wy as f64;
-                let is_abs_touch = (ev.flags & 1) != 0;
 
                 match role {
                     SurfaceRole::Ball => {
@@ -9977,10 +10050,12 @@ impl AppState {
                             .unwrap_or(TrackpadHit::Background);
                         match hit {
                             TrackpadHit::MainPad => {
-                                self.input_engine.warp_to_target();
-                                if !is_abs_touch {
-                                    self.input_engine.set_mouse_dissociated(true);
-                                }
+                                let _ = self.input_engine.begin_trackpad_capture(
+                                    role as u32,
+                                    ev.win_id,
+                                    ev.global_x,
+                                    ev.global_y,
+                                );
                                 self.mac_pointer_grab = Some(MacPointerGrab::TrackpadMainPad {
                                     win_id: ev.win_id,
                                     virt_lx: lx,
@@ -9990,10 +10065,12 @@ impl AppState {
                             }
                             TrackpadHit::ScrollStrip => {
                                 let ret = (ev.global_x, ev.global_y);
-                                self.input_engine.warp_to_target();
-                                if !is_abs_touch {
-                                    self.input_engine.set_mouse_dissociated(true);
-                                }
+                                let warped = self.input_engine.begin_trackpad_capture(
+                                    role as u32,
+                                    ev.win_id,
+                                    ev.global_x,
+                                    ev.global_y,
+                                );
                                 self.mac_pointer_grab = Some(MacPointerGrab::ScrollStrip {
                                     role,
                                     win_id: ev.win_id,
@@ -10001,7 +10078,7 @@ impl AppState {
                                     virt_ly: ly,
                                     last_abs_global: ret,
                                     return_cursor: ret,
-                                    warped: true,
+                                    warped,
                                 });
                             }
                             _ => {
@@ -10039,10 +10116,12 @@ impl AppState {
                             .unwrap_or(false);
                         if is_wheel_strip {
                             let ret = (ev.global_x, ev.global_y);
-                            self.input_engine.warp_to_target();
-                            if !is_abs_touch {
-                                self.input_engine.set_mouse_dissociated(true);
-                            }
+                            let warped = self.input_engine.begin_trackpad_capture(
+                                role as u32,
+                                ev.win_id,
+                                ev.global_x,
+                                ev.global_y,
+                            );
                             self.mac_pointer_grab = Some(MacPointerGrab::ScrollStrip {
                                 role,
                                 win_id: ev.win_id,
@@ -10050,7 +10129,7 @@ impl AppState {
                                 virt_ly: ly,
                                 last_abs_global: ret,
                                 return_cursor: ret,
-                                warped: true,
+                                warped,
                             });
                         } else {
                             self.mac_pointer_grab = Some(MacPointerGrab::Standard {
@@ -10212,19 +10291,6 @@ impl AppState {
                             last_abs_global,
                         });
                         self.on_trackpad_touch_motion(-100, virt_lx, virt_ly, conn, qh);
-                        // 将触点光晕钳制在主触控矩形内部，避免长距离滑动时光点溢出边框
-                        if let Some(tp) = &mut self.trackpad_state {
-                            if let Some((ix, iy)) = tp.touch_indicator {
-                                let pr = tp.zones.pad_rect;
-                                let cx = (ix as f64)
-                                    .clamp(pr.0 + 6.0, pr.0 + pr.2 - 6.0)
-                                    as f32;
-                                let cy = (iy as f64)
-                                    .clamp(pr.1 + 6.0, pr.1 + pr.3 - 6.0)
-                                    as f32;
-                                tp.touch_indicator = Some((cx, cy));
-                            }
-                        }
                     }
                     Some(MacPointerGrab::ScrollStrip {
                         role,
@@ -10241,9 +10307,6 @@ impl AppState {
                         let raw_dy = if is_abs_touch {
                             let dy = ev.global_y - last_abs_global.1;
                             last_abs_global = (ev.global_x, ev.global_y);
-                            if warped {
-                                self.input_engine.warp_to_target();
-                            }
                             dy
                         } else {
                             ev.delta_y
@@ -10295,7 +10358,8 @@ impl AppState {
             }
             GG_EV_MOUSE_UP => {
                 let grab = self.mac_pointer_grab.take();
-                self.input_engine.set_mouse_dissociated(false);
+                self.mac_deferred_destroy_windows.clear();
+                self.input_engine.end_trackpad_capture();
                 match grab {
                     Some(MacPointerGrab::Standard { role, .. }) => match role {
                         SurfaceRole::Ball => self.on_ball_release(None, conn, qh),
@@ -11555,5 +11619,211 @@ mod tests {
         app.collapse_all_panels();
         assert_eq!(app.persist.panels_open, Some(false));
         assert_eq!(app.persist.last_layout.as_deref(), Some("agent+keyboard"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_context_ring_center_long_press_defers_window_destroy_and_preserves_radial_slide_selection() {
+        use crate::macos::{
+            GgMacRawEvent, PlatformConn, PlatformQh, GG_EV_MOUSE_DOWN, GG_EV_MOUSE_DRAGGED,
+            GG_EV_MOUSE_UP,
+        };
+
+        fn dummy_mac_window(role: SurfaceRole, win_id: u64, x: i32, y: i32, w: u32, h: u32) -> LayerWindow {
+            LayerWindow {
+                role,
+                win_id,
+                handle: ptr::null_mut(),
+                logical_w: w,
+                logical_h: h,
+                pos: SyncedPos::new(x, y),
+                configured: true,
+                configure_inflight: false,
+                needs_redraw: false,
+                pixmap: None,
+            }
+        }
+
+        let mut app = AppState::new(
+            AppConfig::default(),
+            false,
+            std::path::PathBuf::from("/tmp/gesturegear-test-macos-radial.toml"),
+        );
+        app.screen_w = 1440;
+        app.screen_h = 900;
+        let conn = PlatformConn;
+        let qh = PlatformQh::new();
+
+        let bsize = app.ball_surface_size();
+        let bx = 600i32;
+        let by = 400i32;
+        app.ball_win = Some(dummy_mac_window(SurfaceRole::Ball, 1, bx, by, bsize, bsize));
+
+        // 1. 验证 sync_context_ui 在浮球视觉状态未变化时不重复置位 needs_redraw
+        app.sync_context_ui(&qh);
+        assert_eq!(app.ball_win.as_ref().map(|w| w.needs_redraw), Some(true));
+        if let Some(bw) = &mut app.ball_win {
+            bw.needs_redraw = false;
+        }
+        app.sync_context_ui(&qh);
+        assert_eq!(app.ball_win.as_ref().map(|w| w.needs_redraw), Some(false));
+
+        // 2. 模拟悬浮球外圈展开 ContextBar 时，从中心圆盘按下长按并滑选轮盘扇区
+        let model = app
+            .context_engine
+            .build_quick_ring_model(&app.config.smart_context, false);
+        let cb_layout = ContextRingLayout::compute(
+            &model,
+            app.config.smart_context.scale,
+            app.screen_w,
+            app.screen_h,
+            (bx, by, bsize),
+            "ball",
+        );
+        app.quick_ring_open = true;
+        app.context_bar_state = Some(ContextBarState {
+            window: dummy_mac_window(
+                SurfaceRole::ContextBar,
+                2,
+                cb_layout.radial.surf_x,
+                cb_layout.radial.surf_y,
+                cb_layout.radial.surf_w,
+                cb_layout.radial.surf_h,
+            ),
+            layout: cb_layout,
+            model,
+            touches: HashMap::new(),
+            hovered_idx: None,
+            pressed_idx: None,
+            flash: None,
+            voice_touch_id: None,
+        });
+
+        let center_gx = bx as f64 + bsize as f64 * 0.5;
+        let center_gy = by as f64 + bsize as f64 * 0.5;
+
+        // 按下 ContextBar 中心圆盘
+        app.handle_macos_event(
+            GgMacRawEvent {
+                kind: GG_EV_MOUSE_DOWN,
+                role: SurfaceRole::ContextBar as u32,
+                win_id: 2,
+                global_x: center_gx,
+                global_y: center_gy,
+                local_x: 0.0,
+                local_y: 0.0,
+                delta_x: 0.0,
+                delta_y: 0.0,
+                width: 0,
+                height: 0,
+                scale: 2,
+                flags: 0,
+            },
+            &conn,
+            &qh,
+        );
+        assert!(matches!(app.ball_gesture, BallGesture::Pressed { .. }));
+        assert!(app.mac_pointer_grab.is_some());
+
+        // 模拟长按 320ms 到期展开轮盘：ContextBar 窗口必须暂存延迟销毁而非按住中途直接 drop
+        app.quick_ring_open = false;
+        app.dismiss_context_bar();
+        assert!(app.context_bar_state.is_none());
+        assert_eq!(app.mac_deferred_destroy_windows.len(), 1);
+
+        let items = vec![
+            RadialItemConfig {
+                label: "统一设置".into(),
+                action: "layout:collapse".into(),
+            },
+            RadialItemConfig {
+                label: "收起".into(),
+                action: "layout:collapse".into(),
+            },
+        ];
+        let rlayout = RadialLayout::compute(
+            center_gx as f32,
+            center_gy as f32,
+            app.screen_w,
+            app.screen_h,
+            app.config.radial.inner_radius,
+            app.config.radial.outer_radius,
+            items.len(),
+        );
+        let (a0, a1) = rlayout.sector_angles(0);
+        let mid_a = (a0 + a1) * 0.5;
+        let slide_r = (app.config.radial.inner_radius + app.config.radial.outer_radius) * 0.5;
+        let slide_gx = center_gx + (slide_r * mid_a.cos()) as f64;
+        let slide_gy = center_gy + (slide_r * mid_a.sin()) as f64;
+
+        app.ball_gesture = BallGesture::RadialHold {
+            touch_id: None,
+            origin_win_x: bx,
+            origin_win_y: by,
+        };
+        app.radial_state = Some(RadialMenuState {
+            window: dummy_mac_window(
+                SurfaceRole::Radial,
+                3,
+                rlayout.surf_x,
+                rlayout.surf_y,
+                rlayout.surf_w,
+                rlayout.surf_h,
+            ),
+            layout: rlayout,
+            items,
+            active_sector: None,
+            checked_sector: None,
+            sticky: false,
+        });
+
+        // 继续按住外滑到第 0 个扇区 -> 正常高亮选中
+        app.handle_macos_event(
+            GgMacRawEvent {
+                kind: GG_EV_MOUSE_DRAGGED,
+                role: SurfaceRole::ContextBar as u32,
+                win_id: 2,
+                global_x: slide_gx,
+                global_y: slide_gy,
+                local_x: 0.0,
+                local_y: 0.0,
+                delta_x: slide_gx - center_gx,
+                delta_y: slide_gy - center_gy,
+                width: 0,
+                height: 0,
+                scale: 2,
+                flags: 0,
+            },
+            &conn,
+            &qh,
+        );
+        assert_eq!(
+            app.radial_state.as_ref().and_then(|r| r.active_sector),
+            Some(0)
+        );
+
+        // 松手 -> 触发扇区动作关闭轮盘，并清理暂存的旧 ContextBar 窗口
+        app.handle_macos_event(
+            GgMacRawEvent {
+                kind: GG_EV_MOUSE_UP,
+                role: SurfaceRole::ContextBar as u32,
+                win_id: 2,
+                global_x: slide_gx,
+                global_y: slide_gy,
+                local_x: 0.0,
+                local_y: 0.0,
+                delta_x: 0.0,
+                delta_y: 0.0,
+                width: 0,
+                height: 0,
+                scale: 2,
+                flags: 0,
+            },
+            &conn,
+            &qh,
+        );
+        assert!(app.radial_state.is_none());
+        assert!(matches!(app.ball_gesture, BallGesture::Idle));
+        assert!(app.mac_deferred_destroy_windows.is_empty());
     }
 }
