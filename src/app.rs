@@ -55,7 +55,7 @@ use crate::config::{
     RadialItemConfig, ResolvedPalette, SavedLayoutGeometry,
 };
 use crate::config_ui::{
-    apply_config_hit, ConfigHit, ConfigUiLayout, ConfigUiState, TextOp, SAVED_FLASH,
+    apply_config_hit, ConfigHit, ConfigUiLayout, ConfigUiState, TextOp, ZoneSel, SAVED_FLASH,
     VOICE_KEY_PRESETS,
 };
 use crate::context::{
@@ -86,14 +86,15 @@ use crate::t9_engine::{
 #[cfg(target_os = "linux")]
 use crate::render::copy_pixmap_to_argb8888;
 use crate::render::{
-    draw_agent_config, draw_agent_pad, draw_ball, draw_context_ring, draw_home_bar,
-    draw_home_bar_grab_pill, draw_keyboard, draw_radial_menu, draw_selection_teardrop,
-    draw_settings, draw_trackpad, selection_handle_tip_from_window, selection_handle_window_origin,
-    settings_active_items_for_nav, settings_library_for_nav, ContextRingLayout, FontRenderer,
+    draw_agent_config, draw_agent_pad_ext, draw_ball, draw_context_pill_bar, draw_context_ring,
+    draw_home_bar, draw_home_bar_grab_pill, draw_keyboard, draw_radial_menu,
+    draw_selection_teardrop, draw_settings, draw_trackpad, selection_handle_tip_from_window,
+    selection_handle_window_origin, settings_active_items_for_view, settings_library_for_nav,
+    ContextOverlayLayout, ContextPillBarLayout, ContextRingLayout, FontRenderer,
     HomeBarVisualState, RadialHit, RadialLayout, SettingsCenterViewState, SettingsEditField,
     SettingsHit, SettingsNavTarget, SettingsRightTab, SettingsUiLayout, TrackpadHit, TrackpadZones,
     HOME_BAR_GRAB_H, HOME_BAR_GRAB_W, HOME_BAR_WIN_H, HOME_BAR_WIN_W, SEL_HANDLE_H, SEL_HANDLE_W,
-    SETTINGS_ACTION_TEMPLATES, SETTINGS_ITEM_STYLES, TRACKPAD_MIN_SCALE,
+    SETTINGS_ACTION_TEMPLATES, SETTINGS_ITEM_STYLES, THEME_PRESETS, TRACKPAD_MIN_SCALE,
 };
 use crate::updater::UpdaterHandle;
 
@@ -770,6 +771,7 @@ struct TrackpadState {
     btn_left_finger_held: bool,
     right_flash_until: Option<Instant>,
     touch_indicator: Option<(f32, f32)>,
+    last_resize_tap_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -810,6 +812,7 @@ struct KeyboardState {
     shortcut_flash: Option<(usize, Instant)>,
     /// 是否为 Agent 配置界面唤起的临时文本输入键盘（按键只改写配置，不注入到外部焦点窗口）
     aux_config_input: bool,
+    last_resize_tap_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -830,6 +833,7 @@ struct NineGridState {
     scroll_acc: f64,
     /// 最近一次九宫格文字/候选/空格点击的时间戳（用于高速连打防误触数字上滑）
     last_typing_input_at: Option<Instant>,
+    last_resize_tap_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -864,6 +868,8 @@ struct AgentPadState {
     scroll_indicator_y: Option<f32>,
     scroll_detent_acc: f64,
     config_ui: Option<ConfigUiState>,
+    inline_edit_mode: bool,
+    last_resize_tap_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -894,7 +900,7 @@ struct ContextBarTouchPoint {
 
 struct ContextBarState {
     window: LayerWindow,
-    layout: ContextRingLayout,
+    layout: ContextOverlayLayout,
     model: ContextRingModel,
     touches: HashMap<i32, ContextBarTouchPoint>,
     hovered_idx: Option<usize>,
@@ -981,6 +987,7 @@ pub struct AppState {
     agent_state: Option<AgentPadState>,
     settings_state: Option<SettingsState>,
     last_settings_nav: SettingsNavTarget,
+    last_input_deck_mode: ModeId,
     context_engine: ContextEngine,
     context_bar_state: Option<ContextBarState>,
     quick_ring_open: bool,
@@ -1037,6 +1044,14 @@ impl AppState {
             Arc::new(|| crate::request_stop()),
         );
 
+        let init_deck_mode = match config.default_keyboard.trim().to_ascii_lowercase().as_str() {
+            "keyboard" | "87" if modes.contains(ModeId::Keyboard) => ModeId::Keyboard,
+            "nine_grid" | "t9" if modes.contains(ModeId::NineGrid) => ModeId::NineGrid,
+            _ if modes.contains(ModeId::Agent) => ModeId::Agent,
+            _ if modes.contains(ModeId::NineGrid) => ModeId::NineGrid,
+            _ => ModeId::Keyboard,
+        };
+
         Self {
             running: true,
             config,
@@ -1087,6 +1102,7 @@ impl AppState {
             agent_state: None,
             settings_state: None,
             last_settings_nav: SettingsNavTarget::General,
+            last_input_deck_mode: init_deck_mode,
             context_engine: ContextEngine::new(),
             context_bar_state: None,
             quick_ring_open: false,
@@ -1613,13 +1629,45 @@ impl AppState {
             }
         }
         if let Some((tid, ox, oy)) = trigger_long_press {
-            self.ball_press_from_ring_hub = false;
+            let was_from_ring_hub = std::mem::replace(&mut self.ball_press_from_ring_hub, false);
             self.ball_gesture = BallGesture::RadialHold {
                 touch_id: tid,
                 origin_win_x: ox,
                 origin_win_y: oy,
             };
-            self.open_radial_menu(qh, false);
+            // 在静默微标模式 ("calm") 下，从未展开圆环的微标球直接按住外滑时，优先一笔滑选当前感知场景扇区；
+            // 若已处于圆环展开态并长按中心圆盘（或当前无感知场景），则展开全局快捷轮盘。
+            if !was_from_ring_hub
+                && self.config.smart_context.enabled
+                && self.config.smart_context.normalized_trigger_mode() == "calm"
+                && self.context_bar_state.is_none()
+            {
+                if let Some(ring) = &self.context_engine.ring {
+                    let ctx_items: Vec<RadialItemConfig> = ring
+                        .items
+                        .iter()
+                        .map(|it| RadialItemConfig {
+                            label: it.label.clone(),
+                            action: it.action.clone(),
+                        })
+                        .collect();
+                    if !ctx_items.is_empty() {
+                        self.open_radial_menu_with_items(
+                            qh,
+                            false,
+                            ctx_items,
+                            None,
+                            self.config.radial.outer_radius,
+                        );
+                    } else {
+                        self.open_radial_menu(qh, false);
+                    }
+                } else {
+                    self.open_radial_menu(qh, false);
+                }
+            } else {
+                self.open_radial_menu(qh, false);
+            }
         }
 
         // 2. 检查虚拟触控板右键闪烁复位
@@ -1923,19 +1971,35 @@ impl AppState {
                 let voice_active = self.voice_tap_recording || cb.voice_touch_id.is_some();
                 let palette = self.palette;
                 let font = &self.font;
-                cb.window.render_with(&shm, qh, scale, |pixmap, s| {
-                    draw_context_ring(
-                        pixmap,
-                        s,
-                        &layout,
-                        &model,
-                        hovered_idx,
-                        pressed_idx,
-                        flashing_idx,
-                        voice_active,
-                        &palette,
-                        font,
-                    );
+                cb.window.render_with(&shm, qh, scale, |pixmap, s| match &layout {
+                    ContextOverlayLayout::Ring(ring_layout) => {
+                        draw_context_ring(
+                            pixmap,
+                            s,
+                            ring_layout,
+                            &model,
+                            hovered_idx,
+                            pressed_idx,
+                            flashing_idx,
+                            voice_active,
+                            &palette,
+                            font,
+                        );
+                    }
+                    ContextOverlayLayout::PillBar(pill_layout) => {
+                        draw_context_pill_bar(
+                            pixmap,
+                            s,
+                            pill_layout,
+                            &model,
+                            hovered_idx,
+                            pressed_idx,
+                            flashing_idx,
+                            voice_active,
+                            &palette,
+                            font,
+                        );
+                    }
                 });
             }
         }
@@ -2084,8 +2148,9 @@ impl AppState {
                             }
                         }
                     }
+                    let inline_edit = ag.inline_edit_mode;
                     ag.window.render_with(&shm, qh, scale, |pixmap, s| {
-                        draw_agent_pad(
+                        draw_agent_pad_ext(
                             pixmap,
                             s,
                             &layout,
@@ -2094,6 +2159,7 @@ impl AppState {
                             voice_flash,
                             scroll_ind,
                             resizing,
+                            inline_edit,
                             kb_open,
                             mouse_open,
                             &palette,
@@ -2355,6 +2421,10 @@ impl AppState {
         qh: &QueueHandle<Self>,
     ) {
         let act = action.trim();
+        if act.starts_with("ctx:") {
+            self.execute_context_action(act, conn, qh);
+            return;
+        }
         if Self::is_layout_picker_action(act) {
             self.open_layout_picker(qh);
             return;
@@ -3278,6 +3348,13 @@ impl AppState {
         }
 
         self.active_layout_key = Some(clean_key.clone());
+        if want_agent {
+            self.last_input_deck_mode = ModeId::Agent;
+        } else if want_t9 {
+            self.last_input_deck_mode = ModeId::NineGrid;
+        } else if want_kb {
+            self.last_input_deck_mode = ModeId::Keyboard;
+        }
         if target_panels.len() == 1 {
             self.modes.set_mode(target_panels[0]);
             self.persist.last_mode = Some(target_panels[0]);
@@ -3320,7 +3397,146 @@ impl AppState {
         self.reevaluate_cached_context(qh);
     }
 
-    /// 面板顶栏快捷按钮：在当前布局中同屏开关指定面板（例如在 Agent 上点 [87键] 即同屏并排展开/收起 87 键）
+    /// 三合一输入台分段胶囊：原地切换 `Agent / 九宫格 / 全键盘`（保持同屏的虚拟触控板不变，并继承当前输入台位置）
+    pub fn switch_input_deck_mode(&mut self, target: ModeId, qh: &QueueHandle<Self>) {
+        if !matches!(target, ModeId::Agent | ModeId::NineGrid | ModeId::Keyboard)
+            || !self.modes.contains(target)
+        {
+            return;
+        }
+        self.last_input_deck_mode = target;
+        if self.is_panel_open(target)
+            && !self
+                .open_panels()
+                .iter()
+                .any(|&m| m != ModeId::Mouse && m != target)
+        {
+            return;
+        }
+
+        let cur_deck_origin = self
+            .agent_state
+            .as_ref()
+            .map(|ag| (ag.window.pos.target_x, ag.window.pos.target_y))
+            .or_else(|| {
+                self.nine_grid_state
+                    .as_ref()
+                    .map(|ng| (ng.window.pos.target_x, ng.window.pos.target_y))
+            })
+            .or_else(|| {
+                self.keyboard_state.as_ref().and_then(|kb| {
+                    if kb.aux_config_input {
+                        None
+                    } else {
+                        Some((kb.window.pos.target_x, kb.window.pos.target_y))
+                    }
+                })
+            });
+        let cur_mouse_placement = self.trackpad_state.as_ref().map(|tp| PanelPlacement {
+            x: tp.window.pos.target_x,
+            y: tp.window.pos.target_y,
+            scale: tp.zones.scale as f32,
+        });
+
+        let mut next = Vec::with_capacity(2);
+        if self.is_panel_open(ModeId::Mouse) {
+            next.push(ModeId::Mouse);
+        }
+        next.push(target);
+        let next = canonical_panels(&next);
+        let key = canonical_layout_key(&next);
+        let target_base_scale = self.configured_base_scale(target);
+
+        if let Some((dx, dy)) = cur_deck_origin {
+            let entry = self
+                .persist
+                .layouts
+                .entry(key.clone())
+                .or_insert_with(SavedLayoutGeometry::default);
+            if entry.get(target).is_none() {
+                entry.set(
+                    target,
+                    PanelPlacement {
+                        x: dx,
+                        y: dy,
+                        scale: target_base_scale,
+                    },
+                );
+            }
+            if let Some(mp) = cur_mouse_placement {
+                if entry.get(ModeId::Mouse).is_none() {
+                    entry.set(ModeId::Mouse, mp);
+                }
+            }
+        }
+
+        self.apply_layout(&key, &next, qh);
+    }
+
+    /// 虚拟触控板顶栏 `[⌨]` 按钮：同屏一键展开或收起上次使用的三合一输入台
+    pub fn toggle_input_deck_from_trackpad(&mut self, qh: &QueueHandle<Self>) {
+        let open = self.open_panels();
+        let any_deck_open = open
+            .iter()
+            .any(|m| matches!(m, ModeId::Agent | ModeId::NineGrid | ModeId::Keyboard));
+        if any_deck_open {
+            if self.is_panel_open(ModeId::Mouse) {
+                self.apply_layout("mouse", &[ModeId::Mouse], qh);
+            } else {
+                self.collapse_all_panels();
+            }
+        } else {
+            let deck = if self.modes.contains(self.last_input_deck_mode) {
+                self.last_input_deck_mode
+            } else if self.modes.contains(ModeId::Agent) {
+                ModeId::Agent
+            } else if self.modes.contains(ModeId::NineGrid) {
+                ModeId::NineGrid
+            } else {
+                ModeId::Keyboard
+            };
+            self.toggle_panel_in_layout(deck, qh);
+        }
+    }
+
+    /// 实时刷新全局主题调色板并通知所有可见毛玻璃浮层立即重绘
+    pub fn refresh_theme_palette(&mut self) {
+        self.palette = self.config.resolve_palette();
+        if let Some(bw) = &mut self.ball_win {
+            bw.needs_redraw = true;
+        }
+        if let Some(rs) = &mut self.radial_state {
+            rs.window.needs_redraw = true;
+        }
+        if let Some(cb) = &mut self.context_bar_state {
+            cb.window.needs_redraw = true;
+        }
+        if let Some(hb) = &mut self.home_bar_state {
+            hb.window.needs_redraw = true;
+        }
+        if let Some(st) = &mut self.settings_state {
+            st.window.needs_redraw = true;
+        }
+        self.mark_all_open_panels_dirty();
+    }
+
+    /// 动态调整悬浮球尺寸并同步环绕浮层坐标
+    pub fn resize_ball_window(&mut self, qh: &QueueHandle<Self>) {
+        let bsize = self.ball_surface_size();
+        let mut new_pos: Option<(i32, i32)> = None;
+        if let Some(bw) = &self.ball_win {
+            new_pos = Some(self.clamp_ball_pos(bw.pos.target_x, bw.pos.target_y));
+        }
+        if let (Some((bx, by)), Some(bw)) = (new_pos, self.ball_win.as_mut()) {
+            bw.request_resize_and_move(bsize, bsize, bx, by);
+            bw.needs_redraw = true;
+        }
+        if let Some((bx, by)) = new_pos {
+            self.reposition_context_bar_for_ball(bx, by, qh);
+        }
+    }
+
+    /// 面板顶栏快捷按钮：在当前布局中同屏开关指定面板（例如在 Agent 上点 [触控] 即同屏并排展开/收起虚拟触控板）
     pub fn toggle_panel_in_layout(&mut self, panel: ModeId, qh: &QueueHandle<Self>) {
         if panel == ModeId::Ball || !self.modes.contains(panel) {
             return;
@@ -3521,7 +3737,7 @@ impl AppState {
         self.last_ball_tap_at = Some(Instant::now());
         if self.config.smart_context.enabled && self.context_engine.manual_collapsed {
             self.context_engine.manual_collapsed = false;
-            self.quick_ring_open = false;
+            self.quick_ring_open = self.config.smart_context.normalized_trigger_mode() != "auto";
             self.reevaluate_cached_context(qh);
         } else {
             self.quick_ring_anchor = None;
@@ -3590,6 +3806,7 @@ impl AppState {
                 repeat_state: None,
                 shortcut_flash: None,
                 aux_config_input: false,
+                last_resize_tap_at: None,
             });
         }
 
@@ -3729,6 +3946,7 @@ impl AppState {
                 resize_grab: None,
                 scroll_acc: 0.0,
                 last_typing_input_at: None,
+                last_resize_tap_at: None,
             });
         }
 
@@ -4275,6 +4493,7 @@ impl AppState {
         let flick_enabled = self.config.nine_grid.flick_up_number;
 
         let mut close_panel = false;
+        let mut switch_deck: Option<ModeId> = None;
         let mut toggle_panel: Option<ModeId> = None;
         let mut open_settings = false;
         let mut scale_request: Option<f32> = None;
@@ -4302,6 +4521,7 @@ impl AppState {
             ng.window.needs_redraw = true;
 
             if bubble_pick.is_none() {
+                let release_now = Instant::now();
                 match pt.hit {
                     NineGridHit::HeaderDrag => {
                         ng.header_grab = None;
@@ -4309,14 +4529,28 @@ impl AppState {
                     }
                     NineGridHit::ResizeHandle => {
                         ng.resize_grab = None;
+                        if pt.stroke.max_move < 10.0 {
+                            if ng
+                                .last_resize_tap_at
+                                .map(|t| release_now.duration_since(t) <= Duration::from_millis(380))
+                                .unwrap_or(false)
+                            {
+                                ng.last_resize_tap_at = None;
+                                scale_request = Some(default_scale);
+                            } else {
+                                ng.last_resize_tap_at = Some(release_now);
+                            }
+                        } else {
+                            ng.last_resize_tap_at = None;
+                        }
                         save_geom = true;
                     }
                     NineGridHit::CloseBtn if pt.stroke.max_move < 20.0 => close_panel = true,
                     NineGridHit::SwitchKeyboardBtn if pt.stroke.max_move < 20.0 => {
-                        toggle_panel = Some(ModeId::Keyboard);
+                        switch_deck = Some(ModeId::Keyboard);
                     }
                     NineGridHit::SwitchAgentBtn if pt.stroke.max_move < 20.0 => {
-                        toggle_panel = Some(ModeId::Agent);
+                        switch_deck = Some(ModeId::Agent);
                     }
                     NineGridHit::SwitchMouseBtn if pt.stroke.max_move < 20.0 => {
                         toggle_panel = Some(ModeId::Mouse);
@@ -4340,6 +4574,10 @@ impl AppState {
 
         if close_panel {
             self.close_single_panel(ModeId::NineGrid, qh);
+            return;
+        }
+        if let Some(deck_mode) = switch_deck {
+            self.switch_input_deck_mode(deck_mode, qh);
             return;
         }
         if let Some(panel) = toggle_panel {
@@ -4704,6 +4942,8 @@ impl AppState {
                 scroll_indicator_y: None,
                 scroll_detent_acc: 0.0,
                 config_ui: None,
+                inline_edit_mode: false,
+                last_resize_tap_at: None,
             });
         }
 
@@ -4878,6 +5118,22 @@ impl AppState {
         let hidden = self.ball_hidden;
         let t9_open = self.nine_grid_state.is_some();
         let edge_cfg = self.config.edge_gesture.clone();
+        let theme_preset = self.config.theme.preset.clone();
+        let panel_alpha = self.config.theme.panel_alpha;
+        let ball_diameter = self.config.ball_diameter;
+        let global_radial = self.config.radial.items.clone();
+        let t9_en = matches!(
+            self.config
+                .nine_grid
+                .default_sub_mode
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "en" | "english"
+        );
+        let t9_flick = self.config.nine_grid.flick_up_number;
+        let tp_sens = self.config.trackpad.sensitivity;
+        let tp_nat = self.config.trackpad.natural_scroll;
         if let Some(st) = &mut self.settings_state {
             st.view.voice_key_short = short_key;
             st.view.voice_mode_tap = mode_tap;
@@ -4885,6 +5141,14 @@ impl AppState {
             st.view.ball_hidden = hidden;
             st.view.nine_grid_open = t9_open;
             st.view.edge_cfg = edge_cfg;
+            st.view.theme_preset = theme_preset;
+            st.view.panel_alpha = panel_alpha;
+            st.view.ball_diameter = ball_diameter;
+            st.view.global_radial_items = global_radial;
+            st.view.t9_default_en = t9_en;
+            st.view.t9_flick_num = t9_flick;
+            st.view.tp_sensitivity = tp_sens;
+            st.view.tp_natural_scroll = tp_nat;
             st.window.needs_redraw = true;
         }
     }
@@ -5027,7 +5291,35 @@ impl AppState {
         }
     }
 
-    fn open_agent_config_ui(&mut self, _qh: &QueueHandle<Self>) {
+    fn map_flat_agent_card_to_zone(&self, profile_idx: usize, flat_idx: usize) -> Option<(ZoneSel, usize)> {
+        let p_count = self.config.agent.profiles.len();
+        if p_count == 0 {
+            return None;
+        }
+        let profile = &self.config.agent.profiles[profile_idx.min(p_count - 1)];
+        let left_len = profile.left_zone.items.len();
+        if flat_idx < left_len {
+            return Some((ZoneSel::Left, flat_idx));
+        }
+        let mut rem = flat_idx - left_len;
+        for (zi, z) in profile.zones.iter().enumerate() {
+            if rem < z.items.len() {
+                return Some((ZoneSel::Main(zi), rem));
+            }
+            rem -= z.items.len();
+        }
+        None
+    }
+
+    fn open_agent_config_ui(&mut self, qh: &QueueHandle<Self>) {
+        self.open_agent_config_ui_at(None, qh);
+    }
+
+    fn open_agent_config_ui_at(
+        &mut self,
+        focus_card: Option<(ZoneSel, usize)>,
+        _qh: &QueueHandle<Self>,
+    ) {
         let Some((profile_idx, cur_scale)) = self.agent_state.as_ref().and_then(|ag| {
             if ag.config_ui.is_none() {
                 Some((ag.profile_idx, ag.layout.scale))
@@ -5038,8 +5330,14 @@ impl AppState {
             return;
         };
         let mut cu = ConfigUiState::new(profile_idx, cur_scale);
+        if let Some((zone_sel, local_idx)) = focus_card {
+            cu.zone_sel = zone_sel;
+            cu.card_idx = local_idx;
+            cu.list_scroll = local_idx.saturating_sub(2);
+        }
         cu.ensure_indices(&self.config.agent);
         if let Some(ag) = &mut self.agent_state {
+            ag.inline_edit_mode = false;
             ag.config_ui = Some(cu);
             ag.repeat_state = None;
             ag.card_flash = None;
@@ -5120,6 +5418,7 @@ impl AppState {
             repeat_state: None,
             shortcut_flash: None,
             aux_config_input: true,
+            last_resize_tap_at: None,
         });
     }
 
@@ -5284,6 +5583,7 @@ impl AppState {
                 btn_left_finger_held: false,
                 right_flash_until: None,
                 touch_indicator: None,
+                last_resize_tap_at: None,
             });
         }
 
@@ -5459,6 +5759,15 @@ impl AppState {
             return;
         }
 
+        let t9_en = matches!(
+            self.config
+                .nine_grid
+                .default_sub_mode
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "en" | "english"
+        );
         let mut view = SettingsCenterViewState {
             nav: desired_nav,
             voice_key_short: format_voice_key_short(&self.config.agent.voice_key),
@@ -5467,6 +5776,14 @@ impl AppState {
             ball_hidden: self.ball_hidden,
             nine_grid_open: self.nine_grid_state.is_some(),
             edge_cfg: self.config.edge_gesture.clone(),
+            theme_preset: self.config.theme.preset.clone(),
+            panel_alpha: self.config.theme.panel_alpha,
+            ball_diameter: self.config.ball_diameter,
+            global_radial_items: self.config.radial.items.clone(),
+            t9_default_en: t9_en,
+            t9_flick_num: self.config.nine_grid.flick_up_number,
+            tp_sensitivity: self.config.trackpad.sensitivity,
+            tp_natural_scroll: self.config.trackpad.natural_scroll,
             ..SettingsCenterViewState::default()
         };
         view.clamp_for_config(&self.config.smart_context);
@@ -5520,17 +5837,8 @@ impl AppState {
     }
 
     fn recompute_settings_layout(&mut self) {
-        let short_key = format_voice_key_short(&self.config.agent.voice_key);
-        let mode_tap = self.is_voice_tap_mode();
-        let capturing = self.capturing_voice_key;
-        let hidden = self.ball_hidden;
-        let edge_cfg = self.config.edge_gesture.clone();
+        self.sync_settings_view_meta();
         if let Some(st) = &mut self.settings_state {
-            st.view.voice_key_short = short_key;
-            st.view.voice_mode_tap = mode_tap;
-            st.view.capturing_voice_key = capturing;
-            st.view.ball_hidden = hidden;
-            st.view.edge_cfg = edge_cfg;
             st.view.clamp_for_config(&self.config.smart_context);
             self.last_settings_nav = st.view.nav;
             st.layout = SettingsUiLayout::compute(
@@ -5587,14 +5895,36 @@ impl AppState {
 
     fn read_settings_field_value(&self, nav: SettingsNavTarget, sel_idx: usize, field: SettingsEditField) -> String {
         match field {
-            SettingsEditField::ItemLabel => settings_active_items_for_nav(&self.config.smart_context, nav)
-                .get(sel_idx)
-                .map(|i| i.label.clone())
-                .unwrap_or_default(),
-            SettingsEditField::ItemAction => settings_active_items_for_nav(&self.config.smart_context, nav)
-                .get(sel_idx)
-                .map(|i| i.action.clone())
-                .unwrap_or_default(),
+            SettingsEditField::ItemLabel => {
+                if nav == SettingsNavTarget::GlobalRing {
+                    self.config
+                        .radial
+                        .items
+                        .get(sel_idx)
+                        .map(|i| i.label.clone())
+                        .unwrap_or_default()
+                } else {
+                    crate::render::settings_active_items_for_nav(&self.config.smart_context, nav)
+                        .get(sel_idx)
+                        .map(|i| i.label.clone())
+                        .unwrap_or_default()
+                }
+            }
+            SettingsEditField::ItemAction => {
+                if nav == SettingsNavTarget::GlobalRing {
+                    self.config
+                        .radial
+                        .items
+                        .get(sel_idx)
+                        .map(|i| i.action.clone())
+                        .unwrap_or_default()
+                } else {
+                    crate::render::settings_active_items_for_nav(&self.config.smart_context, nav)
+                        .get(sel_idx)
+                        .map(|i| i.action.clone())
+                        .unwrap_or_default()
+                }
+            }
             SettingsEditField::AppSceneName => match nav {
                 SettingsNavTarget::AppScene(idx) => self
                     .config
@@ -5624,8 +5954,30 @@ impl AppState {
     {
         match nav {
             SettingsNavTarget::General
+            | SettingsNavTarget::InputDeck
             | SettingsNavTarget::EdgeGestures
             | SettingsNavTarget::Updates => false,
+            SettingsNavTarget::GlobalRing => {
+                let mut list: Vec<ContextActionItemConfig> = self
+                    .config
+                    .radial
+                    .items
+                    .iter()
+                    .map(|it| ContextActionItemConfig::new(&it.label, &it.action, "normal"))
+                    .collect();
+                if f(&mut list) {
+                    self.config.radial.items = list
+                        .into_iter()
+                        .map(|it| RadialItemConfig {
+                            label: it.label,
+                            action: it.action,
+                        })
+                        .collect();
+                    true
+                } else {
+                    false
+                }
+            }
             SettingsNavTarget::BuiltinScene(idx) => {
                 let sc = ALL_CONTEXT_SCENES[idx.min(ALL_CONTEXT_SCENES.len() - 1)];
                 let mut list = resolved_builtin_scene_items(&self.config.smart_context, sc);
@@ -5826,7 +6178,7 @@ impl AppState {
         let has_active_item = self
             .settings_state
             .as_ref()
-            .map(|st| !settings_active_items_for_nav(&self.config.smart_context, st.view.nav).is_empty())
+            .map(|st| !settings_active_items_for_view(&self.config.smart_context, &st.view).is_empty())
             .unwrap_or(false);
         let upd_status = self.updater.status();
         if let Some(st) = &mut self.settings_state {
@@ -5957,7 +6309,38 @@ impl AppState {
 
             match hit {
                 SettingsHit::SelectNav(target) => {
+                    if matches!(target, SettingsNavTarget::AppScene(_))
+                        && self.config.smart_context.app_scenes.is_empty()
+                    {
+                        let snap = &self.context_engine.last_snapshot;
+                        let (init_name, init_match) =
+                            if !snap.is_finder && !snap.app_name.trim().is_empty() {
+                                let m = if !snap.bundle_id.trim().is_empty() {
+                                    snap.bundle_id.clone()
+                                } else {
+                                    snap.app_name.clone()
+                                };
+                                (snap.app_name.clone(), m)
+                            } else {
+                                ("自定义应用 1".into(), String::new())
+                            };
+                        self.config
+                            .smart_context
+                            .app_scenes
+                            .push(CustomAppSceneConfig {
+                                name: init_name,
+                                app_match: init_match,
+                                ..CustomAppSceneConfig::default()
+                            });
+                        config_changed = true;
+                        context_changed = true;
+                    }
                     if let Some(st) = &mut self.settings_state {
+                        if let SettingsNavTarget::BuiltinScene(idx) = target {
+                            if idx < 7 {
+                                st.view.last_finder_scene_idx = idx;
+                            }
+                        }
                         st.view.nav = target;
                         st.view.selected_item_idx = 0;
                         st.view.active_scroll = 0;
@@ -5965,6 +6348,142 @@ impl AppState {
                         st.view.notes_scroll = 0;
                         st.view.right_tab = SettingsRightTab::Library;
                     }
+                }
+                SettingsHit::SelectThemePreset(p_idx) => {
+                    if let Some(&(preset_key, _)) = THEME_PRESETS.get(p_idx) {
+                        if !self.config.theme.preset.eq_ignore_ascii_case(preset_key) {
+                            self.config.theme.preset = preset_key.to_string();
+                            self.refresh_theme_palette();
+                            config_changed = true;
+                        }
+                    }
+                }
+                SettingsHit::PanelAlphaOut => {
+                    let next = (self.config.theme.panel_alpha - 0.05).clamp(0.55, 1.0);
+                    if (next - self.config.theme.panel_alpha).abs() > 0.004 {
+                        self.config.theme.panel_alpha = (next * 100.0).round() / 100.0;
+                        self.refresh_theme_palette();
+                        config_changed = true;
+                    }
+                }
+                SettingsHit::PanelAlphaIn => {
+                    let next = (self.config.theme.panel_alpha + 0.05).clamp(0.55, 1.0);
+                    if (next - self.config.theme.panel_alpha).abs() > 0.004 {
+                        self.config.theme.panel_alpha = (next * 100.0).round() / 100.0;
+                        self.refresh_theme_palette();
+                        config_changed = true;
+                    }
+                }
+                SettingsHit::BallSizeOut => {
+                    let next = self.config.ball_diameter.saturating_sub(4).clamp(38, 84);
+                    if next != self.config.ball_diameter {
+                        self.config.ball_diameter = next;
+                        self.resize_ball_window(qh);
+                        config_changed = true;
+                    }
+                }
+                SettingsHit::BallSizeIn => {
+                    let next = (self.config.ball_diameter + 4).clamp(38, 84);
+                    if next != self.config.ball_diameter {
+                        self.config.ball_diameter = next;
+                        self.resize_ball_window(qh);
+                        config_changed = true;
+                    }
+                }
+                SettingsHit::TriggerCalm => {
+                    if self.config.smart_context.normalized_trigger_mode() != "calm"
+                        || !self.config.smart_context.enabled
+                    {
+                        self.config.smart_context.enabled = true;
+                        self.config.smart_context.trigger_mode = "calm".into();
+                        self.quick_ring_open = false;
+                        self.context_engine.manual_collapsed = false;
+                        config_changed = true;
+                        context_changed = true;
+                    }
+                }
+                SettingsHit::TriggerPill => {
+                    if self.config.smart_context.normalized_trigger_mode() != "pill"
+                        || !self.config.smart_context.enabled
+                    {
+                        self.config.smart_context.enabled = true;
+                        self.config.smart_context.trigger_mode = "pill".into();
+                        self.quick_ring_open = false;
+                        self.context_engine.manual_collapsed = false;
+                        config_changed = true;
+                        context_changed = true;
+                    }
+                }
+                SettingsHit::TriggerAuto => {
+                    if self.config.smart_context.normalized_trigger_mode() != "auto"
+                        || !self.config.smart_context.enabled
+                    {
+                        self.config.smart_context.enabled = true;
+                        self.config.smart_context.trigger_mode = "auto".into();
+                        self.quick_ring_open = false;
+                        self.context_engine.manual_collapsed = false;
+                        config_changed = true;
+                        context_changed = true;
+                    }
+                }
+                SettingsHit::T9LangZh => {
+                    if !self
+                        .config
+                        .nine_grid
+                        .default_sub_mode
+                        .eq_ignore_ascii_case("zh")
+                    {
+                        self.config.nine_grid.default_sub_mode = "zh".into();
+                        if let Some(eng) = &mut self.t9_engine {
+                            eng.clear_composition();
+                            eng.sub_mode = T9SubMode::ZhT9;
+                            eng.primary_lang = T9SubMode::ZhT9;
+                        }
+                        self.refresh_nine_grid_layout();
+                        config_changed = true;
+                    }
+                }
+                SettingsHit::T9LangEn => {
+                    if !self
+                        .config
+                        .nine_grid
+                        .default_sub_mode
+                        .eq_ignore_ascii_case("en")
+                    {
+                        self.config.nine_grid.default_sub_mode = "en".into();
+                        if let Some(eng) = &mut self.t9_engine {
+                            eng.clear_composition();
+                            eng.sub_mode = T9SubMode::EnT9;
+                            eng.primary_lang = T9SubMode::EnT9;
+                        }
+                        self.refresh_nine_grid_layout();
+                        config_changed = true;
+                    }
+                }
+                SettingsHit::ToggleT9FlickNumber => {
+                    self.config.nine_grid.flick_up_number = !self.config.nine_grid.flick_up_number;
+                    if let Some(ng) = &mut self.nine_grid_state {
+                        ng.window.needs_redraw = true;
+                    }
+                    config_changed = true;
+                }
+                SettingsHit::TrackpadSensOut => {
+                    let next = (self.config.trackpad.sensitivity - 0.2).clamp(0.6, 4.0);
+                    if (next - self.config.trackpad.sensitivity).abs() > 0.01 {
+                        self.config.trackpad.sensitivity = (next * 10.0).round() / 10.0;
+                        config_changed = true;
+                    }
+                }
+                SettingsHit::TrackpadSensIn => {
+                    let next = (self.config.trackpad.sensitivity + 0.2).clamp(0.6, 4.0);
+                    if (next - self.config.trackpad.sensitivity).abs() > 0.01 {
+                        self.config.trackpad.sensitivity = (next * 10.0).round() / 10.0;
+                        config_changed = true;
+                    }
+                }
+                SettingsHit::ToggleTrackpadNaturalScroll => {
+                    self.config.trackpad.natural_scroll = !self.config.trackpad.natural_scroll;
+                    config_changed = true;
                 }
                 SettingsHit::NavScrollPrev => {
                     if let Some(st) = &mut self.settings_state {
@@ -6026,13 +6545,37 @@ impl AppState {
                     self.toggle_panel_in_layout(ModeId::Mouse, qh);
                 }
                 SettingsHit::ToggleNineGridPanel => {
-                    self.toggle_panel_in_layout(ModeId::NineGrid, qh);
+                    if cur_nav == SettingsNavTarget::InputDeck {
+                        if self.is_panel_open(ModeId::NineGrid) {
+                            self.close_single_panel(ModeId::NineGrid, qh);
+                        } else {
+                            self.switch_input_deck_mode(ModeId::NineGrid, qh);
+                        }
+                    } else {
+                        self.toggle_panel_in_layout(ModeId::NineGrid, qh);
+                    }
                 }
                 SettingsHit::ToggleKeyboardPanel => {
-                    self.toggle_panel_in_layout(ModeId::Keyboard, qh);
+                    if cur_nav == SettingsNavTarget::InputDeck {
+                        if self.is_panel_open(ModeId::Keyboard) {
+                            self.close_single_panel(ModeId::Keyboard, qh);
+                        } else {
+                            self.switch_input_deck_mode(ModeId::Keyboard, qh);
+                        }
+                    } else {
+                        self.toggle_panel_in_layout(ModeId::Keyboard, qh);
+                    }
                 }
                 SettingsHit::ToggleAgentPanel => {
-                    self.toggle_panel_in_layout(ModeId::Agent, qh);
+                    if cur_nav == SettingsNavTarget::InputDeck {
+                        if self.is_panel_open(ModeId::Agent) {
+                            self.close_single_panel(ModeId::Agent, qh);
+                        } else {
+                            self.switch_input_deck_mode(ModeId::Agent, qh);
+                        }
+                    } else {
+                        self.toggle_panel_in_layout(ModeId::Agent, qh);
+                    }
                 }
                 SettingsHit::RetileLayout => {
                     self.retile_current_layout(qh);
@@ -6351,11 +6894,21 @@ impl AppState {
                         }
                     }
                     SettingsNavTarget::General
+                    | SettingsNavTarget::GlobalRing
+                    | SettingsNavTarget::InputDeck
                     | SettingsNavTarget::EdgeGestures
                     | SettingsNavTarget::Updates => {}
                 },
                 SettingsHit::ResetCurrentScene => {
-                    if let SettingsNavTarget::BuiltinScene(idx) = cur_nav {
+                    if cur_nav == SettingsNavTarget::GlobalRing {
+                        self.config.radial.items = crate::config::RadialConfig::default().items;
+                        if let Some(st) = &mut self.settings_state {
+                            st.view.selected_item_idx = 0;
+                            st.view.active_scroll = 0;
+                        }
+                        config_changed = true;
+                        context_changed = true;
+                    } else if let SettingsNavTarget::BuiltinScene(idx) = cur_nav {
                         let sc = ALL_CONTEXT_SCENES[idx.min(ALL_CONTEXT_SCENES.len() - 1)];
                         let key = sc.config_key();
                         self.config.smart_context.scene_items.remove(key);
@@ -7284,6 +7837,20 @@ impl AppState {
                 TrackpadHit::ResizeHandle => {
                     tp.resize_grab = None;
                     tp.window.needs_redraw = true;
+                    if pt.max_move < 10.0 {
+                        if tp
+                            .last_resize_tap_at
+                            .map(|t| now.duration_since(t) <= Duration::from_millis(380))
+                            .unwrap_or(false)
+                        {
+                            tp.last_resize_tap_at = None;
+                            scale_request = Some(default_scale);
+                        } else {
+                            tp.last_resize_tap_at = Some(now);
+                        }
+                    } else {
+                        tp.last_resize_tap_at = None;
+                    }
                     should_save_geom = true;
                 }
                 TrackpadHit::BtnLeft => {
@@ -7357,7 +7924,11 @@ impl AppState {
             self.open_settings_window(qh);
         }
         if let Some(panel) = toggle_panel {
-            self.toggle_panel_in_layout(panel, qh);
+            if panel == ModeId::Agent {
+                self.toggle_input_deck_from_trackpad(qh);
+            } else {
+                self.toggle_panel_in_layout(panel, qh);
+            }
         }
         if should_close_trackpad {
             self.close_single_panel(ModeId::Mouse, qh);
@@ -7732,6 +8303,7 @@ impl AppState {
         let route_to_config_text =
             aux_input || self.is_agent_config_editing() || self.is_settings_editing();
         let mut toggle_panel: Option<ModeId> = None;
+        let mut switch_deck: Option<ModeId> = None;
         let mut should_close_keyboard = false;
         let mut scale_request: Option<f32> = None;
         let mut should_save_geom = false;
@@ -7773,12 +8345,12 @@ impl AppState {
                 }
                 KeyboardHit::SwitchAgentBtn => {
                     if pt.max_move < 20.0 && !kb.aux_config_input {
-                        toggle_panel = Some(ModeId::Agent);
+                        switch_deck = Some(ModeId::Agent);
                     }
                 }
                 KeyboardHit::SwitchNineGridBtn => {
                     if pt.max_move < 20.0 && !kb.aux_config_input {
-                        toggle_panel = Some(ModeId::NineGrid);
+                        switch_deck = Some(ModeId::NineGrid);
                     }
                 }
                 KeyboardHit::SettingsBtn => {
@@ -7811,6 +8383,21 @@ impl AppState {
                     kb.resize_grab = None;
                     kb.window.needs_redraw = true;
                     if !kb.aux_config_input {
+                        let release_now = Instant::now();
+                        if pt.max_move < 10.0 {
+                            if kb
+                                .last_resize_tap_at
+                                .map(|t| release_now.duration_since(t) <= Duration::from_millis(380))
+                                .unwrap_or(false)
+                            {
+                                kb.last_resize_tap_at = None;
+                                scale_request = Some(default_scale);
+                            } else {
+                                kb.last_resize_tap_at = Some(release_now);
+                            }
+                        } else {
+                            kb.last_resize_tap_at = None;
+                        }
                         should_save_geom = true;
                     }
                 }
@@ -7887,6 +8474,9 @@ impl AppState {
         if open_settings {
             self.open_settings_window(qh);
         }
+        if let Some(deck_mode) = switch_deck {
+            self.switch_input_deck_mode(deck_mode, qh);
+        }
         if let Some(panel) = toggle_panel {
             self.toggle_panel_in_layout(panel, qh);
         }
@@ -7928,6 +8518,7 @@ impl AppState {
         }
 
         let mut card_action: Option<String> = None;
+        let mut inline_edit_card: Option<(usize, usize)> = None;
         let mut voice_down = false;
         let mut toggle_config = false;
         let mut config_hit: Option<ConfigHit> = None;
@@ -7971,7 +8562,11 @@ impl AppState {
                     ag.window.needs_redraw = true;
                 }
                 AgentHit::Card(c_idx) => {
-                    if let Some(card) = ag.layout.cards.get(c_idx) {
+                    if ag.inline_edit_mode && ag.config_ui.is_none() {
+                        inline_edit_card = Some((ag.profile_idx, c_idx));
+                        ag.repeat_state = None;
+                        ag.window.needs_redraw = true;
+                    } else if let Some(card) = ag.layout.cards.get(c_idx) {
                         ag.card_flash = Some((c_idx, now + Duration::from_millis(150)));
                         ag.window.needs_redraw = true;
                         let act = card.action.clone();
@@ -8042,6 +8637,10 @@ impl AppState {
                 }
             }
         }
+        if let Some((p_idx, flat_idx)) = inline_edit_card {
+            let focus = self.map_flat_agent_card_to_zone(p_idx, flat_idx);
+            self.open_agent_config_ui_at(focus, qh);
+        }
         if toggle_config {
             let is_open = self
                 .agent_state
@@ -8050,8 +8649,10 @@ impl AppState {
                 .is_some();
             if is_open {
                 self.close_agent_config_ui(qh);
-            } else {
-                self.open_agent_config_ui(qh);
+            } else if let Some(ag) = &mut self.agent_state {
+                // 点击次级栏「✎ 编辑」进入所见即所得点选卡片编辑态（再点一次退出编辑态）
+                ag.inline_edit_mode = !ag.inline_edit_mode;
+                ag.window.needs_redraw = true;
             }
         }
         if let Some(act) = card_action {
@@ -8218,6 +8819,7 @@ impl AppState {
     fn on_agent_touch_up(&mut self, id: i32, conn: &Connection, qh: &QueueHandle<Self>) {
         self.touch_activity();
         let mut toggle_panel: Option<ModeId> = None;
+        let mut switch_deck: Option<ModeId> = None;
         let mut should_close_agent = false;
         let mut target_profile: Option<usize> = None;
         let mut scale_request: Option<f32> = None;
@@ -8253,12 +8855,12 @@ impl AppState {
                 }
                 AgentHit::SwitchKeyboardBtn => {
                     if pt.max_move < 20.0 {
-                        toggle_panel = Some(ModeId::Keyboard);
+                        switch_deck = Some(ModeId::Keyboard);
                     }
                 }
                 AgentHit::SwitchNineGridBtn => {
                     if pt.max_move < 20.0 {
-                        toggle_panel = Some(ModeId::NineGrid);
+                        switch_deck = Some(ModeId::NineGrid);
                     }
                 }
                 AgentHit::SwitchMouseBtn => {
@@ -8298,6 +8900,21 @@ impl AppState {
                 AgentHit::ResizeHandle => {
                     ag.resize_grab = None;
                     ag.window.needs_redraw = true;
+                    let release_now = Instant::now();
+                    if pt.max_move < 10.0 {
+                        if ag
+                            .last_resize_tap_at
+                            .map(|t| release_now.duration_since(t) <= Duration::from_millis(380))
+                            .unwrap_or(false)
+                        {
+                            ag.last_resize_tap_at = None;
+                            scale_request = Some(default_scale);
+                        } else {
+                            ag.last_resize_tap_at = Some(release_now);
+                        }
+                    } else {
+                        ag.last_resize_tap_at = None;
+                    }
                     should_save_geom = true;
                 }
                 AgentHit::ScrollStrip => {
@@ -8332,6 +8949,12 @@ impl AppState {
         }
         if open_settings {
             self.open_settings_window(qh);
+        }
+        if let Some(deck_mode) = switch_deck {
+            if self.is_aux_keyboard() && deck_mode == ModeId::Keyboard {
+                self.finish_agent_config_text_edit();
+            }
+            self.switch_input_deck_mode(deck_mode, qh);
         }
         if let Some(panel) = toggle_panel {
             if self.is_aux_keyboard() && panel == ModeId::Keyboard {
@@ -8421,7 +9044,10 @@ impl AppState {
         let kb_open = self.is_panel_open(ModeId::Keyboard);
         self.context_engine
             .evaluate(snap, &self.config.smart_context, kb_open, Instant::now());
-        if self.context_engine.ring.is_some() {
+        if self.context_engine.ring.is_some()
+            && (self.config.smart_context.normalized_trigger_mode() != "calm"
+                || self.context_engine.immediate_shield)
+        {
             self.quick_ring_open = false;
         }
         true
@@ -8444,7 +9070,10 @@ impl AppState {
         let kb_open = self.is_panel_open(ModeId::Keyboard);
         self.context_engine
             .evaluate(snap, &self.config.smart_context, kb_open, Instant::now());
-        if self.context_engine.ring.is_some() {
+        if self.context_engine.ring.is_some()
+            && (self.config.smart_context.normalized_trigger_mode() != "calm"
+                || self.context_engine.immediate_shield)
+        {
             self.quick_ring_open = false;
         }
         self.sync_context_ui(qh);
@@ -8466,30 +9095,82 @@ impl AppState {
         } else {
             self.config.smart_context.position_mode.as_str()
         };
+        let sel_bounds = self
+            .context_engine
+            .last_snapshot
+            .selection_bounds
+            .map(|b| (b.start_x, b.start_mid_y, b.end_x, b.end_mid_y));
+
         if let Some(cb) = &mut self.context_bar_state {
-            let layout = ContextRingLayout::compute(
-                &cb.model,
-                self.config.smart_context.scale,
-                self.screen_w,
-                self.screen_h,
-                (ball_x, ball_y, bsize),
-                pos_mode,
-            );
-            let shape_changed = (cb.layout.radial.start_angle - layout.radial.start_angle).abs()
-                > 0.001
-                || (cb.layout.radial.sweep_angle - layout.radial.sweep_angle).abs() > 0.001
-                || (cb.layout.radial.center_local_x - layout.radial.center_local_x).abs() > 0.25
-                || (cb.layout.radial.center_local_y - layout.radial.center_local_y).abs() > 0.25;
-            cb.window.request_resize_and_move(
-                layout.radial.surf_w,
-                layout.radial.surf_h,
-                layout.radial.surf_x,
-                layout.radial.surf_y,
-            );
+            let layout = if cb.layout.is_ring() {
+                ContextOverlayLayout::Ring(ContextRingLayout::compute(
+                    &cb.model,
+                    self.config.smart_context.scale,
+                    self.screen_w,
+                    self.screen_h,
+                    (ball_x, ball_y, bsize),
+                    pos_mode,
+                ))
+            } else {
+                ContextOverlayLayout::PillBar(ContextPillBarLayout::compute(
+                    &cb.model,
+                    self.config.smart_context.scale,
+                    self.screen_w,
+                    self.screen_h,
+                    (ball_x, ball_y, bsize),
+                    sel_bounds,
+                    &self.font,
+                ))
+            };
+            let shape_changed = cb.layout.shape_changed(&layout);
+            let (sx, sy, sw, sh) = layout.surf_rect();
+            cb.window.request_resize_and_move(sw, sh, sx, sy);
             if shape_changed {
                 cb.window.needs_redraw = true;
             }
             cb.layout = layout;
+        }
+    }
+
+    fn resolve_active_context_overlay(&self) -> Option<(ContextRingModel, &str, bool)> {
+        let trig_mode = self.config.smart_context.normalized_trigger_mode();
+        if !self.ball_hidden
+            && self.context_engine.ring.is_some()
+            && (trig_mode == "auto" || self.context_engine.immediate_shield)
+        {
+            // 模式 C ("auto") 或高优先级安全护盾（4 秒撤销删除 / 需授权）：自动弹出情境圆环
+            let model = self.context_engine.ring.clone().unwrap();
+            Some((model, self.config.smart_context.position_mode.as_str(), false))
+        } else if !self.ball_hidden
+            && self.context_engine.ring.is_some()
+            && trig_mode == "pill"
+            && !self.quick_ring_open
+        {
+            // 模式 B ("pill")：自动在选区或点击旁浮现轻量横向 PopClip 毛玻璃胶囊条
+            let model = self.context_engine.ring.clone().unwrap();
+            Some((model, self.config.smart_context.position_mode.as_str(), true))
+        } else if self.quick_ring_open {
+            // 用户主动单击悬浮球（或小白条悬停呼出 quick_ring）：
+            // 若当前存在感知情境（如 "calm" 静默微标态下点球），优先围绕浮球展开该情境圆环；否则展开全局融合圆环
+            let mut model = if !self.ball_hidden && self.context_engine.ring.is_some() {
+                self.context_engine.ring.clone().unwrap()
+            } else {
+                let panels_open = self.has_any_open_panel();
+                self.context_engine.build_unified_global_ring_model(
+                    &self.config.smart_context,
+                    &self.config.radial.items,
+                    panels_open,
+                )
+            };
+            if let Some(anchor) = self.quick_ring_anchor {
+                model.anchor_click = Some(anchor);
+                Some((model, "cursor", false))
+            } else {
+                Some((model, "ball", false))
+            }
+        } else {
+            // 模式 A ("calm" 默认待命态)：仅在浮球本体显示微标与柔光，不自动弹大圆环干扰视线
+            None
         }
     }
 
@@ -8527,64 +9208,62 @@ impl AppState {
             self.sync_selection_handles(qh);
         }
 
-        // 当长按/右键全局快捷轮盘处于展开态时，隐藏智能感应环以避免任何界面重叠
+        // 当长按/右键全局快捷轮盘处于展开态时，隐藏智能感应环/胶囊以避免任何界面重叠
         if self.radial_state.is_some() {
             self.dismiss_context_bar();
             return;
         }
 
-        let active_ring = if !self.ball_hidden && self.context_engine.ring.is_some() {
-            let model = self.context_engine.ring.clone().unwrap();
+        let trig_mode = self.config.smart_context.normalized_trigger_mode();
+        if !self.ball_hidden
+            && self.context_engine.ring.is_some()
+            && (trig_mode == "auto" || self.context_engine.immediate_shield)
+        {
             self.quick_ring_open = false;
             self.quick_ring_anchor = None;
-            Some((model, self.config.smart_context.position_mode.as_str()))
-        } else if self.quick_ring_open {
-            let panels_open = self.has_any_open_panel();
-            let mut model = self
-                .context_engine
-                .build_quick_ring_model(&self.config.smart_context, panels_open);
-            if let Some(anchor) = self.quick_ring_anchor {
-                model.anchor_click = Some(anchor);
-                Some((model, "cursor"))
-            } else {
-                Some((model, "ball"))
-            }
-        } else {
-            None
-        };
+        }
+        let active_overlay = self.resolve_active_context_overlay();
 
-        if let Some((model, pos_mode)) = active_ring {
+        if let Some((model, pos_mode, use_pill_bar)) = active_overlay {
             let ball_rect = self.current_ball_rect();
-            let layout = ContextRingLayout::compute(
-                &model,
-                self.config.smart_context.scale,
-                self.screen_w,
-                self.screen_h,
-                ball_rect,
-                pos_mode,
-            );
+            let layout = if use_pill_bar {
+                let sel_bounds = self
+                    .context_engine
+                    .last_snapshot
+                    .selection_bounds
+                    .map(|b| (b.start_x, b.start_mid_y, b.end_x, b.end_mid_y));
+                ContextOverlayLayout::PillBar(ContextPillBarLayout::compute(
+                    &model,
+                    self.config.smart_context.scale,
+                    self.screen_w,
+                    self.screen_h,
+                    ball_rect,
+                    sel_bounds,
+                    &self.font,
+                ))
+            } else {
+                ContextOverlayLayout::Ring(ContextRingLayout::compute(
+                    &model,
+                    self.config.smart_context.scale,
+                    self.screen_w,
+                    self.screen_h,
+                    ball_rect,
+                    pos_mode,
+                ))
+            };
+            let (sx, sy, sw, sh) = layout.surf_rect();
 
             if let Some(cb) = &mut self.context_bar_state {
+                let (_, _, old_w, old_h) = cb.layout.surf_rect();
                 let model_changed = cb.model != model;
-                let geom_changed = cb.layout.radial.surf_w != layout.radial.surf_w
-                    || cb.layout.radial.surf_h != layout.radial.surf_h
-                    || cb.window.pos.target_x != layout.radial.surf_x
-                    || cb.window.pos.target_y != layout.radial.surf_y;
-                let shape_changed = (cb.layout.radial.start_angle - layout.radial.start_angle).abs()
-                    > 0.001
-                    || (cb.layout.radial.sweep_angle - layout.radial.sweep_angle).abs() > 0.001
-                    || (cb.layout.radial.center_local_x - layout.radial.center_local_x).abs()
-                        > 0.25
-                    || (cb.layout.radial.center_local_y - layout.radial.center_local_y).abs()
-                        > 0.25;
+                let geom_changed = old_w != sw
+                    || old_h != sh
+                    || cb.window.pos.target_x != sx
+                    || cb.window.pos.target_y != sy;
+                let shape_changed = cb.layout.shape_changed(&layout);
                 cb.model = model;
                 if geom_changed {
-                    cb.window.request_resize_and_move(
-                        layout.radial.surf_w,
-                        layout.radial.surf_h,
-                        layout.radial.surf_x,
-                        layout.radial.surf_y,
-                    );
+                    cb.window.request_resize_and_move(sw, sh, sx, sy);
                 }
                 cb.layout = layout;
                 if model_changed || geom_changed || shape_changed {
@@ -8596,10 +9275,10 @@ impl AppState {
                 SurfaceRole::ContextBar,
                 "gesturegear-context-ring",
                 qh,
-                layout.radial.surf_x,
-                layout.radial.surf_y,
-                layout.radial.surf_w,
-                layout.radial.surf_h,
+                sx,
+                sy,
+                sw,
+                sh,
             ) {
                 self.context_bar_state = Some(ContextBarState {
                     window: win,
@@ -8800,6 +9479,9 @@ impl AppState {
             "ctx:expand_desktop" => {
                 self.context_engine.desktop_expanded = true;
                 self.context_engine.manual_collapsed = false;
+                if was_quick_ring && self.config.smart_context.normalized_trigger_mode() == "calm" {
+                    self.quick_ring_open = true;
+                }
                 self.reevaluate_cached_context(qh);
             }
             "layouts" | "layout_picker" => {
@@ -8847,10 +9529,16 @@ impl AppState {
             }
             "ctx:flip_window" => {
                 self.context_engine.flip_to_window_mode();
+                if was_quick_ring && self.config.smart_context.normalized_trigger_mode() == "calm" {
+                    self.quick_ring_open = true;
+                }
                 self.reevaluate_cached_context(qh);
             }
             "ctx:back_content" => {
                 self.context_engine.back_to_content_mode();
+                if was_quick_ring && self.config.smart_context.normalized_trigger_mode() == "calm" {
+                    self.quick_ring_open = true;
+                }
                 self.reevaluate_cached_context(qh);
             }
             "ctx:toggle_multiselect" => {
@@ -8861,6 +9549,9 @@ impl AppState {
                         crate::macos::gg_macos_set_finder_multiselect(next);
                     }
                     self.context_engine.last_snapshot.multiselect_active = next;
+                }
+                if was_quick_ring && self.config.smart_context.normalized_trigger_mode() == "calm" {
+                    self.quick_ring_open = true;
                 }
                 self.reevaluate_cached_context(qh);
             }
@@ -8989,6 +9680,10 @@ impl AppState {
             other => {
                 if was_quick_ring {
                     self.sync_context_ui(qh);
+                }
+                if parse_layout_action(other).is_some() {
+                    self.dispatch_radial_action(other, conn, qh);
+                    return;
                 }
                 if matches!(other, "key:CMD+O" | "key:CTRL+CMD+N") {
                     self.disable_finder_multiselect_if_active();
@@ -9731,6 +10426,7 @@ impl AppState {
                 self.output_scale = sc;
                 self.output_phys_w = sw * (sc as u32);
                 self.output_phys_h = sh * (sc as u32);
+                self.refresh_theme_palette();
 
                 if let Some(bw) = &self.ball_win {
                     let (bx, by) = self.clamp_ball_pos(bw.pos.target_x, bw.pos.target_y);
@@ -10005,18 +10701,7 @@ impl AppState {
                                 st.scroll_acc = 0.0;
                             }
                             if steps != 0 {
-                                if lx < st.layout.right_pane_x {
-                                    if steps > 0 {
-                                        st.view.nav_scroll =
-                                            st.view.nav_scroll.saturating_add(steps as usize);
-                                    } else {
-                                        st.view.nav_scroll = st
-                                            .view
-                                            .nav_scroll
-                                            .saturating_sub((-steps) as usize);
-                                    }
-                                    scrolled = true;
-                                } else if st.view.nav == SettingsNavTarget::Updates {
+                                if st.view.nav == SettingsNavTarget::Updates {
                                     if steps > 0 {
                                         st.view.notes_scroll =
                                             st.view.notes_scroll.saturating_add(steps as usize);
@@ -10025,8 +10710,8 @@ impl AppState {
                                             st.view.notes_scroll.saturating_sub((-steps) as usize);
                                     }
                                     scrolled = true;
-                                } else if st.view.nav != SettingsNavTarget::General
-                                    && st.view.nav != SettingsNavTarget::EdgeGestures
+                                } else if st.view.nav.is_context_family()
+                                    && lx >= st.layout.right_pane_x
                                 {
                                     if lx < st.layout.detail_col_x {
                                         if steps > 0 {
@@ -10190,10 +10875,11 @@ impl AppState {
                         self.on_settings_touch_down(-100, lx, ly);
                     }
                     SurfaceRole::ContextBar => {
-                        let hit = self
+                        let (hit, is_ring) = self
                             .context_bar_state
                             .as_ref()
-                            .map(|cb| cb.layout.hit_test(lx, ly));
+                            .map(|cb| (Some(cb.layout.hit_test(lx, ly)), cb.layout.is_ring()))
+                            .unwrap_or((None, false));
                         let in_ball_mode = (self.quick_ring_open
                             && self.quick_ring_anchor.is_none()
                             && !self.ball_hidden)
@@ -10203,7 +10889,7 @@ impl AppState {
                                     .smart_context
                                     .position_mode
                                     .eq_ignore_ascii_case("cursor"));
-                        if hit == Some(RadialHit::Center) && in_ball_mode {
+                        if is_ring && hit == Some(RadialHit::Center) && in_ball_mode {
                             if let Some((bwid, bx, by)) = self
                                 .ball_win
                                 .as_ref()
@@ -11781,9 +12467,11 @@ mod tests {
         assert_eq!(app.ball_win.as_ref().map(|w| w.needs_redraw), Some(false));
 
         // 2. 模拟悬浮球外圈展开 ContextBar 时，从中心圆盘按下长按并滑选轮盘扇区
-        let model = app
-            .context_engine
-            .build_quick_ring_model(&app.config.smart_context, false);
+        let model = app.context_engine.build_unified_global_ring_model(
+            &app.config.smart_context,
+            &app.config.radial.items,
+            false,
+        );
         let cb_layout = ContextRingLayout::compute(
             &model,
             app.config.smart_context.scale,
@@ -11802,7 +12490,7 @@ mod tests {
                 cb_layout.radial.surf_w,
                 cb_layout.radial.surf_h,
             ),
-            layout: cb_layout,
+            layout: ContextOverlayLayout::Ring(cb_layout),
             model,
             touches: HashMap::new(),
             hovered_idx: None,
@@ -11946,5 +12634,115 @@ mod tests {
         assert!(app.radial_state.is_none());
         assert!(matches!(app.ball_gesture, BallGesture::Idle));
         assert!(app.mac_deferred_destroy_windows.is_empty());
+    }
+
+    #[test]
+    fn context_trigger_modes_calm_pill_and_auto_and_agent_inline_card_map_work() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.smart_context.normalized_trigger_mode(), "calm");
+
+        let mut app = AppState::new(
+            cfg,
+            false,
+            std::path::PathBuf::from("/tmp/gesturegear-test-trigger-modes.toml"),
+        );
+
+        // 1. 验证 Agent 所见即所得点选卡片到 (ZoneSel, local_idx) 的精确映射
+        let left_len = app.config.agent.profiles[0].left_zone.items.len();
+        assert_eq!(
+            app.map_flat_agent_card_to_zone(0, 0),
+            Some((ZoneSel::Left, 0))
+        );
+        assert_eq!(
+            app.map_flat_agent_card_to_zone(0, left_len),
+            Some((ZoneSel::Main(0), 0))
+        );
+
+        // 2. 感知到输入框焦点时：
+        // - "calm"（静默微标球）：仅更新浮球中心图标与语义光圈，被动态下不自动弹大圆环；主动点球则展开情境环
+        let input_snap = ContextSnapshot {
+            front_pid: 901,
+            window_hash: 0x1234,
+            click_seq: 2,
+            ax_trusted: true,
+            bundle_id: "com.apple.Notes".into(),
+            app_name: "Notes".into(),
+            has_window: true,
+            is_editable_input: true,
+            display_count: 1,
+            ..ContextSnapshot::default()
+        };
+        assert!(app.ingest_context_snapshot(input_snap));
+        assert_eq!(app.context_engine.orb_visual.center_icon, Some('⌨'));
+        assert!(
+            app.resolve_active_context_overlay().is_none(),
+            "calm trigger_mode should keep context ring collapsed until tapped"
+        );
+        app.quick_ring_open = true;
+        let (tapped_model, tapped_pos, use_pill) = app
+            .resolve_active_context_overlay()
+            .expect("tapping ball in calm mode should expand sensed ring");
+        assert_eq!(tapped_model.tag, "输入");
+        assert_eq!(tapped_pos, "ball");
+        assert!(!use_pill);
+        app.quick_ring_open = false;
+
+        // 3. 切换为 "pill"（PopClip 轻量横向胶囊条）：被动态自动浮现胶囊条 (use_pill = true)
+        app.config.smart_context.trigger_mode = "pill".into();
+        let (pill_model, _, use_pill_bar) = app
+            .resolve_active_context_overlay()
+            .expect("pill trigger_mode should auto-present horizontal capsule bar");
+        assert_eq!(pill_model.tag, "输入");
+        assert!(use_pill_bar);
+
+        // 4. 切换为 "auto"（自动弹圆环）：被动态自动展开毛玻璃情境圆环 (use_pill = false)
+        app.config.smart_context.trigger_mode = "auto".into();
+        let (auto_model, _, auto_use_pill) = app
+            .resolve_active_context_overlay()
+            .expect("auto trigger_mode should auto-present context ring");
+        assert_eq!(auto_model.tag, "输入");
+        assert!(!auto_use_pill);
+
+        // 5. 在 "calm" 模式下，4 秒撤销删除安全护盾仍必须立即自动弹出，保障零误删
+        app.config.smart_context.trigger_mode = "calm".into();
+        app.context_engine
+            .arm_undo_delete_shield(Duration::from_millis(4000));
+        let finder_snap = ContextSnapshot {
+            front_pid: 902,
+            window_hash: 0x5678,
+            click_seq: 3,
+            ax_trusted: true,
+            is_finder: true,
+            bundle_id: "com.apple.finder".into(),
+            app_name: "Finder".into(),
+            has_window: true,
+            display_count: 1,
+            ..ContextSnapshot::default()
+        };
+        assert!(app.ingest_context_snapshot(finder_snap));
+        assert!(app.context_engine.immediate_shield);
+        let (shield_model, _, shield_pill) = app
+            .resolve_active_context_overlay()
+            .expect("immediate undo shield must surface even in calm mode");
+        assert!(!shield_pill);
+        assert_eq!(shield_model.tint, ContextThemeTint::UndoShield);
+
+        // 6. 旧版 config.toml 缺省 trigger_mode 与 preset 字段时保持无损反序列化兼容
+        let legacy: AppConfig = toml::from_str(
+            r##"
+            ball_diameter = 54
+            [theme]
+            bg_hex = "#112233"
+            fg_hex = "#eeeeee"
+            accent_hex = "#ff8800"
+            panel_alpha = 0.88
+            [smart_context]
+            enabled = true
+            position_mode = "cursor"
+            "##,
+        )
+        .expect("legacy config without trigger_mode or theme.preset must deserialize cleanly");
+        assert_eq!(legacy.smart_context.normalized_trigger_mode(), "calm");
+        assert_eq!(legacy.theme.preset, "auto");
     }
 }

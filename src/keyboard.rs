@@ -530,33 +530,29 @@ impl KeyboardLayout {
         let grid_span_w = TOTAL_KEY_UNITS * unit_w - key_gap_x;
         let total_w_f = (pad_x * 2.0 + grid_span_w).round();
 
-        // 顶部标题与控制栏
-        let hs = s.clamp(0.82, 1.28);
-        let header_h = (33.0 * hs).round();
-        let hb_h = header_h - 6.0;
-        let hb_y = 3.0;
-        let hb_gap = (4.0 * hs).round().max(3.0);
+        // 统一三合一输入工作台极简顶栏：左侧 [✦ Agent | 九宫格 | 全键盘] 分段胶囊，右侧 [🖱] [⚙] [✕]
+        let hs = s.clamp(0.62, 1.26);
+        let header_h = (35.0 * hs).round().max(24.0);
+        let hb_y = 4.0 * hs.min(1.0);
+        let hb_h = (header_h - hb_y * 2.0).max(16.0);
+        let hb_gap = (3.5 * hs).round().max(2.5);
 
-        let close_w = (34.0 * hs).round();
+        let close_w = (27.0 * hs).round().max(18.0);
         let close_x = total_w_f - pad_x - close_w;
         let close_btn = (close_x, hb_y, close_w, hb_h);
 
-        let zin_w = (29.0 * hs).round();
-        let zin_x = close_x - hb_gap - zin_w;
-        let zoom_in_btn = (zin_x, hb_y, zin_w, hb_h);
+        let offscreen = (-100.0, -100.0, 0.0, 0.0);
+        let zoom_in_btn = offscreen;
+        let zoom_reset_btn = offscreen;
+        let zoom_out_btn = offscreen;
 
-        let zrst_w = (48.0 * hs).round();
-        let zrst_x = zin_x - hb_gap - zrst_w;
-        let zoom_reset_btn = (zrst_x, hb_y, zrst_w, hb_h);
-
-        let zout_w = (29.0 * hs).round();
-        let zout_x = zrst_x - hb_gap - zout_w;
-        let zoom_out_btn = (zout_x, hb_y, zout_w, hb_h);
+        let st_w = (27.0 * hs).round().max(18.0);
+        let st_x = close_x - hb_gap - st_w;
+        let settings_btn = Some((st_x, hb_y, st_w, hb_h));
 
         let switch_mouse_btn = if show_mouse_switch {
-            let sw_w = (54.0 * hs).round();
-            let sw_x = zout_x - hb_gap * 1.5 - sw_w;
-            Some((sw_x, hb_y, sw_w, hb_h))
+            let sw_w = (28.0 * hs).round().max(18.0);
+            Some((st_x - hb_gap - sw_w, hb_y, sw_w, hb_h))
         } else {
             None
         };
@@ -627,7 +623,7 @@ impl KeyboardLayout {
             switch_agent_btn: None,
             switch_nine_grid_btn: None,
             nine_grid_active: false,
-            settings_btn: None,
+            settings_btn,
             resize_handle,
             shortcut_rects,
             key_rects,
@@ -638,14 +634,14 @@ impl KeyboardLayout {
 
     pub fn with_agent_switch(mut self, show_agent_switch: bool) -> Self {
         if show_agent_switch {
-            let hs = (self.scale as f64).clamp(0.82, 1.28);
-            let hb_gap = (4.0 * hs).round().max(3.0);
-            let anchor_x = self.switch_mouse_btn.unwrap_or(self.zoom_out_btn).0;
-            let ag_w = (50.0 * hs).round();
-            let ag_x = anchor_x - hb_gap - ag_w;
-            if ag_x > 110.0 * hs {
-                self.switch_agent_btn = Some((ag_x, 3.0, ag_w, self.header_h - 6.0));
-            }
+            let s = self.scale as f64;
+            let hs = s.clamp(0.62, 1.26);
+            let pad_x = (11.0 * s).round().max(6.0);
+            let hb_y = 4.0 * hs.min(1.0);
+            let hb_h = (self.header_h - hb_y * 2.0).max(16.0);
+            let seg_x = (pad_x + 23.0 * hs).round();
+            let w_ag = (56.0 * hs).round();
+            self.switch_agent_btn = Some((seg_x + 2.0, hb_y + 1.5, w_ag, (hb_h - 3.0).max(14.0)));
         }
         self
     }
@@ -653,37 +649,27 @@ impl KeyboardLayout {
     pub fn with_nine_grid_switch(mut self, show_nine_grid: bool, active: bool) -> Self {
         self.nine_grid_active = active;
         if show_nine_grid {
-            let hs = (self.scale as f64).clamp(0.82, 1.28);
-            let hb_gap = (4.0 * hs).round().max(3.0);
-            let anchor_x = self
-                .switch_agent_btn
-                .or(self.switch_mouse_btn)
-                .unwrap_or(self.zoom_out_btn)
-                .0;
-            let tw = (52.0 * hs).round();
-            let tx = anchor_x - hb_gap - tw;
-            if tx > 110.0 * hs {
-                self.switch_nine_grid_btn = Some((tx, 3.0, tw, self.header_h - 6.0));
-            }
+            let s = self.scale as f64;
+            let hs = s.clamp(0.62, 1.26);
+            let pad_x = (11.0 * s).round().max(6.0);
+            let hb_y = 4.0 * hs.min(1.0);
+            let hb_h = (self.header_h - hb_y * 2.0).max(16.0);
+            let seg_x = (pad_x + 23.0 * hs).round();
+            let w_ag = if self.switch_agent_btn.is_some() {
+                (56.0 * hs).round() + 2.0
+            } else {
+                0.0
+            };
+            let w_t9 = (48.0 * hs).round();
+            self.switch_nine_grid_btn =
+                Some((seg_x + 2.0 + w_ag, hb_y + 1.5, w_t9, (hb_h - 3.0).max(14.0)));
         }
         self
     }
 
     pub fn with_settings(mut self, show_settings: bool) -> Self {
-        if show_settings {
-            let hs = (self.scale as f64).clamp(0.82, 1.28);
-            let hb_gap = (4.0 * hs).round().max(3.0);
-            let anchor_x = self
-                .switch_nine_grid_btn
-                .or(self.switch_agent_btn)
-                .or(self.switch_mouse_btn)
-                .unwrap_or(self.zoom_out_btn)
-                .0;
-            let sw = (32.0 * hs).round();
-            let sx = anchor_x - hb_gap * 1.5 - sw;
-            if sx > 110.0 * hs {
-                self.settings_btn = Some((sx, 3.0, sw, self.header_h - 6.0));
-            }
+        if !show_settings {
+            self.settings_btn = None;
         }
         self
     }

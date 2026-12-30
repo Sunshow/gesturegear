@@ -1,9 +1,13 @@
-use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
 use crate::config::{ResolvedPalette, RgbaColor};
 use crate::keyboard::StickyState;
+use crate::modes::ModeId;
 use crate::nine_grid::{NineGridGestureState, NineGridHit, NineGridLayout};
-use crate::render::FontRenderer;
+use crate::render::{
+    draw_corner_resize_arc, draw_elevated_surface, draw_glass_panel_frame, draw_input_deck_header,
+    FontRenderer,
+};
 use crate::t9_engine::{T9Engine, T9SubMode};
 
 #[inline]
@@ -103,15 +107,15 @@ fn draw_chip(
     let bg = if active {
         palette.accent.with_alpha(232)
     } else {
-        palette.fg.with_alpha(28)
+        palette.surface_1
     };
     let fg = if active {
-        palette.bg.with_alpha(255)
+        palette.accent_fg
     } else {
-        palette.fg.with_alpha(228)
+        palette.fg_secondary
     };
     fill_rrect(pixmap, rx, ry, rw, rh, 6.2 * hs, bg);
-    if active {
+    if !active {
         stroke_rrect(
             pixmap,
             rx,
@@ -119,8 +123,8 @@ fn draw_chip(
             rw,
             rh,
             6.2 * hs,
-            1.1 * out_scale,
-            palette.fg.with_alpha(210),
+            0.9 * out_scale,
+            palette.key_border,
         );
     }
     font.draw_text_fitted(
@@ -151,60 +155,49 @@ fn draw_keycap(
     let (kx, ky, kw, kh) = scale_rect(rect, out_scale);
     let rad = (9.0 * ks.clamp(0.75, 1.35)).min(kh * 0.28);
 
-    // 底部轻微阴影以营造立体键帽触感
-    if !pressed {
-        fill_rrect(
-            pixmap,
-            kx,
-            ky + 1.4 * out_scale,
-            kw,
-            kh,
-            rad,
-            RgbaColor::new(0, 0, 0, 78),
-        );
-    }
-
     let (bg_col, border_col, pri_col, sub_col) = if pressed {
         (
             palette.accent.with_alpha(242),
-            palette.fg.with_alpha(230),
-            palette.bg.with_alpha(255),
-            palette.bg.with_alpha(215),
+            RgbaColor::new(0, 0, 0, 0),
+            palette.accent_fg,
+            palette.accent_fg.with_alpha(210),
         )
     } else if primary_action {
         (
-            palette.accent.with_alpha(216),
-            palette.accent.with_alpha(250),
-            palette.bg.with_alpha(255),
-            palette.bg.with_alpha(210),
+            palette.accent.with_alpha(224),
+            RgbaColor::new(0, 0, 0, 0),
+            palette.accent_fg,
+            palette.accent_fg.with_alpha(210),
         )
     } else if accent_tint {
         (
-            palette.accent.with_alpha(44),
-            palette.accent.with_alpha(150),
-            palette.accent.with_alpha(248),
-            palette.fg.with_alpha(155),
+            palette.accent.with_alpha(if palette.is_light { 26 } else { 36 }),
+            palette.accent.with_alpha(70),
+            palette.accent,
+            palette.fg_secondary,
         )
     } else {
         (
-            palette.fg.with_alpha(26),
-            palette.fg.with_alpha(48),
-            palette.fg.with_alpha(244),
-            palette.fg.with_alpha(132),
+            palette.surface_1,
+            palette.key_border,
+            palette.fg,
+            palette.fg_muted,
         )
     };
 
-    let y_off = if pressed { 1.0 * out_scale } else { 0.0 };
-    fill_rrect(pixmap, kx, ky + y_off, kw, kh, rad, bg_col);
-    stroke_rrect(
+    let y_off = if pressed { 0.85 * out_scale } else { 0.0 };
+    draw_elevated_surface(
         pixmap,
-        kx + 0.5 * out_scale,
-        ky + y_off + 0.5 * out_scale,
-        kw - 1.0 * out_scale,
-        kh - 1.0 * out_scale,
+        kx,
+        ky,
+        kw,
+        kh,
         rad,
-        1.1 * out_scale,
+        out_scale,
+        pressed,
+        bg_col,
         border_col,
+        palette.key_shadow,
     );
 
     if !sub.is_empty() {
@@ -252,29 +245,7 @@ fn draw_resize_grip(
     resizing: bool,
     palette: &ResolvedPalette,
 ) {
-    let col = if resizing {
-        palette.accent
-    } else {
-        palette.fg.with_alpha(120)
-    };
-    let mut paint = Paint::default();
-    paint.set_color(to_skia_color(col));
-    paint.anti_alias = true;
-    let stroke = Stroke {
-        width: 1.5 * out_scale,
-        line_cap: LineCap::Round,
-        ..Stroke::default()
-    };
-    let margin = 4.2 * out_scale;
-    for step in [5.5f32, 9.8f32, 14.1f32] {
-        let d = step * out_scale;
-        let mut pb = PathBuilder::new();
-        pb.move_to(w - margin - d, h - margin);
-        pb.line_to(w - margin, h - margin - d);
-        if let Some(path) = pb.finish() {
-            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-        }
-    }
+    draw_corner_resize_arc(pixmap, w, h, out_scale, resizing, palette);
 }
 
 /// 渲染手机式九宫格输入法悬浮面板
@@ -286,8 +257,8 @@ pub fn draw_nine_grid(
     engine: &T9Engine,
     gesture: &NineGridGestureState,
     resizing: bool,
-    keyboard_active: bool,
-    agent_active: bool,
+    _keyboard_active: bool,
+    _agent_active: bool,
     mouse_active: bool,
     palette: &ResolvedPalette,
     font: &FontRenderer,
@@ -296,188 +267,57 @@ pub fn draw_nine_grid(
     let w = (layout.width as f32) * out_scale;
     let h = (layout.height as f32) * out_scale;
     let ks = layout.scale * out_scale;
-    let hs = layout.scale.clamp(0.80, 1.26) * out_scale;
+    let hs_logical = layout.scale.clamp(0.62, 1.26);
 
-    // 1. 外面板背景卡片与边框
+    // 1. 现代毛玻璃微渐变外框（去粗线框）
     let card_r = 15.0 * layout.scale.clamp(0.78, 1.22) * out_scale;
-    fill_rrect(
+    draw_glass_panel_frame(
         pixmap,
-        1.0 * out_scale,
-        1.0 * out_scale,
-        w - 2.0 * out_scale,
-        h - 2.0 * out_scale,
+        w,
+        h,
         card_r,
-        palette.bg,
-    );
-    let border_col = if resizing || gesture.space_cursor_sliding {
-        palette.accent
-    } else {
-        palette.accent.with_alpha(155)
-    };
-    stroke_rrect(
-        pixmap,
-        1.5 * out_scale,
-        1.5 * out_scale,
-        w - 3.0 * out_scale,
-        h - 3.0 * out_scale,
-        card_r,
-        1.7 * out_scale,
-        border_col,
+        out_scale,
+        resizing || gesture.space_cursor_sliding,
+        palette,
     );
 
-    // 2. 顶部拖拽与面板互切栏
-    let header_h = (layout.header_h as f32) * out_scale;
-    let grip_x = 10.0 * hs;
-    let grip_w = 15.0 * hs;
-    fill_rrect(
-        pixmap,
-        grip_x,
-        header_h * 0.5 - 2.0 * out_scale,
-        grip_w,
-        4.0 * out_scale,
-        2.0 * out_scale,
-        palette.fg.with_alpha(110),
-    );
-
+    // 2. 统一三合一输入工作台顶栏
     let mode_tag = match engine.sub_mode {
-        T9SubMode::ZhT9 => "九宫格·中",
-        T9SubMode::EnT9 => {
-            if engine.en_multitap {
-                "九宫格·拼"
-            } else {
-                "九宫格·英"
-            }
-        }
-        T9SubMode::Num123 => "九宫格·数",
-        T9SubMode::Symbols => "九宫格·符",
+        T9SubMode::ZhT9 => None,
+        T9SubMode::EnT9 => Some(if engine.en_multitap { "拼" } else { "EN" }),
+        T9SubMode::Num123 => Some("123"),
+        T9SubMode::Symbols => Some("符"),
     };
-    let leftmost_btn_x = layout
-        .switch_mouse_btn
-        .or(layout.switch_agent_btn)
-        .or(layout.switch_kb_btn)
-        .or(layout.settings_btn)
-        .unwrap_or(layout.zoom_out_btn)
-        .0 as f32
-        * out_scale;
-    let title_left = grip_x + grip_w + 5.0 * out_scale;
-    let title_avail = (leftmost_btn_x - 5.0 * out_scale - title_left).max(28.0);
-    font.draw_left_text_fitted(
-        &mut pixmap.as_mut(),
-        mode_tag,
-        title_left,
-        header_h * 0.52,
-        11.4 * hs,
-        title_avail,
-        palette.fg.with_alpha(232),
-    );
-
-    if let Some(r) = layout.switch_mouse_btn {
-        draw_chip(
-            pixmap,
-            out_scale,
-            hs,
-            r,
-            "触控",
-            10.0 * hs,
-            mouse_active,
-            palette,
-            font,
-        );
-    }
-    if let Some(r) = layout.switch_agent_btn {
-        draw_chip(
-            pixmap,
-            out_scale,
-            hs,
-            r,
-            "Agent",
-            10.0 * hs,
-            agent_active,
-            palette,
-            font,
-        );
-    }
-    if let Some(r) = layout.switch_kb_btn {
-        draw_chip(
-            pixmap,
-            out_scale,
-            hs,
-            r,
-            "87键",
-            10.0 * hs,
-            keyboard_active,
-            palette,
-            font,
-        );
-    }
-    if let Some(r) = layout.settings_btn {
-        draw_chip(pixmap, out_scale, hs, r, "⚙", 12.6 * hs, false, palette, font);
-    }
-
-    let pct_str = format!("{}%", (layout.scale * 100.0).round() as i32);
-    draw_chip(
+    let pad_x_l = (10.0 * (layout.scale as f64)).round().max(6.0);
+    draw_input_deck_header(
         pixmap,
         out_scale,
-        hs,
-        layout.zoom_out_btn,
-        "−",
-        13.6 * hs,
-        false,
-        palette,
-        font,
-    );
-    draw_chip(
-        pixmap,
-        out_scale,
-        hs,
-        layout.zoom_reset_btn,
-        &pct_str,
-        10.0 * hs,
-        false,
-        palette,
-        font,
-    );
-    draw_chip(
-        pixmap,
-        out_scale,
-        hs,
-        layout.zoom_in_btn,
-        "+",
-        13.6 * hs,
-        false,
-        palette,
-        font,
-    );
-    draw_chip(
-        pixmap,
-        out_scale,
-        hs,
+        hs_logical,
+        pad_x_l,
+        layout.header_h,
+        ModeId::NineGrid,
+        layout.switch_agent_btn,
+        None,
+        layout.switch_kb_btn,
+        layout.switch_mouse_btn,
+        mouse_active,
+        layout.settings_btn,
         layout.close_btn,
-        "×",
-        14.8 * hs,
-        false,
+        mode_tag,
         palette,
         font,
     );
 
     // 3. 编码预览与横向候选词条区
     let (cbx, cby, cbw, cbh) = scale_rect(layout.cand_box_rect, out_scale);
-    fill_rrect(
-        pixmap,
-        cbx,
-        cby,
-        cbw,
-        cbh,
-        8.5 * ks,
-        RgbaColor::new(0, 0, 0, 62),
-    );
+    fill_rrect(pixmap, cbx, cby, cbw, cbh, 9.0 * ks, palette.surface_2);
     stroke_rrect(
         pixmap,
         cbx,
         cby,
         cbw,
         cbh,
-        8.5 * ks,
+        9.0 * ks,
         1.0 * out_scale,
         palette.fg.with_alpha(38),
     );

@@ -431,79 +431,58 @@ impl NineGridLayout {
         let pad_x = (10.0 * s).round().max(6.0);
         let gap = (5.5 * s).clamp(3.0, 9.0);
 
-        // 1. Header
-        let hs = s.clamp(0.80, 1.26);
-        let header_h = (32.0 * hs).round();
-        let hb_h = header_h - 6.0;
-        let hb_y = 3.0;
+        // 1. Unified Input Deck Header: left [✦ Agent | 九宫格 | 全键盘], right [🖱] [⚙] [✕]
+        let hs = s.clamp(0.62, 1.26);
+        let header_h = (35.0 * hs).round().max(24.0);
+        let hb_y = 4.0 * hs.min(1.0);
+        let hb_h = (header_h - hb_y * 2.0).max(16.0);
         let hb_gap = (3.5 * hs).round().max(2.5);
 
-        let close_w = (27.0 * hs).round();
+        let close_w = (27.0 * hs).round().max(18.0);
         let close_x = total_w - pad_x - close_w;
         let close_btn = (close_x, hb_y, close_w, hb_h);
 
-        let zin_w = (24.0 * hs).round();
-        let zin_x = close_x - hb_gap - zin_w;
-        let zoom_in_btn = (zin_x, hb_y, zin_w, hb_h);
+        let offscreen = (-100.0, -100.0, 0.0, 0.0);
+        let zoom_in_btn = offscreen;
+        let zoom_reset_btn = offscreen;
+        let zoom_out_btn = offscreen;
 
-        let zrst_w = (40.0 * hs).round();
-        let zrst_x = zin_x - hb_gap - zrst_w;
-        let zoom_reset_btn = (zrst_x, hb_y, zrst_w, hb_h);
-
-        let zout_w = (24.0 * hs).round();
-        let zout_x = zrst_x - hb_gap - zout_w;
-        let zoom_out_btn = (zout_x, hb_y, zout_w, hb_h);
-
-        let mut cursor_x = zout_x;
-        let min_left_title_x = 88.0 * hs;
-
+        let mut right_cursor = close_x;
         let settings_btn = if show_settings {
-            let w = (26.0 * hs).round();
-            let nx = cursor_x - hb_gap - w;
-            if nx >= min_left_title_x {
-                cursor_x = nx;
-                Some((nx, hb_y, w, hb_h))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let switch_kb_btn = if show_kb_switch {
-            let w = (38.0 * hs).round();
-            let nx = cursor_x - hb_gap - w;
-            if nx >= min_left_title_x {
-                cursor_x = nx;
-                Some((nx, hb_y, w, hb_h))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let switch_agent_btn = if show_agent_switch {
-            let w = (42.0 * hs).round();
-            let nx = cursor_x - hb_gap - w;
-            if nx >= min_left_title_x {
-                cursor_x = nx;
-                Some((nx, hb_y, w, hb_h))
-            } else {
-                None
-            }
+            let w = (27.0 * hs).round().max(18.0);
+            right_cursor -= hb_gap + w;
+            Some((right_cursor, hb_y, w, hb_h))
         } else {
             None
         };
 
         let switch_mouse_btn = if show_mouse_switch {
-            let w = (36.0 * hs).round();
-            let nx = cursor_x - hb_gap - w;
-            if nx >= min_left_title_x {
-                Some((nx, hb_y, w, hb_h))
-            } else {
-                None
-            }
+            let w = (28.0 * hs).round().max(18.0);
+            right_cursor -= hb_gap + w;
+            Some((right_cursor, hb_y, w, hb_h))
+        } else {
+            None
+        };
+
+        let seg_x = (pad_x + 23.0 * hs).round();
+        let seg_y = hb_y + 1.5;
+        let seg_h = (hb_h - 3.0).max(14.0);
+        let w_ag = (56.0 * hs).round();
+        let w_t9 = (48.0 * hs).round();
+        let w_kb = (48.0 * hs).round();
+
+        let mut seg_cur = seg_x + 2.0;
+        let switch_agent_btn = if show_agent_switch {
+            let r = (seg_cur, seg_y, w_ag, seg_h);
+            seg_cur += w_ag + 2.0;
+            Some(r)
+        } else {
+            None
+        };
+        // 中间段为当前激活的「九宫格」
+        seg_cur += w_t9 + 2.0;
+        let switch_kb_btn = if show_kb_switch {
+            Some((seg_cur, seg_y, w_kb, seg_h))
         } else {
             None
         };

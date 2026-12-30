@@ -53,6 +53,7 @@ pub struct AgentCardLayout {
     pub repeatable: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct AgentZoneVisual {
     pub container_rect: (f64, f64, f64, f64),
@@ -103,6 +104,7 @@ pub struct AgentPadLayout {
     pub scroll_rect: Option<(f64, f64, f64, f64)>,
     pub scroll_label: String,
     pub scroll_mode: ScrollStripMode,
+    #[allow(dead_code)]
     pub zone_visuals: Vec<AgentZoneVisual>,
     pub cards: Vec<AgentCardLayout>,
 }
@@ -186,7 +188,7 @@ impl AgentPadLayout {
     ) -> Self {
         let sc = scale.clamp(AGENT_MIN_SCALE, AGENT_MAX_SCALE);
         let s = sc as f64;
-        let hs = s.clamp(0.82, 1.28);
+        let hs = s.clamp(0.62, 1.26);
 
         let base_w = (cfg.width.max(300) as f64) * s;
         let base_h = (cfg.height.max(200) as f64) * s;
@@ -194,82 +196,53 @@ impl AgentPadLayout {
         let total_h_f = base_h.round();
 
         let pad_x = (10.0 * s).round().max(6.0);
-        let header_h = (34.0 * hs).round();
-        let hb_y = 3.0;
-        let hb_h = header_h - 6.0;
+        let header_h = (35.0 * hs).round().max(24.0);
+        let hb_y = 4.0 * hs.min(1.0);
+        let hb_h = (header_h - hb_y * 2.0).max(16.0);
         let hb_gap = (3.5 * hs).round().max(2.5);
 
-        // 1. 顶栏右侧控制按钮（从右向左排布）
-        let close_w = (32.0 * hs).round();
+        // 1. 统一三合一输入工作台极简顶栏：左侧 [✦ Agent | 九宫格 | 全键盘] 分段胶囊，右侧 [🖱] [⚙] [✕]
+        let close_w = (27.0 * hs).round().max(18.0);
         let close_x = total_w_f - pad_x - close_w;
         let close_btn = (close_x, hb_y, close_w, hb_h);
 
-        let zin_w = (27.0 * hs).round();
-        let zin_x = close_x - hb_gap - zin_w;
-        let zoom_in_btn = (zin_x, hb_y, zin_w, hb_h);
+        let offscreen = (-100.0, -100.0, 0.0, 0.0);
+        let zoom_in_btn = offscreen;
+        let zoom_reset_btn = offscreen;
+        let zoom_out_btn = offscreen;
 
-        let zrst_w = (45.0 * hs).round();
-        let zrst_x = zin_x - hb_gap - zrst_w;
-        let zoom_reset_btn = (zrst_x, hb_y, zrst_w, hb_h);
+        let st_w = (27.0 * hs).round().max(18.0);
+        let st_x = close_x - hb_gap - st_w;
+        let settings_btn = Some((st_x, hb_y, st_w, hb_h));
 
-        let zout_w = (27.0 * hs).round();
-        let zout_x = zrst_x - hb_gap - zout_w;
-        let zoom_out_btn = (zout_x, hb_y, zout_w, hb_h);
-
-        let mut cursor_right_x = zout_x;
         let switch_mouse_btn = if show_mouse_switch {
-            let mw = (42.0 * hs).round();
-            cursor_right_x -= hb_gap * 1.4 + mw;
-            Some((cursor_right_x, hb_y, mw, hb_h))
+            let mw = (28.0 * hs).round().max(18.0);
+            Some((st_x - hb_gap - mw, hb_y, mw, hb_h))
+        } else {
+            None
+        };
+
+        let seg_x = (pad_x + 23.0 * hs).round();
+        let seg_y = hb_y + 1.5;
+        let seg_h = (hb_h - 3.0).max(14.0);
+        let w_ag = (56.0 * hs).round();
+        let w_t9 = (48.0 * hs).round();
+        let w_kb = (48.0 * hs).round();
+        let mut seg_cur = seg_x + 2.0 + w_ag + 2.0;
+        let switch_nine_grid_btn = if show_nine_grid_switch {
+            let r = (seg_cur, seg_y, w_t9, seg_h);
+            seg_cur += w_t9 + 2.0;
+            Some(r)
         } else {
             None
         };
         let switch_keyboard_btn = if show_kb_switch {
-            let kw = (44.0 * hs).round();
-            cursor_right_x -= hb_gap + kw;
-            Some((cursor_right_x, hb_y, kw, hb_h))
-        } else {
-            None
-        };
-        let switch_nine_grid_btn = if show_nine_grid_switch
-            && cursor_right_x - hb_gap - (48.0 * hs).round() > 86.0 * hs
-        {
-            let tw = (48.0 * hs).round();
-            cursor_right_x -= hb_gap + tw;
-            Some((cursor_right_x, hb_y, tw, hb_h))
+            Some((seg_cur, seg_y, w_kb, seg_h))
         } else {
             None
         };
 
-        // 1b. 顶栏「配置」与「语音输入」按钮（极小缩放时为预设标签让出空间）
-        let extra_btns_enabled = sc >= 0.80;
-        let config_btn = if extra_btns_enabled
-            && cursor_right_x - hb_gap - (42.0 * hs).round() > 92.0 * hs
-        {
-            let cw = (42.0 * hs).round();
-            cursor_right_x -= hb_gap + cw;
-            Some((cursor_right_x, hb_y, cw, hb_h))
-        } else {
-            None
-        };
-        let voice_btn = if extra_btns_enabled
-            && cursor_right_x - hb_gap - (56.0 * hs).round() > 92.0 * hs
-        {
-            let vw = (56.0 * hs).round();
-            cursor_right_x -= hb_gap + vw;
-            Some((cursor_right_x, hb_y, vw, hb_h))
-        } else {
-            None
-        };
-        let settings_btn = if cursor_right_x - hb_gap - (30.0 * hs).round() > 36.0 * hs {
-            let sw = (30.0 * hs).round();
-            cursor_right_x -= hb_gap + sw;
-            Some((cursor_right_x, hb_y, sw, hb_h))
-        } else {
-            None
-        };
-
-        // 2. 顶栏预设切换标签页（当配置了 >= 2 套预设时显示）
+        // 2. 次级轻量工具条：左侧预设胶囊（AGY / Claude / IDE），右侧「✎ 编辑」所见即所得卡片编辑入口
         let fallback_profile = AgentProfileConfig::default();
         let profile_count = cfg.profiles.len();
         let safe_idx = if profile_count > 0 {
@@ -279,27 +252,34 @@ impl AgentPadLayout {
         };
         let active_profile = cfg.profiles.get(safe_idx).unwrap_or(&fallback_profile);
 
+        let sub_y = header_h + (1.0 * s).round();
+        let sub_h = (23.0 * hs).round().max(16.0);
+        let cfg_w = (58.0 * hs).round().max(38.0);
+        let config_btn = Some((total_w_f - pad_x - cfg_w, sub_y, cfg_w, sub_h));
+        let voice_btn = None;
+
         let mut profile_tabs = Vec::new();
         if profile_count >= 2 {
-            let tabs_left = (46.0 * hs).round();
-            let tabs_avail = (cursor_right_x - 8.0 * hs - tabs_left).max(60.0);
+            let tabs_left = pad_x;
+            let right_limit = total_w_f - pad_x - cfg_w - 8.0 * hs;
+            let tabs_avail = (right_limit - tabs_left).max(60.0);
             let tab_gap = (4.0 * hs).round().max(2.0);
-            let max_single_tab = (72.0 * hs).round();
+            let max_single_tab = (68.0 * hs).round();
             let raw_tab_w =
                 (tabs_avail - tab_gap * ((profile_count - 1) as f64)) / (profile_count as f64);
-            let tab_w = raw_tab_w.clamp((18.0 * hs).max(16.0), max_single_tab);
+            let tab_w = raw_tab_w.clamp((20.0 * hs).max(16.0), max_single_tab);
             for (p_i, p) in cfg.profiles.iter().enumerate() {
                 let tx = tabs_left + (p_i as f64) * (tab_w + tab_gap);
-                if tx + tab_w <= cursor_right_x - 4.0 {
-                    profile_tabs.push((p.name.clone(), (tx, hb_y, tab_w, hb_h)));
+                if tx + tab_w <= right_limit + 1.0 {
+                    profile_tabs.push((p.name.clone(), (tx, sub_y, tab_w, sub_h)));
                 }
             }
         }
 
-        // 3. 主体可用区（扣除顶栏与底部专属无级缩放抓手边裙）
-        let footer_skirt = (15.0 * hs).round().max(13.0);
-        let body_y = header_h + (4.0 * s).round().max(2.0);
-        let body_bottom = (total_h_f - footer_skirt).max(body_y + 80.0);
+        // 3. 主体可用区（扣除顶栏、轻量预设栏与底部圆弧无级缩放抓手边裙）
+        let footer_skirt = (14.0 * hs).round().max(12.0);
+        let body_y = sub_y + sub_h + (5.0 * s).round().max(3.0);
+        let body_bottom = (total_h_f - footer_skirt).max(body_y + 72.0);
         let body_h = body_bottom - body_y;
 
         let grip_w = (30.0 * hs).round().max(24.0);
@@ -373,8 +353,7 @@ impl AgentPadLayout {
                 let (_, rows) = pack_zone_rows(z);
                 let rows_weight_sum: f64 = rows.iter().map(|r| r.weight).sum::<f64>().max(0.8);
                 let zw = (z.weight as f64).clamp(0.45, 3.0);
-                let title_demand = if z.title.trim().is_empty() { 0.0 } else { 0.36 };
-                let demand = rows_weight_sum * zw + title_demand;
+                let demand = rows_weight_sum * zw;
                 zone_demands.push(demand);
                 total_demand += demand;
             }
@@ -451,18 +430,12 @@ impl AgentPadLayout {
         cards: &mut Vec<AgentCardLayout>,
     ) {
         let (zx, zy, zw, zh) = bounds;
-        let pad_in = (5.0 * s).clamp(3.0, 8.0);
-        let has_title = !zone.title.trim().is_empty();
-        let title_h = if has_title {
-            (15.0 * s.clamp(0.80, 1.25)).round()
-        } else {
-            0.0
-        };
+        let pad_in = (1.5 * s).clamp(1.0, 3.0);
 
         zone_visuals.push(AgentZoneVisual {
             container_rect: bounds,
             title: zone.title.trim().to_string(),
-            title_y: zy + pad_in * 0.5 + title_h * 0.5,
+            title_y: zy,
         });
 
         let (cols, rows) = pack_zone_rows(zone);
@@ -472,8 +445,8 @@ impl AgentPadLayout {
 
         let inner_x = zx + pad_in;
         let inner_w = (zw - pad_in * 2.0).max(20.0);
-        let inner_y = zy + pad_in + title_h;
-        let inner_h = (zh - pad_in * 2.0 - title_h).max(18.0);
+        let inner_y = zy + pad_in;
+        let inner_h = (zh - pad_in * 2.0).max(18.0);
 
         let gap_x = (5.0 * s).clamp(2.5, 8.0);
         let gap_y = (5.0 * s).clamp(2.5, 8.0);
