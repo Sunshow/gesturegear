@@ -1236,7 +1236,7 @@ impl VirtualInputEngine {
         let mut cx = 500.0;
         let mut cy = 360.0;
         unsafe {
-            crate::macos::gg_macos_get_cursor_pos(&mut cx, &mut cy);
+            crate::macos::gg_macos_get_external_cursor_pos(&mut cx, &mut cy);
         }
         Self {
             left_pressed: false,
@@ -1257,6 +1257,18 @@ impl VirtualInputEngine {
     pub fn set_external_target(&mut self, gx: f64, gy: f64) {
         self.target_cursor = (gx, gy);
         self.has_external_target = true;
+    }
+
+    /// A direct finger leaves the real pointer at its last hover position. It may
+    /// have moved since the last click or since the pad first opened.
+    pub fn sync_direct_touch_target(&mut self) {
+        if cfg!(test) || self.left_pressed {
+            return;
+        }
+        let (mut x, mut y) = self.target_cursor;
+        if unsafe { crate::macos::gg_macos_get_external_cursor_pos(&mut x, &mut y) } {
+            self.set_external_target(x, y);
+        }
     }
 
     /// 确保目标坐标落在外部焦点窗口（若尚未记录过外部点击，则自动取当前前台窗口中心）
@@ -1291,6 +1303,9 @@ impl VirtualInputEngine {
     }
 
     pub fn end_trackpad_capture(&mut self) {
+        if !self.mouse_dissociated {
+            return;
+        }
         unsafe {
             crate::macos::gg_macos_end_trackpad_capture();
         }
@@ -1406,8 +1421,10 @@ impl VirtualInputEngine {
         let gain = sensitivity * (1.0 + acceleration * (dist / 5.0).min(3.4));
         let mut nx = self.target_cursor.0 + dx * gain;
         let mut ny = self.target_cursor.1 + dy * gain;
-        unsafe {
-            crate::macos::gg_macos_move_mouse(&mut nx, &mut ny, self.left_pressed);
+        if !cfg!(test) {
+            unsafe {
+                crate::macos::gg_macos_move_mouse(&mut nx, &mut ny, self.left_pressed);
+            }
         }
         self.target_cursor = (nx, ny);
         self.has_external_target = true;

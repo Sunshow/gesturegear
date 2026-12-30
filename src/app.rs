@@ -514,16 +514,21 @@ impl LayerWindow {
         ignores_mouse: bool,
     ) -> Self {
         let win_id = crate::macos::next_window_id();
-        let handle = unsafe {
-            crate::macos::gg_macos_window_create_with_input(
-                role as u32,
-                win_id,
-                x,
-                y,
-                w.max(1),
-                h.max(1),
-                ignores_mouse,
-            )
+        // Unit tests can exercise the real gesture state machine off the AppKit main thread.
+        let handle = if cfg!(test) {
+            ptr::null_mut()
+        } else {
+            unsafe {
+                crate::macos::gg_macos_window_create_with_input(
+                    role as u32,
+                    win_id,
+                    x,
+                    y,
+                    w.max(1),
+                    h.max(1),
+                    ignores_mouse,
+                )
+            }
         };
         Self {
             role,
@@ -581,11 +586,16 @@ impl LayerWindow {
     }
 
     pub fn commit_pending_move(&mut self) {
-        if self.pos.active_x == self.pos.target_x && self.pos.active_y == self.pos.target_y {
+        self.commit_display_position(self.pos.target_x, self.pos.target_y);
+    }
+
+    // The requested position stays available for layout persistence and restoration.
+    fn commit_display_position(&mut self, x: i32, y: i32) {
+        if self.pos.active_x == x && self.pos.active_y == y {
             return;
         }
-        self.pos.active_x = self.pos.target_x;
-        self.pos.active_y = self.pos.target_y;
+        self.pos.active_x = x;
+        self.pos.active_y = y;
         if !self.handle.is_null() {
             unsafe {
                 crate::macos::gg_macos_window_set_rect(
@@ -674,6 +684,43 @@ impl Drop for LayerWindow {
                 crate::macos::gg_macos_window_destroy(self.handle);
             }
             self.handle = ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct MacKeyboardBounds {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+#[cfg(target_os = "macos")]
+impl MacKeyboardBounds {
+    // Keep the panel on the larger free side of the keyboard. If there is
+    // little room, prioritize access to the ball itself over the outer ring.
+    fn avoid_y(self, rect: (i32, i32, i32, i32), extra: i32, screen_h: i32) -> i32 {
+        let (x, y, w, h) = rect;
+        if self.width <= 0
+            || self.height <= 0
+            || x + w + extra <= self.x
+            || x - extra >= self.x + self.width
+        {
+            return y;
+        }
+        let bottom = self.y + self.height;
+        let margin = extra + 6;
+        if y + h + margin <= self.y || y - margin >= bottom {
+            return y;
+        }
+        let lo = 6;
+        let hi = (screen_h - h - 6).max(lo);
+        if self.y >= screen_h - bottom {
+            (self.y - h - margin).clamp(lo, hi)
+        } else {
+            (bottom + margin).clamp(lo, hi)
         }
     }
 }
@@ -1019,6 +1066,12 @@ pub struct AppState {
     #[cfg(target_os = "macos")]
     mac_pointer_grab: Option<MacPointerGrab>,
     #[cfg(target_os = "macos")]
+    mac_direct_window: Option<u64>,
+    #[cfg(target_os = "macos")]
+    mac_keyboard: MacKeyboardBounds,
+    #[cfg(target_os = "macos")]
+    mac_pending_keyboard: MacKeyboardBounds,
+    #[cfg(target_os = "macos")]
     mac_deferred_destroy_windows: Vec<LayerWindow>,
 
     // 闲置半透明控制
@@ -1129,6 +1182,12 @@ impl AppState {
             pointer_left_down: false,
             #[cfg(target_os = "macos")]
             mac_pointer_grab: None,
+            #[cfg(target_os = "macos")]
+            mac_direct_window: None,
+            #[cfg(target_os = "macos")]
+            mac_keyboard: MacKeyboardBounds::default(),
+            #[cfg(target_os = "macos")]
+            mac_pending_keyboard: MacKeyboardBounds::default(),
             #[cfg(target_os = "macos")]
             mac_deferred_destroy_windows: Vec::new(),
             last_activity: Instant::now(),
@@ -1610,11 +1669,7 @@ impl AppState {
         }
     }
 
-    /// 处理定时器到期与按需重绘
-    pub fn tick_timers_and_render(&mut self, conn: &Connection, qh: &QueueHandle<Self>) {
-        let now = Instant::now();
-
-        // 1. 检查悬浮球长按展开环形轮盘菜单
+    fn advance_ball_long_press(&mut self, now: Instant, qh: &QueueHandle<Self>) {
         let mut trigger_long_press: Option<(Option<i32>, i32, i32)> = None;
         if let BallGesture::Pressed {
             touch_id,
@@ -1669,6 +1724,12 @@ impl AppState {
                 self.open_radial_menu(qh, false);
             }
         }
+    }
+
+    /// 处理定时器到期与按需重绘
+    pub fn tick_timers_and_render(&mut self, conn: &Connection, qh: &QueueHandle<Self>) {
+        let now = Instant::now();
+        self.advance_ball_long_press(now, qh);
 
         // 2. 检查虚拟触控板右键闪烁复位
         if let Some(tp) = &mut self.trackpad_state {
@@ -1854,12 +1915,16 @@ impl AppState {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        self.commit_mac_panel_positions(qh);
+        #[cfg(target_os = "linux")]
         if let Some(bw) = &mut self.ball_win {
             bw.commit_pending_move();
         }
         if let Some(cb) = &mut self.context_bar_state {
             cb.window.commit_pending_move();
         }
+        #[cfg(target_os = "linux")]
         if let Some(tp) = &mut self.trackpad_state {
             tp.window.commit_pending_move();
         }
@@ -2022,12 +2087,24 @@ impl AppState {
         }
 
         if let Some(tp) = &mut self.trackpad_state {
+            #[cfg(target_os = "macos")]
+            if tp.touch_indicator.is_some() || tp.window.needs_redraw {
+                let (x, y) = tp.touch_indicator.unwrap_or_default();
+                let s = tp.touch_indicator.map_or(0.0, |_| tp.zones.scale as f32);
+                let c = self.palette.accent;
+                unsafe {
+                    crate::macos::gg_macos_trackpad_contact(tp.window.handle, x, y, s, c.r, c.g, c.b);
+                }
+            }
             if tp.window.needs_redraw && tp.window.configured && !tp.window.configure_inflight {
                 let zones = tp.zones;
                 let left_held = self.input_engine.left_pressed;
                 let drag_locked = self.input_engine.drag_locked;
                 let right_flash = tp.right_flash_until.is_some();
+                #[cfg(target_os = "linux")]
                 let indicator = tp.touch_indicator;
+                #[cfg(target_os = "macos")]
+                let indicator = None;
                 let resizing = tp.resize_grab.is_some();
                 let palette = self.palette;
                 let font = &self.font;
@@ -7748,14 +7825,13 @@ impl AppState {
                     let pr = tp.zones.pad_rect;
                     let ind_x = lx.clamp(pr.0 + 6.0, (pr.0 + pr.2 - 6.0).max(pr.0 + 6.0)) as f32;
                     let ind_y = ly.clamp(pr.1 + 6.0, (pr.1 + pr.3 - 6.0).max(pr.1 + 6.0)) as f32;
-                    let ind_changed = tp
-                        .touch_indicator
-                        .map(|(px, py)| (px - ind_x).abs() >= 0.6 || (py - ind_y).abs() >= 0.6)
-                        .unwrap_or(true);
-                    tp.touch_indicator = Some((ind_x, ind_y));
-                    if ind_changed {
+                    #[cfg(target_os = "linux")]
+                    if tp.touch_indicator.map_or(true, |(px, py)| {
+                        (px - ind_x).abs() >= 0.6 || (py - ind_y).abs() >= 0.6
+                    }) {
                         tp.window.needs_redraw = true;
                     }
+                    tp.touch_indicator = Some((ind_x, ind_y));
                     self.input_engine.move_pointer_accel(
                         dx,
                         dy,
@@ -9005,7 +9081,10 @@ impl AppState {
     fn current_ball_rect(&self) -> (i32, i32, u32) {
         let bsize = self.ball_surface_size();
         if let Some(bw) = &self.ball_win {
-            (bw.pos.target_x, bw.pos.target_y, bsize)
+            let (x, y) = (bw.pos.target_x, bw.pos.target_y);
+            #[cfg(target_os = "macos")]
+            let (x, y) = self.mac_ball_position(x, y);
+            (x, y, bsize)
         } else {
             (self.screen_w as i32 - bsize as i32 - 40, self.screen_h as i32 / 2, bsize)
         }
@@ -9090,6 +9169,8 @@ impl AppState {
             return;
         }
         let bsize = self.ball_surface_size();
+        #[cfg(target_os = "macos")]
+        let (ball_x, ball_y) = self.mac_ball_position(ball_x, ball_y);
         let pos_mode = if self.quick_ring_open {
             "ball"
         } else {
@@ -10077,6 +10158,93 @@ impl AppState {
 
 #[cfg(target_os = "macos")]
 impl AppState {
+    fn mac_trackpad_y(&self, w: &LayerWindow) -> i32 {
+        self.mac_keyboard.avoid_y(
+            (
+                w.pos.target_x,
+                w.pos.target_y,
+                w.logical_w as i32,
+                w.logical_h as i32,
+            ),
+            0,
+            self.screen_h as i32,
+        )
+    }
+
+    fn mac_ball_position(&self, x: i32, y: i32) -> (i32, i32) {
+        if self.mac_keyboard.height == 0 {
+            return (x, y);
+        }
+        let size = self.ball_surface_size() as i32;
+        // Account for the layout picker and the largest context ring, including
+        // the same shadow padding as RadialLayout::compute.
+        let radius = self.config.radial.outer_radius
+            .max(154.0)
+            .max(156.0 * self.config.smart_context.scale.clamp(0.75, 1.5));
+        let extra = (radius.ceil() as i32 + 22 - size / 2).max(0);
+        let top = self.mac_keyboard.avoid_y((x, y, size, size), extra, self.screen_h as i32);
+        if let Some(tp) = &self.trackpad_state {
+            let w = &tp.window;
+            let px = w.pos.target_x;
+            let py = self.mac_trackpad_y(w);
+            if (top != y || py != w.pos.target_y)
+                && top + size > py
+                && top < py + w.logical_h as i32
+                && x + size > px
+                && x < px + w.logical_w as i32
+            {
+                let candidates = [px - size - 6, px + w.logical_w as i32 + 6];
+                if let Some(left) = candidates.into_iter()
+                    .filter(|&v| v >= 4 && v + size + 4 <= self.screen_w as i32)
+                    .min_by_key(|&v| (v - x).abs())
+                {
+                    return (left, top);
+                }
+            }
+        }
+        (x, top)
+    }
+
+    fn commit_mac_panel_positions(&mut self, qh: &QueueHandle<Self>) {
+        if !self.has_active_pointer_gesture() {
+            self.mac_keyboard = self.mac_pending_keyboard;
+        }
+        let pad_y = self.trackpad_state.as_ref().map(|tp| self.mac_trackpad_y(&tp.window));
+        if let (Some(tp), Some(y)) = (&mut self.trackpad_state, pad_y) {
+            tp.window.commit_display_position(tp.window.pos.target_x, y);
+        }
+        let Some(bw) = &self.ball_win else { return };
+        let (x, y) = (bw.pos.target_x, bw.pos.target_y);
+        let (left, top) = self.mac_ball_position(x, y);
+        if (left, top) == (bw.pos.active_x, bw.pos.active_y) {
+            return;
+        }
+        if let Some(bw) = &mut self.ball_win {
+            bw.commit_display_position(left, top);
+        }
+        if self.context_bar_state.is_some() && self.quick_ring_anchor.is_none() {
+            self.reposition_context_bar_for_ball(x, y, qh);
+        }
+        let half = self.ball_surface_size() as f32 * 0.5;
+        if let Some(rs) = &mut self.radial_state {
+            let layout = RadialLayout::compute(
+                left as f32 + half,
+                top as f32 + half,
+                self.screen_w,
+                self.screen_h,
+                rs.layout.inner_r,
+                rs.layout.outer_r,
+                rs.items.len(),
+            );
+            rs.window.request_resize_and_move(
+                layout.surf_w, layout.surf_h, layout.surf_x, layout.surf_y,
+            );
+            rs.layout = layout;
+            rs.active_sector = None;
+            rs.window.needs_redraw = true;
+        }
+    }
+
     fn mac_window_origin(&self, role: SurfaceRole, win_id: u64) -> Option<(i32, i32)> {
         let win = match role {
             SurfaceRole::Ball => self.ball_win.as_ref()?,
@@ -10121,10 +10289,67 @@ impl AppState {
             GG_EV_TRAY_MISSION_CONTROL, GG_EV_TRAY_OPEN_AGENT_CONFIG,
             GG_EV_TRAY_OPEN_CONTEXT_CONFIG, GG_EV_TRAY_OPEN_EDGE_SETTINGS,
             GG_EV_TRAY_OPEN_SETTINGS, GG_EV_TRAY_RESET_POS, GG_EV_TRAY_TOGGLE_HIDE_BALL,
-            GG_EV_TRAY_TOGGLE_PANEL,
+            GG_EV_TRAY_TOGGLE_PANEL, GG_DIRECT_TOUCH, GG_EV_KEYBOARD_BOUNDS, GG_EV_TOUCH_CANCEL,
         };
 
+        let direct = ev.flags & GG_DIRECT_TOUCH != 0;
+        if matches!(ev.kind, GG_EV_MOUSE_DRAGGED | GG_EV_MOUSE_UP | GG_EV_TOUCH_CANCEL)
+            && self.mac_direct_window != direct.then_some(ev.win_id)
+        {
+            return;
+        }
+        // A busy AppKit queue can deliver the first outward motion after the
+        // deadline but before the next render tick. Resolve the hold first.
+        if matches!(ev.kind, GG_EV_MOUSE_DRAGGED | GG_EV_MOUSE_UP)
+            && matches!(self.ball_gesture, BallGesture::Pressed { .. })
+        {
+            self.advance_ball_long_press(Instant::now(), qh);
+        }
         match ev.kind {
+            GG_EV_KEYBOARD_BOUNDS => {
+                self.mac_pending_keyboard = MacKeyboardBounds {
+                    x: ev.global_x as i32,
+                    y: ev.global_y as i32,
+                    width: ev.width as i32,
+                    height: ev.height as i32,
+                };
+            }
+            GG_EV_TOUCH_CANCEL => {
+                self.mac_direct_window = None;
+                self.mac_deferred_destroy_windows.clear();
+                match self.mac_pointer_grab.take() {
+                    Some(MacPointerGrab::Standard { role: SurfaceRole::Ball, .. }) => {
+                        self.ball_gesture = BallGesture::Idle;
+                        self.ball_press_from_ring_hub = false;
+                        self.close_radial_menu();
+                        if let Some(bw) = &mut self.ball_win {
+                            bw.needs_redraw = true;
+                        }
+                    }
+                    Some(MacPointerGrab::Standard { role: SurfaceRole::ContextBar, .. }) => {
+                        self.on_context_bar_touch_cancel(conn);
+                    }
+                    Some(MacPointerGrab::Standard { role: SurfaceRole::Trackpad, .. }) => {
+                        if let Some(tp) = &mut self.trackpad_state {
+                            if (tp.btn_left_finger_held || tp.double_tap_dragging)
+                                && !self.input_engine.drag_locked
+                            {
+                                self.input_engine.set_left_button(false);
+                            }
+                            tp.touches.remove(&-100);
+                            tp.btn_left_finger_held = false;
+                            tp.double_tap_dragging = false;
+                            tp.last_single_tap = None;
+                            tp.header_grab = None;
+                            tp.resize_grab = None;
+                            tp.touch_indicator = None;
+                            tp.window.needs_redraw = true;
+                            self.input_engine.scroll_stop();
+                        }
+                    }
+                    _ => {}
+                }
+            }
             GG_EV_TRAY_TOGGLE_PANEL => {
                 if self.ball_hidden {
                     self.set_ball_hidden(false, Some(conn), qh);
@@ -10749,13 +10974,17 @@ impl AppState {
                 }
             }
             GG_EV_MOUSE_DOWN => {
-                self.mac_deferred_destroy_windows.clear();
+                if self.mac_direct_window.is_some() || (direct && self.mac_pointer_grab.is_some()) {
+                    return;
+                }
                 let Some(role) = SurfaceRole::from_u32(ev.role) else {
                     return;
                 };
                 let Some((wx, wy)) = self.mac_window_origin(role, ev.win_id) else {
                     return;
                 };
+                self.mac_deferred_destroy_windows.clear();
+                self.mac_direct_window = direct.then_some(ev.win_id);
                 let lx = ev.global_x - wx as f64;
                 let ly = ev.global_y - wy as f64;
 
@@ -10777,6 +11006,18 @@ impl AppState {
                             .map(|tp| tp.zones.hit_test(lx, ly))
                             .unwrap_or(TrackpadHit::Background);
                         match hit {
+                            _ if direct => {
+                                // NSTouch follows the finger independently of the cursor. Use
+                                // panel-local deltas, never a global drag tap or dissociation.
+                                self.input_engine.sync_direct_touch_target();
+                                if hit == TrackpadHit::ScrollStrip {
+                                    self.input_engine.warp_to_target();
+                                }
+                                self.mac_pointer_grab = Some(MacPointerGrab::Standard {
+                                    role,
+                                    win_id: ev.win_id,
+                                });
+                            }
                             TrackpadHit::MainPad => {
                                 let _ = self.input_engine.begin_trackpad_capture(
                                     role as u32,
@@ -11086,13 +11327,37 @@ impl AppState {
                 }
             }
             GG_EV_MOUSE_UP => {
+                self.mac_direct_window = None;
                 let grab = self.mac_pointer_grab.take();
                 self.mac_deferred_destroy_windows.clear();
                 self.input_engine.end_trackpad_capture();
                 match grab {
                     Some(MacPointerGrab::Standard { role, .. }) => match role {
-                        SurfaceRole::Ball => self.on_ball_release(None, conn, qh),
-                        SurfaceRole::Trackpad => self.on_trackpad_touch_up(-100, qh),
+                        SurfaceRole::Ball => {
+                            // AppKit may coalesce the last drag, especially on a fast flick.
+                            if matches!(self.ball_gesture, BallGesture::RadialHold { .. }) {
+                                if let Some(bw) = &self.ball_win {
+                                    let lx = ev.global_x - bw.pos.active_x as f64;
+                                    let ly = ev.global_y - bw.pos.active_y as f64;
+                                    self.on_ball_motion(None, lx, ly, conn, qh);
+                                }
+                            }
+                            self.on_ball_release(None, conn, qh);
+                        }
+                        SurfaceRole::Trackpad => {
+                            if direct {
+                                if let Some(tp) = &self.trackpad_state {
+                                    let lx = ev.global_x - tp.window.pos.active_x as f64;
+                                    let ly = ev.global_y - tp.window.pos.active_y as f64;
+                                    if tp.touches.get(&-100).is_some_and(|p| {
+                                        matches!(p.zone, TrackpadHit::MainPad | TrackpadHit::ScrollStrip)
+                                    }) {
+                                        self.on_trackpad_touch_motion(-100, lx, ly, conn, qh);
+                                    }
+                                }
+                            }
+                            self.on_trackpad_touch_up(-100, qh);
+                        }
                         SurfaceRole::Keyboard => self.on_keyboard_touch_up(-100, qh),
                         SurfaceRole::NineGrid => self.on_nine_grid_touch_up(-100, conn, qh),
                         SurfaceRole::Agent => self.on_agent_touch_up(-100, conn, qh),
@@ -12157,6 +12422,9 @@ impl Dispatch<ZwpVirtualKeyboardV1, ()> for AppState {
 }
 
 } // mod wayland_dispatch
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests;
 
 #[cfg(test)]
 mod tests {

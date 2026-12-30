@@ -23,7 +23,7 @@ typedef struct {
     uint32_t width;
     uint32_t height;
     int32_t scale;
-    uint8_t flags; // bit0: is_tablet_or_touch / phase_ended
+    uint8_t flags; // pointer: bit0 absolute, bit1 direct NSTouch; scroll: bit0 phase ended
 } GgMacRawEvent;
 
 enum {
@@ -52,6 +52,8 @@ enum {
     GG_EV_EDGE_GESTURE_END = 23,
     GG_EV_EDGE_GESTURE_CANCEL = 24,
     GG_EV_TRAY_OPEN_EDGE_SETTINGS = 25,
+    GG_EV_TOUCH_CANCEL = 26,
+    GG_EV_KEYBOARD_BOUNDS = 27,
 };
 
 enum {
@@ -164,6 +166,7 @@ static void gg_flush_deferred_context_notify_soon(void);
 @interface GGView : NSView
 @property(nonatomic, assign) uint32_t role;
 @property(nonatomic, assign) uint64_t winId;
+@property(nonatomic, strong) CALayer *contact;
 @end
 
 static void gg_fill_mouse_coords(NSView *view, NSEvent *event, GgMacRawEvent *out_ev) {
@@ -210,6 +213,98 @@ static bool gg_nsevent_is_synthetic(NSEvent *event) {
 
 static uint64_t g_suppress_next_view_mouse_up_win_id = 0;
 
+// Only direct fingers belong to this recognizer. Mouse, pen and indirect trackpad
+// input keep using GGView. Keep the same finger even outside the original panel.
+static const uint8_t GG_DIRECT_TOUCH = 2;
+
+@interface GGDirectTouch : NSGestureRecognizer
+- (void)cancelContact;
+@end
+
+static __weak GGDirectTouch *g_direct_touch = nil;
+
+@implementation GGDirectTouch {
+    id<NSObject, NSCopying> _finger;
+    GgMacRawEvent _last;
+}
+
+- (void)sendTouch:(NSTouch *)touch kind:(uint32_t)kind {
+    GGView *view = (GGView *)self.view;
+    NSPoint local = [touch locationInView:view];
+    NSPoint screen = [view.window convertPointToScreen:[view convertPoint:local toView:nil]];
+    _last = (GgMacRawEvent){
+        .kind = kind, .role = view.role, .win_id = view.winId,
+        .global_x = screen.x, .global_y = gg_primary_screen_height() - screen.y,
+        .local_x = local.x, .local_y = view.bounds.size.height - local.y,
+        .flags = GG_DIRECT_TOUCH | 1
+    };
+    gg_rust_push_macos_event(_last);
+}
+
+- (void)touchesBeganWithEvent:(NSEvent *)event {
+    if (_finger || g_direct_touch) return;
+    GGView *view = (GGView *)self.view;
+    for (NSTouch *touch in [event touchesMatchingPhase:NSTouchPhaseBegan inView:view]) {
+        if (touch.type != NSTouchTypeDirect) continue;
+        _finger = touch.identity;
+        g_direct_touch = self;
+        [self sendTouch:touch kind:GG_EV_MOUSE_DOWN];
+        self.state = NSGestureRecognizerStateBegan;
+        break;
+    }
+}
+
+- (void)touchesMovedWithEvent:(NSEvent *)event {
+    for (NSTouch *touch in [event touchesMatchingPhase:NSTouchPhaseMoved inView:self.view]) {
+        if (![_finger isEqual:touch.identity]) continue;
+        [self sendTouch:touch kind:GG_EV_MOUSE_DRAGGED];
+        self.state = NSGestureRecognizerStateChanged;
+        break;
+    }
+}
+
+- (void)finishFinger:(NSTouch *)touch {
+    if (!_finger) return;
+    if (touch) {
+        [self sendTouch:touch kind:GG_EV_MOUSE_UP];
+    } else {
+        _last.kind = GG_EV_TOUCH_CANCEL;
+        gg_rust_push_macos_event(_last);
+    }
+    _finger = nil;
+    g_direct_touch = nil;
+    gg_flush_deferred_context_notify_soon();
+}
+
+- (void)touchesEndedWithEvent:(NSEvent *)event {
+    for (NSTouch *touch in [event touchesMatchingPhase:NSTouchPhaseEnded inView:self.view]) {
+        if (![_finger isEqual:touch.identity]) continue;
+        [self finishFinger:touch];
+        self.state = NSGestureRecognizerStateEnded;
+        break;
+    }
+}
+
+- (void)touchesCancelledWithEvent:(NSEvent *)event {
+    if (!_finger) return;
+    for (NSTouch *touch in [event touchesMatchingPhase:NSTouchPhaseTouching inView:self.view]) {
+        if ([_finger isEqual:touch.identity]) return;
+    }
+    [self cancelContact];
+}
+
+- (void)cancelContact {
+    if (!_finger) return;
+    [self finishFinger:nil];
+    self.state = NSGestureRecognizerStateCancelled;
+}
+
+- (void)reset {
+    [self finishFinger:nil];
+    [super reset];
+}
+@end
+
 @implementation GGView {
     NSTrackingArea *_trackingArea;
 }
@@ -239,7 +334,7 @@ static uint64_t g_suppress_next_view_mouse_up_win_id = 0;
 }
 
 - (void)mouseDown:(NSEvent *)event {
-    if (gg_nsevent_is_synthetic(event)) {
+    if (g_direct_touch || gg_nsevent_is_synthetic(event)) {
         return;
     }
     g_suppress_next_view_mouse_up_win_id = 0;
@@ -313,7 +408,7 @@ static uint64_t g_suppress_next_view_mouse_up_win_id = 0;
 }
 
 - (void)rightMouseDown:(NSEvent *)event {
-    if (gg_nsevent_is_synthetic(event)) {
+    if (g_direct_touch || gg_nsevent_is_synthetic(event)) {
         return;
     }
     GgMacRawEvent ev = {0};
@@ -325,6 +420,7 @@ static uint64_t g_suppress_next_view_mouse_up_win_id = 0;
 }
 
 - (void)scrollWheel:(NSEvent *)event {
+    if (g_direct_touch || gg_nsevent_is_synthetic(event)) return;
     GgMacRawEvent ev = {0};
     ev.kind = GG_EV_SCROLL_WHEEL;
     ev.role = self.role;
@@ -910,7 +1006,7 @@ static CFRunLoopSourceRef g_trackpad_drag_tap_source = NULL;
 static bool g_bar_direct_down = false;
 
 static bool gg_has_active_pointer_interaction(void) {
-    return g_trackpad_capture_active || g_bar_direct_down || g_sel_handle_dragging ||
+    return g_direct_touch || g_trackpad_capture_active || g_bar_direct_down || g_sel_handle_dragging ||
            g_touch_select_stroking || ([NSEvent pressedMouseButtons] != 0);
 }
 
@@ -971,12 +1067,76 @@ static void gg_reassert_live_panels_visibility(void) {
     }
 }
 
+// Erhai's input method uses non-activating panels. Showing a panel from its
+// status item need not change the focused app, AX selection or screen size.
+static void gg_update_keyboard_bounds(pid_t pid) {
+    static CGRect last = {0};
+    CGRect bounds = CGRectNull;
+    if (pid > 0) {
+        CGRect primary = CGDisplayBounds(CGMainDisplayID());
+        NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        if (!windows) return;
+        for (NSDictionary *entry in windows) {
+            if ([entry[(__bridge NSString *)kCGWindowOwnerPID] intValue] != pid ||
+                [entry[(__bridge NSString *)kCGWindowLayer] integerValue] <= NSPopUpMenuWindowLevel ||
+                [entry[(__bridge NSString *)kCGWindowAlpha] doubleValue] <= 0) continue;
+            CGRect rect;
+            NSDictionary *raw = entry[(__bridge NSString *)kCGWindowBounds];
+            if (!raw || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)raw, &rect))
+                continue;
+            rect = CGRectIntersection(rect, primary);
+            // Exclude the menu bar item and tooltip. Split keyboards have two panels.
+            if (rect.size.height < 100 || rect.size.width < 160) continue;
+            bounds = CGRectUnion(bounds, rect);
+        }
+    }
+    bounds = CGRectIsNull(bounds) ? CGRectZero : CGRectIntegral(bounds);
+    if (CGRectEqualToRect(bounds, last)) return;
+    last = bounds;
+    GgMacRawEvent ev = {.kind = GG_EV_KEYBOARD_BOUNDS,
+                        .global_x = bounds.origin.x, .global_y = bounds.origin.y,
+                        .width = (uint32_t)bounds.size.width, .height = (uint32_t)bounds.size.height};
+    gg_rust_push_macos_event(ev);
+    gg_post_wakeup_event();
+}
+
+static NSString *const GGKeyboardBundle = @"org.erhai.inputmethod.touchkeyboard";
+
+static void gg_watch_keyboard(NSRunningApplication *app) {
+    static NSTimer *timer = nil;
+    [timer invalidate];
+    timer = nil;
+    if (!app || app.terminated) {
+        gg_update_keyboard_bounds(0);
+        return;
+    }
+    gg_update_keyboard_bounds(app.processIdentifier);
+    timer = [NSTimer scheduledTimerWithTimeInterval:0.30 repeats:YES block:^(NSTimer *tick) {
+        if (app.terminated) {
+            [tick invalidate];
+            gg_update_keyboard_bounds(0);
+        } else if (!gg_has_active_pointer_interaction()) {
+            gg_update_keyboard_bounds(app.processIdentifier);
+        }
+    }];
+    timer.tolerance = 0.06;
+}
+
 void gg_macos_init(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         [NSApp finishLaunching];
         gg_setup_status_bar_item();
+        [NSWorkspace.sharedWorkspace.notificationCenter
+            addObserverForName:NSWorkspaceDidLaunchApplicationNotification
+                        object:nil queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *note) {
+                        NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+                        if ([app.bundleIdentifier isEqualToString:GGKeyboardBundle]) gg_watch_keyboard(app);
+                    }];
+        gg_watch_keyboard([NSRunningApplication runningApplicationsWithBundleIdentifier:GGKeyboardBundle].firstObject);
 
         // 使用 GCD 监听 SIGINT / SIGTERM，确保空闲休眠中的 CFRunLoop 立即被唤醒并执行清理
         signal(SIGINT, SIG_IGN);
@@ -1248,6 +1408,12 @@ void *gg_macos_window_create_with_input(uint32_t role, uint64_t win_id, int32_t 
         GGView *view = [[GGView alloc] initWithFrame:NSMakeRect(0, 0, (double)w, (double)h)];
         view.role = role;
         view.winId = win_id;
+        // Ball, Trackpad and ContextBar (the center can start a radial hold).
+        if (role == 0 || role == 2 || role == 6) {
+            GGDirectTouch *direct = [[GGDirectTouch alloc] initWithTarget:nil action:nil];
+            direct.allowedTouchTypes = NSTouchTypeMaskDirect;
+            [view addGestureRecognizer:direct];
+        }
         [view setWantsLayer:YES];
         view.layer.opaque = NO;
         view.layer.backgroundColor = CGColorGetConstantColor(kCGColorClear);
@@ -1316,9 +1482,46 @@ void gg_macos_window_set_visible(void *handle, bool visible) {
             [panel setIgnoresMouseEvents:NO];
             [panel orderFrontRegardless];
         } else {
+            if (g_direct_touch.view.window == panel) [g_direct_touch cancelContact];
             [panel setIgnoresMouseEvents:YES];
             [panel orderOut:nil];
         }
+    }
+}
+
+// Only the two contact circles move on a drag. Keep the much more expensive
+// trackpad background out of the event tap's critical path.
+void gg_macos_trackpad_contact(void *handle, float x, float y, float scale,
+                               uint8_t r, uint8_t g, uint8_t b) {
+    if (!handle) return;
+    @autoreleasepool {
+        GGView *view = (GGView *)[(__bridge GGPanel *)handle contentView];
+        if (!view.layer || (!view.contact && scale <= 0)) return;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (scale <= 0) {
+            [view.contact removeFromSuperlayer];
+            view.contact = nil;
+        } else {
+            if (!view.contact) {
+                CALayer *halo = [CALayer layer];
+                CALayer *dot = [CALayer layer];
+                NSColor *accent = [NSColor colorWithSRGBRed:r / 255.0 green:g / 255.0
+                                                       blue:b / 255.0 alpha:1];
+                halo.backgroundColor = [accent colorWithAlphaComponent:52 / 255.0].CGColor;
+                dot.backgroundColor = [accent colorWithAlphaComponent:205 / 255.0].CGColor;
+                halo.cornerRadius = 14.0 * scale;
+                dot.cornerRadius = 4.8 * scale;
+                halo.bounds = CGRectMake(0, 0, 2 * halo.cornerRadius, 2 * halo.cornerRadius);
+                dot.bounds = CGRectMake(0, 0, 2 * dot.cornerRadius, 2 * dot.cornerRadius);
+                dot.position = CGPointMake(halo.cornerRadius, halo.cornerRadius);
+                [halo addSublayer:dot];
+                [view.layer addSublayer:halo];
+                view.contact = halo;
+            }
+            view.contact.position = [view convertPointToLayer:NSMakePoint(x, view.bounds.size.height - y)];
+        }
+        [CATransaction commit];
     }
 }
 
@@ -1361,6 +1564,7 @@ void gg_macos_window_destroy(void *handle) {
     if (!handle) return;
     @autoreleasepool {
         GGPanel *panel = (__bridge_transfer GGPanel *)handle;
+        if (g_direct_touch.view.window == panel) [g_direct_touch cancelContact];
         panel.ggDesiredVisible = NO;
         if (g_live_panels != nil) {
             [g_live_panels removeObject:panel];
@@ -1371,18 +1575,16 @@ void gg_macos_window_destroy(void *handle) {
     }
 }
 
-void gg_macos_get_cursor_pos(double *out_x, double *out_y) {
+bool gg_macos_get_external_cursor_pos(double *out_x, double *out_y) {
     @autoreleasepool {
         CGEventRef ev = CGEventCreate(NULL);
-        if (ev != NULL) {
-            CGPoint pt = CGEventGetLocation(ev);
-            CFRelease(ev);
-            if (out_x) *out_x = pt.x;
-            if (out_y) *out_y = pt.y;
-        } else {
-            if (out_x) *out_x = 400.0;
-            if (out_y) *out_y = 300.0;
-        }
+        if (!ev) return false;
+        CGPoint pt = CGEventGetLocation(ev);
+        CFRelease(ev);
+        if (gg_point_in_live_panels(pt)) return false;
+        if (out_x) *out_x = pt.x;
+        if (out_y) *out_y = pt.y;
+        return true;
     }
 }
 
@@ -1461,6 +1663,11 @@ static CGEventRef gg_trackpad_drag_tap_cb(CGEventTapProxy proxy, CGEventType typ
             }
         }
 
+        // Some absolute HID drivers have already moved the display cursor before
+        // the event reaches this tap. Dropping the drag alone cannot undo that.
+        if (isTouch && !CGPointEqualToPoint(pt, g_trackpad_expected_cursor_pt)) {
+            CGWarpMouseCursorPosition(g_trackpad_expected_cursor_pt);
+        }
         if (fabs(dx) > 1e-5 || fabs(dy) > 1e-5) {
             GgMacRawEvent ev = {0};
             ev.kind = GG_EV_MOUSE_DRAGGED;
@@ -1521,9 +1728,6 @@ bool gg_macos_begin_trackpad_capture(uint32_t role, uint64_t win_id, double star
         g_trackpad_last_abs_pt = CGPointMake(start_gx, start_gy);
         g_trackpad_expected_cursor_pt = targetPt;
 
-        CGWarpMouseCursorPosition(targetPt);
-        CGAssociateMouseAndMouseCursorPosition(false);
-
         if (g_trackpad_drag_tap == NULL) {
             CGEventMask mask =
                 CGEventMaskBit(kCGEventLeftMouseDragged) | CGEventMaskBit(kCGEventLeftMouseUp);
@@ -1539,12 +1743,15 @@ bool gg_macos_begin_trackpad_capture(uint32_t role, uint64_t win_id, double star
                 }
             }
         }
-        if (g_trackpad_drag_tap != NULL) {
-            g_trackpad_capture_active = true;
-            CGEventTapEnable(g_trackpad_drag_tap, true);
-        } else {
-            g_trackpad_capture_active = false;
+        if (!g_trackpad_drag_tap || !g_trackpad_drag_tap_source) return false;
+        CGEventTapEnable(g_trackpad_drag_tap, true);
+        if (!CGEventTapIsEnabled(g_trackpad_drag_tap) ||
+            CGAssociateMouseAndMouseCursorPosition(false) != kCGErrorSuccess) {
+            CGEventTapEnable(g_trackpad_drag_tap, false);
+            return false;
         }
+        g_trackpad_capture_active = true;
+        CGWarpMouseCursorPosition(targetPt);
         return true;
     }
 }
@@ -1556,6 +1763,9 @@ void gg_macos_end_trackpad_capture(void) {
         CGEventTapEnable(g_trackpad_drag_tap, false);
     }
     CGAssociateMouseAndMouseCursorPosition(true);
+    // The up event's location and the actual cursor are separate on absolute
+    // devices. Restore after queued drags have updated the final target.
+    CGWarpMouseCursorPosition(g_trackpad_expected_cursor_pt);
 }
 
 void gg_macos_set_mouse_associated(bool associated) {

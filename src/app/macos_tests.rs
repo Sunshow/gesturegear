@@ -1,0 +1,258 @@
+use super::*;
+use crate::macos::{
+    GgMacRawEvent, PlatformConn, PlatformQh, GG_DIRECT_TOUCH, GG_EV_KEYBOARD_BOUNDS,
+    GG_EV_MOUSE_DOWN, GG_EV_MOUSE_DRAGGED, GG_EV_MOUSE_UP, GG_EV_TOUCH_CANCEL,
+};
+
+fn fixture() -> AppState {
+    let mut app = AppState::new(AppConfig::default(), false, Default::default());
+    app.screen_w = 1484;
+    app.screen_h = 1050;
+    app.config.ball_diameter = 54;
+    app.ball_win = Some(LayerWindow::create_macos_with_input(
+        SurfaceRole::Ball,
+        "ball",
+        1254,
+        598,
+        68,
+        68,
+        false,
+    ));
+    app.input_engine.set_external_target(700.0, 400.0);
+    app
+}
+
+fn send(app: &mut AppState, event: GgMacRawEvent) {
+    app.handle_macos_event(event, &PlatformConn, &PlatformQh::new());
+}
+
+fn finger(w: &LayerWindow, x: f64, y: f64) -> GgMacRawEvent {
+    GgMacRawEvent {
+        kind: GG_EV_MOUSE_DOWN,
+        role: w.role as u32,
+        win_id: w.win_id,
+        global_x: x,
+        global_y: y,
+        flags: GG_DIRECT_TOUCH | 1,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn direct_pad_uses_relative_motion_and_never_accepts_a_mouse_release() {
+    let mut app = fixture();
+    app.config.trackpad.acceleration = 0.0;
+    app.config.trackpad.sensitivity = 2.0;
+    app.ensure_trackpad_window(
+        PanelPlacement {
+            x: 900,
+            y: 60,
+            scale: 1.0,
+        },
+        &PlatformQh::new(),
+    );
+    let mut ev = finger(&app.trackpad_state.as_ref().unwrap().window, 1030.0, 180.0);
+    send(&mut app, ev);
+    assert!(matches!(
+        app.mac_pointer_grab,
+        Some(MacPointerGrab::Standard {
+            role: SurfaceRole::Trackpad,
+            ..
+        })
+    ));
+    ev.kind = GG_EV_MOUSE_DRAGGED;
+    ev.global_x += 12.0;
+    ev.global_y -= 25.0;
+    send(&mut app, ev);
+    assert_eq!(app.input_engine.target_cursor, (724.0, 350.0));
+    ev.kind = GG_EV_MOUSE_UP;
+    send(&mut app, GgMacRawEvent { flags: 0, ..ev });
+    send(
+        &mut app,
+        GgMacRawEvent {
+            win_id: ev.win_id + 1,
+            ..ev
+        },
+    );
+    assert!(app.mac_pointer_grab.is_some());
+    ev.global_y -= 10.0;
+    send(&mut app, ev);
+    assert_eq!(app.input_engine.target_cursor, (724.0, 330.0));
+    assert!(app.mac_pointer_grab.is_none());
+    assert!(app.trackpad_state.as_ref().unwrap().touches.is_empty());
+}
+
+#[test]
+fn release_outside_ball_after_deadline_selects_even_without_last_drag() {
+    let mut app = fixture();
+    app.config.radial.items = vec![RadialItemConfig {
+        label: "test".into(),
+        action: "quit".into(),
+    }];
+    let mut ev = finger(app.ball_win.as_ref().unwrap(), 1288.0, 632.0);
+    send(&mut app, ev);
+    app.config.long_press_ms = 0;
+    ev.kind = GG_EV_MOUSE_UP;
+    ev.global_x -= 100.0;
+    send(&mut app, ev);
+    assert!(!app.running);
+    assert!(app.radial_state.is_none());
+    assert!(matches!(app.ball_gesture, BallGesture::Idle));
+}
+
+#[test]
+fn cancelling_direct_slide_discards_the_sector_and_releases_the_origin() {
+    let mut app = fixture();
+    app.config.long_press_ms = 0;
+    app.config.radial.items = vec![RadialItemConfig {
+        label: "test".into(),
+        action: "quit".into(),
+    }];
+    let mut ev = finger(app.ball_win.as_ref().unwrap(), 1288.0, 632.0);
+    send(&mut app, ev);
+    ev.kind = GG_EV_MOUSE_DRAGGED;
+    ev.global_y -= 90.0;
+    send(&mut app, ev);
+    assert_eq!(app.radial_state.as_ref().unwrap().active_sector, Some(0));
+    ev.kind = GG_EV_TOUCH_CANCEL;
+    send(&mut app, ev);
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            ..ev
+        },
+    );
+    assert!(app.running);
+    assert!(app.radial_state.is_none());
+    assert!(app.mac_pointer_grab.is_none() && app.mac_direct_window.is_none());
+}
+
+#[test]
+fn lifting_in_center_clears_a_previously_highlighted_sector() {
+    let mut app = fixture();
+    app.config.long_press_ms = 0;
+    app.config.radial.items = vec![RadialItemConfig {
+        label: "test".into(),
+        action: "quit".into(),
+    }];
+    let ev = finger(app.ball_win.as_ref().unwrap(), 1288.0, 632.0);
+    send(&mut app, ev);
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_DRAGGED,
+            global_x: 1190.0,
+            ..ev
+        },
+    );
+    assert_eq!(app.radial_state.as_ref().unwrap().active_sector, Some(0));
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            ..ev
+        },
+    );
+    let menu = app.radial_state.as_ref().unwrap();
+    assert!(app.running && menu.sticky && menu.active_sector.is_none());
+    assert!(app.mac_pointer_grab.is_none() && app.mac_direct_window.is_none());
+}
+
+#[test]
+fn raising_overlapping_panels_keeps_the_ball_reachable_and_restores_both() {
+    let mut app = fixture();
+    let qh = PlatformQh::new();
+    app.ensure_trackpad_window(
+        PanelPlacement {
+            x: 1015,
+            y: 710,
+            scale: 1.0,
+        },
+        &qh,
+    );
+    app.mac_pending_keyboard = MacKeyboardBounds {
+        x: 0,
+        y: 630,
+        width: 1484,
+        height: 420,
+    };
+    app.commit_mac_panel_positions(&qh);
+    let pad = &app.trackpad_state.as_ref().unwrap().window;
+    let (x, y, size) = app.current_ball_rect();
+    assert!(x + size as i32 <= pad.pos.active_x || x >= pad.pos.active_x + pad.logical_w as i32);
+    assert!(y + (size as i32) < 630 && pad.pos.active_y + (pad.logical_h as i32) < 630);
+    assert_eq!(app.ball_win.as_ref().unwrap().pos.target_x, 1254);
+    app.mac_pending_keyboard = MacKeyboardBounds::default();
+    app.commit_mac_panel_positions(&qh);
+    assert_eq!(app.current_ball_rect(), (1254, 598, 68));
+    assert_eq!(
+        app.trackpad_state.as_ref().unwrap().window.pos.active_y,
+        710
+    );
+}
+
+#[test]
+fn keyboard_avoids_ball_ring_and_trackpad_without_changing_saved_positions() {
+    let mut app = fixture();
+    let qh = PlatformQh::new();
+    app.ensure_trackpad_window(
+        PanelPlacement {
+            x: 100,
+            y: 710,
+            scale: 1.0,
+        },
+        &qh,
+    );
+    let ev = finger(app.ball_win.as_ref().unwrap(), 1288.0, 632.0);
+    send(&mut app, ev);
+    let keyboard = GgMacRawEvent {
+        kind: GG_EV_KEYBOARD_BOUNDS,
+        global_y: 630.0,
+        width: 1484,
+        height: 420,
+        ..Default::default()
+    };
+    send(&mut app, keyboard);
+    app.commit_mac_panel_positions(&qh);
+    assert_eq!(app.current_ball_rect(), (1254, 598, 68));
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_TOUCH_CANCEL,
+            ..ev
+        },
+    );
+    app.commit_mac_panel_positions(&qh);
+    let ball = app.ball_win.as_ref().unwrap();
+    assert!(ball.pos.active_y + 34 + 178 < 630);
+    assert_eq!(ball.pos.target_y, 598);
+    let pad = &app.trackpad_state.as_ref().unwrap().window;
+    assert!(pad.pos.active_y + (pad.logical_h as i32) < 630);
+    assert_eq!(pad.pos.target_y, 710);
+    app.open_radial_menu(&qh, true);
+    let ring = app.radial_state.as_ref().unwrap();
+    assert!(ring.window.pos.active_y + (ring.window.logical_h as i32) < 630);
+    send(
+        &mut app,
+        GgMacRawEvent {
+            global_y: 30.0,
+            ..keyboard
+        },
+    );
+    app.commit_mac_panel_positions(&qh);
+    assert!(app.radial_state.as_ref().unwrap().window.pos.active_y >= 450);
+    send(
+        &mut app,
+        GgMacRawEvent {
+            height: 0,
+            ..keyboard
+        },
+    );
+    app.commit_mac_panel_positions(&qh);
+    assert_eq!(app.ball_win.as_ref().unwrap().pos.active_y, 598);
+    assert_eq!(
+        app.trackpad_state.as_ref().unwrap().window.pos.active_y,
+        710
+    );
+}
