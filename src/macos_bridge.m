@@ -1317,6 +1317,18 @@ void gg_macos_init(void) {
     }
 }
 
+// PingFang may be a system-managed font asset rather than a file in /System/Library/Fonts.
+size_t gg_macos_pingfang_path(uint8_t *buffer, size_t capacity) {
+    @autoreleasepool {
+        NSFont *font = [NSFont fontWithName:@"PingFangSC-Regular" size:14];
+        NSURL *url = [font.fontDescriptor objectForKey:(__bridge NSString *)kCTFontURLAttribute];
+        if (!url.isFileURL || ![url getFileSystemRepresentation:(char *)buffer maxLength:capacity]) {
+            return 0;
+        }
+        return strlen((const char *)buffer);
+    }
+}
+
 bool gg_macos_is_dark_mode(void) {
     @autoreleasepool {
         if (NSApp != nil) {

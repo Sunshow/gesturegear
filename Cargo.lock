@@ -199,6 +199,7 @@ dependencies = [
  "tar",
  "tiny-skia",
  "toml",
+ "ttf-parser",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-misc",

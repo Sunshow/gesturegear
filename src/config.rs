@@ -527,6 +527,24 @@ impl RgbaColor {
         (0.2126 * (self.r as f32) + 0.7152 * (self.g as f32) + 0.0722 * (self.b as f32)) / 255.0
     }
 
+    /// 在实色按钮上选择对比度更高的文字，按 sRGB 相对亮度计算。
+    pub fn contrasting_text(self) -> Self {
+        let linear = |channel: u8| {
+            let v = f32::from(channel) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let lightness = 0.2126 * linear(self.r) + 0.7152 * linear(self.g) + 0.0722 * linear(self.b);
+        if lightness > 0.18 {
+            Self::new(8, 13, 24, 255)
+        } else {
+            Self::new(255, 255, 255, 255)
+        }
+    }
+
     pub fn parse_hex(hex: &str, alpha: u8) -> Option<Self> {
         let s = hex.trim().trim_start_matches('#');
         if s.len() == 6 {
@@ -572,11 +590,7 @@ impl ResolvedPalette {
     ) -> Self {
         let bg = bg_top.mix(bg_bottom, 0.5);
         let is_light = bg.luminance() > 0.58;
-        let accent_fg = if accent.luminance() > 0.62 {
-            RgbaColor::new(15, 23, 42, 255)
-        } else {
-            RgbaColor::new(255, 255, 255, 255)
-        };
+        let accent_fg = accent.contrasting_text();
         if is_light {
             Self {
                 is_light: true,
@@ -584,8 +598,8 @@ impl ResolvedPalette {
                 bg_top,
                 bg_bottom,
                 fg,
-                fg_secondary: fg.mix(bg, 0.36).with_alpha(236),
-                fg_muted: fg.mix(bg, 0.58).with_alpha(200),
+                fg_secondary: fg.mix(bg, 0.28).with_alpha(248),
+                fg_muted: fg.mix(bg, 0.40).with_alpha(242),
                 accent,
                 accent_fg,
                 surface_1: RgbaColor::new(255, 255, 255, 216),
@@ -594,10 +608,10 @@ impl ResolvedPalette {
                 hairline_top: RgbaColor::new(255, 255, 255, 228),
                 outer_border: RgbaColor::new(15, 23, 42, 36),
                 key_border: RgbaColor::new(15, 23, 42, 20),
-                key_shadow: RgbaColor::new(15, 23, 42, 28),
-                success: RgbaColor::new(22, 163, 74, 255),
+                key_shadow: RgbaColor::new(15, 23, 42, 16),
+                success: RgbaColor::new(14, 124, 72, 255),
                 danger: RgbaColor::new(220, 38, 38, 255),
-                warning: RgbaColor::new(217, 119, 6, 255),
+                warning: RgbaColor::new(166, 88, 6, 255),
             }
         } else {
             Self {
@@ -606,8 +620,8 @@ impl ResolvedPalette {
                 bg_top,
                 bg_bottom,
                 fg,
-                fg_secondary: fg.mix(bg, 0.34).with_alpha(228),
-                fg_muted: fg.mix(bg, 0.56).with_alpha(186),
+                fg_secondary: fg.mix(bg, 0.21).with_alpha(248),
+                fg_muted: fg.mix(bg, 0.34).with_alpha(242),
                 accent,
                 accent_fg,
                 surface_1: RgbaColor::new(255, 255, 255, 17),

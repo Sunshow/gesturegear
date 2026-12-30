@@ -206,7 +206,7 @@ fn draw_keycap(
             sub,
             kx + kw * 0.5,
             ky + y_off + kh * 0.26,
-            10.2 * ks,
+            12.0 * ks,
             kw - 8.0 * out_scale,
             sub_col,
         );
@@ -215,7 +215,7 @@ fn draw_keycap(
             primary,
             kx + kw * 0.5,
             ky + y_off + kh * 0.64,
-            16.2 * ks,
+            17.0 * ks,
             kw - 8.0 * out_scale,
             pri_col,
         );
@@ -324,18 +324,19 @@ pub fn draw_nine_grid(
 
     let (px, py, pw, ph) = scale_rect(layout.preedit_rect, out_scale);
     if engine.is_composing() && !engine.preedit_display.is_empty() {
-        font.draw_left_text_fitted(
+        font.draw_field_text(
             &mut pixmap.as_mut(),
             &engine.preedit_display,
             px,
             py + ph * 0.54,
-            11.4 * ks,
+            13.0 * ks,
             pw,
             palette.accent.with_alpha(248),
+            true,
         );
     } else {
         let idle_hint = match engine.sub_mode {
-            T9SubMode::ZhT9 => "上滑键帽输数字 · 长按滑选单字母 · 左右搓空格移光标",
+            T9SubMode::ZhT9 => "上滑输数字 · 长按选字母 · 滑动空格移动光标",
             T9SubMode::EnT9 => {
                 if engine.en_multitap {
                     "英文[拼字母]模式 · 快连按循环选字母 · 点左栏切回预测词"
@@ -351,9 +352,9 @@ pub fn draw_nine_grid(
             idle_hint,
             px,
             py + ph * 0.54,
-            9.8 * ks,
+            11.5 * ks,
             pw,
-            palette.fg.with_alpha(118),
+            palette.fg_secondary,
         );
     }
 
@@ -382,12 +383,14 @@ pub fn draw_nine_grid(
                 && !gesture.cand_drag_scrolling;
             let (rx, ry, rw, rh) = scale_rect(rect, out_scale);
             let bg = if is_pressed || is_top {
-                palette.accent.with_alpha(if is_pressed { 245 } else { 215 })
+                palette
+                    .accent
+                    .with_alpha(if is_pressed { 225 } else { 255 })
             } else {
                 palette.fg.with_alpha(22)
             };
             let fg = if is_pressed || is_top {
-                palette.bg.with_alpha(255)
+                palette.accent_fg
             } else {
                 palette.fg.with_alpha(238)
             };
@@ -397,7 +400,7 @@ pub fn draw_nine_grid(
                 &cand.text,
                 rx + rw * 0.5,
                 ry + rh * 0.52,
-                13.8 * ks,
+                15.0 * ks,
                 rw - 6.0 * out_scale,
                 fg,
             );
@@ -421,15 +424,7 @@ pub fn draw_nine_grid(
 
     // 4. 左栏（音节筛选 / Shift / 快捷标点 / 运算符 / 符号分类）
     let (lcx, lcy, lcw, lch) = scale_rect(layout.left_col_rect, out_scale);
-    fill_rrect(
-        pixmap,
-        lcx,
-        lcy,
-        lcw,
-        lch,
-        9.0 * ks,
-        RgbaColor::new(0, 0, 0, 44),
-    );
+    fill_rrect(pixmap, lcx, lcy, lcw, lch, 9.0 * ks, palette.surface_2);
 
     if let Some(sh_r) = layout.shift_btn {
         let (lbl, active) = match engine.shift_state {
@@ -925,7 +920,7 @@ pub fn draw_nine_grid(
                 ch.to_string()
             };
             let fg = if selected {
-                palette.bg.with_alpha(255)
+                palette.accent_fg
             } else {
                 palette.fg.with_alpha(238)
             };
