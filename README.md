@@ -44,7 +44,7 @@
 
 **GestureGear** 用手机上最顺手的**「桌面悬浮球」**形态，一次性补齐了 Linux Wayland 平板与 macOS 触控副屏 / 单手 Vibe Coding 的交互闭环：
 
-1. **全程零焦点抢占**：Linux 挂载于 `zwlr_layer_shell_v1` 的 `Overlay` 置顶层并设定 `KeyboardInteractivity::None`；macOS 基于 `NSWindowStyleMaskNonactivatingPanel` 置顶浮层（跨全屏空间常驻、不抢 Key Window）——无论点按轮盘、搓动虚拟触控板还是敲击软键盘，底层终端与浏览器的焦点和文本选区都纹丝不动。
+1. **全程零焦点抢占**：Linux 挂载于 `zwlr_layer_shell_v1` 的 `Overlay` 置顶层并设定 `KeyboardInteractivity::None`；macOS 基于 `NSWindowStyleMaskNonactivatingPanel` 置顶浮层（跨全屏空间与台前调度常驻、不抢 Key Window）——无论点按轮盘、搓动虚拟触控板还是敲击软键盘，底层终端与浏览器的焦点和文本选区都纹丝不动。
 2. **原生虚拟键鼠与跨平台快捷键智能适配**：Linux 通过 `zwlr_virtual_pointer_v1` / `zwp_virtual_keyboard_v1` 注入事件；macOS 通过 CoreGraphics `CGEvent` 注入全键位事件（含物理同款 `FlagsChanged` 左右修饰键/Fn 语音长按事件），并自动将复制/粘贴/撤销/全选等动作切换为 macOS 标准 `⌘ Command` 快捷键。
 3. **极低资源占用**：2x / 3x Retina HiDPI 矢量直绘（`tiny-skia` + `ab_glyph`），平时仅渲染 `68×68` 逻辑像素微表面，静置时事件循环完全休眠（`0.0%` CPU 占用）。
 
@@ -311,7 +311,7 @@ GestureGear 在 **100% 保留原有悬浮球与多面板功能** 的基础上，
     sudo pacman -S --needed base-devel pkgconf wayland
     ```
 - **macOS**：
-  - **macOS 12.0+**（原生支持 Apple Silicon `arm64` 与 Intel `x86_64`，完美适配 Retina HiDPI 与全屏 Spaces）
+  - **macOS 12.0+**（原生支持 Apple Silicon `arm64` 与 Intel `x86_64`，完美适配 Retina HiDPI、全屏 Spaces 与台前调度 Stage Manager）
   - 构建依赖：Xcode Command Line Tools（`xcode-select --install`）与 Rust 工具链（零第三方 GUI 框架依赖）
   - **权限说明**：首次启动会提示授予 **「系统设置 -> 隐私与安全性 -> 辅助功能 (Accessibility)」** 权限，勾选允许 `GestureGear.app`（或运行它的终端）即可启用虚拟鼠标与快捷键注入。
 - **字体建议**：自动匹配系统中的中文字体（Linux 优先 `Maple Mono NF CN` / `Noto Sans CJK SC`；macOS 自动匹配 `Maple Mono NF CN` / `Hiragino Sans GB` / `STHeiti` / `Apple Symbols`）。

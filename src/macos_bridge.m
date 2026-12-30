@@ -133,6 +133,9 @@ static void gg_post_wakeup_event(void) {
 }
 
 @interface GGPanel : NSPanel
+@property(nonatomic, assign) BOOL ggDesiredVisible;
+@property(nonatomic, assign) NSInteger ggDesiredLevel;
+@property(nonatomic, assign) uint64_t ggWinId;
 @end
 
 @implementation GGPanel
@@ -305,6 +308,7 @@ static id g_global_mouse_monitor = nil;
 static id g_global_key_monitor = nil;
 static id g_screen_observer = nil;
 static id g_workspace_activate_observer = nil;
+static id g_workspace_space_observer = nil;
 static dispatch_source_t g_sigint_source = nil;
 static dispatch_source_t g_sigterm_source = nil;
 static CGEventSourceRef g_event_source = NULL;
@@ -793,6 +797,79 @@ bool gg_macos_check_accessibility(bool prompt) {
     }
 }
 
+static NSWindowCollectionBehavior gg_overlay_collection_behavior(void) {
+    NSWindowCollectionBehavior behavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                          NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                          NSWindowCollectionBehaviorFullScreenDisallowsTiling |
+                                          NSWindowCollectionBehaviorStationary |
+                                          NSWindowCollectionBehaviorIgnoresCycle;
+    if (@available(macOS 13.0, *)) {
+        // 允许非激活浮层加入任意前台应用的台前调度（Stage Manager）舞台集合与原生全屏空间，
+        // 避免 NSPanel 默认按 Auxiliary 归属后台 Accessory 应用而在开启台前调度时被隐藏。
+        behavior |= NSWindowCollectionBehaviorCanJoinAllApplications;
+    }
+    return behavior;
+}
+
+static NSWindowCollectionBehavior gg_active_space_recovery_collection_behavior(void) {
+    NSWindowCollectionBehavior behavior = NSWindowCollectionBehaviorMoveToActiveSpace |
+                                          NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                          NSWindowCollectionBehaviorFullScreenDisallowsTiling |
+                                          NSWindowCollectionBehaviorStationary |
+                                          NSWindowCollectionBehaviorIgnoresCycle;
+    if (@available(macOS 13.0, *)) {
+        behavior |= NSWindowCollectionBehaviorCanJoinAllApplications;
+    }
+    return behavior;
+}
+
+static void gg_reassert_live_panels_visibility(bool forceOrderFront) {
+    if (g_live_panels == nil) return;
+    NSMutableArray<GGPanel *> *panels = [NSMutableArray array];
+    for (NSWindow *win in g_live_panels) {
+        if (win != nil && [win isKindOfClass:[GGPanel class]]) {
+            GGPanel *panel = (GGPanel *)win;
+            if (panel.ggDesiredVisible) {
+                [panels addObject:panel];
+            }
+        }
+    }
+    if (panels.count == 0) return;
+
+    [panels sortUsingComparator:^NSComparisonResult(GGPanel *a, GGPanel *b) {
+        if (a.ggDesiredLevel != b.ggDesiredLevel) {
+            return a.ggDesiredLevel < b.ggDesiredLevel ? NSOrderedAscending : NSOrderedDescending;
+        }
+        if (a.ggWinId != b.ggWinId) {
+            return a.ggWinId < b.ggWinId ? NSOrderedAscending : NSOrderedDescending;
+        }
+        return NSOrderedSame;
+    }];
+
+    NSWindowCollectionBehavior targetBehavior = gg_overlay_collection_behavior();
+    for (GGPanel *panel in panels) {
+        BOOL onActive = [panel isOnActiveSpace];
+        BOOL visible = [panel isVisible];
+        if (!onActive) {
+            // 退出原生独占全屏 Space 或切换台前调度舞台导致 WindowServer 丢失活跃空间归属时，
+            // 先以互斥的 MoveToActiveSpace 将浮层拉回当前活跃空间，再恢复 CanJoinAllSpaces 常驻掩码。
+            [panel orderOut:nil];
+            [panel setCollectionBehavior:gg_active_space_recovery_collection_behavior()];
+            [panel setLevel:panel.ggDesiredLevel];
+            [panel orderFrontRegardless];
+            [panel setCollectionBehavior:targetBehavior];
+        } else if (!visible || forceOrderFront) {
+            if ([panel collectionBehavior] != targetBehavior) {
+                [panel setCollectionBehavior:targetBehavior];
+            }
+            if ([panel level] != panel.ggDesiredLevel) {
+                [panel setLevel:panel.ggDesiredLevel];
+            }
+            [panel orderFrontRegardless];
+        }
+    }
+}
+
 void gg_macos_init(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -903,8 +980,20 @@ void gg_macos_init(void) {
                         if (g_touch_select_armed) {
                             gg_macos_set_touch_select_armed(false);
                         }
+                        gg_reassert_live_panels_visibility(false);
                         gg_rebind_ax_observer_for_frontmost();
                         gg_schedule_context_notify(30);
+                    }];
+
+        g_workspace_space_observer = [[[NSWorkspace sharedWorkspace] notificationCenter]
+            addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        gg_reassert_live_panels_visibility(true);
+                        gg_rebind_ax_observer_for_frontmost();
+                        gg_schedule_context_notify(40);
                     }];
 
         gg_rebind_ax_observer_for_frontmost();
@@ -917,6 +1006,7 @@ void gg_macos_init(void) {
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification *note) {
                         (void)note;
+                        gg_reassert_live_panels_visibility(false);
                         gg_refresh_cached_edge_screens();
                         uint32_t sw = 1440, sh = 900;
                         int32_t sc = 2;
@@ -987,6 +1077,8 @@ void *gg_macos_window_create(uint32_t role, uint64_t win_id, int32_t x, int32_t 
         [panel setFloatingPanel:YES];
         [panel setBecomesKeyOnlyIfNeeded:YES];
         [panel setHidesOnDeactivate:NO];
+        [panel setCanHide:NO];
+        [panel setAnimationBehavior:NSWindowAnimationBehaviorNone];
         [panel setOpaque:NO];
         [panel setBackgroundColor:[NSColor clearColor]];
         [panel setHasShadow:NO];
@@ -995,11 +1087,11 @@ void *gg_macos_window_create(uint32_t role, uint64_t win_id, int32_t x, int32_t 
                                  : ((role == 1 || role == 5 || role == 8 || role == 9)
                                         ? (NSPopUpMenuWindowLevel + 1)
                                         : NSPopUpMenuWindowLevel);
+        panel.ggDesiredVisible = YES;
+        panel.ggDesiredLevel = winLevel;
+        panel.ggWinId = win_id;
         [panel setLevel:winLevel];
-        [panel setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                      NSWindowCollectionBehaviorFullScreenAuxiliary |
-                                      NSWindowCollectionBehaviorStationary |
-                                      NSWindowCollectionBehaviorIgnoresCycle)];
+        [panel setCollectionBehavior:gg_overlay_collection_behavior()];
         [panel setFrame:rect display:NO];
         [panel setAcceptsMouseMovedEvents:YES];
         [panel setMovable:NO];
@@ -1049,7 +1141,10 @@ void gg_macos_window_set_visible(void *handle, bool visible) {
     if (!handle) return;
     @autoreleasepool {
         GGPanel *panel = (__bridge GGPanel *)handle;
+        panel.ggDesiredVisible = visible ? YES : NO;
         if (visible) {
+            [panel setCollectionBehavior:gg_overlay_collection_behavior()];
+            [panel setLevel:panel.ggDesiredLevel];
             [panel setIgnoresMouseEvents:NO];
             [panel orderFrontRegardless];
         } else {
@@ -1096,6 +1191,7 @@ void gg_macos_window_destroy(void *handle) {
     if (!handle) return;
     @autoreleasepool {
         GGPanel *panel = (__bridge_transfer GGPanel *)handle;
+        panel.ggDesiredVisible = NO;
         if (g_live_panels != nil) {
             [g_live_panels removeObject:panel];
         }
