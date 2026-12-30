@@ -12,7 +12,7 @@
 
 ## 核心开发流程：Issue + Git Worktree + PR（强制执行）
 
-主工作区（仓库根目录 `main` 分支）常驻运行本地构建的 `target/release/GestureGear.app`。为保证主干干净且不干扰本地运行实例，**严禁直接在 `main` 分支或主工作区修改代码、直接 `git commit` 或直接向 `main` 推送**（纯只读代码走读、问答与线上/本地排查除外）。
+主工作区（仓库根目录 `main` 分支）常驻运行本地构建的 `target/release/GestureGear.app`。为保证主干干净且不干扰本地运行实例，**严禁直接在 `main` 分支或主工作区修改代码、直接 `git commit` 或直接向 `main` 推送**（纯只读代码走读、问答与线上/本地排查除外；若用户仅要求排查或确认问题，必须先只读核查并汇报结论，经用户确认后再进入修改流程）。
 
 所有代码与文档变更必须严格执行以下 5 步闭环流程：
 
@@ -42,9 +42,9 @@
   - `Closes #<id>`（或 `Fixes #<id>`，用于合并后自动关闭关联 Issue）；
   - **背景与根因**、**改动内容**与**测试验证结果**。
 
-### 5. CI 门禁跟踪、合入与 Worktree 清理（CI Gate, Merge & Cleanup）
+### 5. CI 门禁跟踪、人工确认合入与 Worktree 清理（CI Gate, Review, Merge & Cleanup）
 - 创建 PR 后必须持续跟踪 GitHub Actions CI（`check-linux` 与 `check-macos`）直至全部绿灯通过；若遇 Runner 排队超时须主动重跑，切勿推完分支即停；
-- CI 全绿且无冲突后（若用户明确要求人工 Review 后再合入，则停在待 Review 状态并汇报 PR 链接；常规任务在 CI 全绿后执行 Squash Merge 闭环）：
+- CI 全绿且无冲突后，**默认停在待 Review 状态并向用户汇报 PR 链接与验证结论，严禁未经用户明确确认擅自自动合并 PR**；待用户明确确认同意合入后，再执行 Squash Merge：
   ```bash
   gh pr merge <pr-number> --squash --delete-branch
   ```
