@@ -817,17 +817,11 @@ static void gg_setup_status_bar_item(void) {
 
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"GestureGear"];
 
-    NSMenuItem *toggleItem = [[NSMenuItem alloc] initWithTitle:@"展开 / 收起面板"
+    NSMenuItem *toggleItem = [[NSMenuItem alloc] initWithTitle:@"展开 / 收起工作台"
                                                         action:@selector(onTogglePanel:)
                                                  keyEquivalent:@""];
     toggleItem.target = g_tray_target;
     [menu addItem:toggleItem];
-
-    NSMenuItem *mcItem = [[NSMenuItem alloc] initWithTitle:@"调度中心 (多窗口切换)"
-                                                    action:@selector(onOpenMissionControl:)
-                                             keyEquivalent:@""];
-    mcItem.target = g_tray_target;
-    [menu addItem:mcItem];
 
     g_hide_ball_menu_item = [[NSMenuItem alloc] initWithTitle:@"隐藏悬浮球"
                                                        action:@selector(onToggleHideBall:)
@@ -837,43 +831,17 @@ static void gg_setup_status_bar_item(void) {
 
     [menu addItem:[NSMenuItem separatorItem]];
 
-    NSMenuItem *settingsItem = [[NSMenuItem alloc] initWithTitle:@"统一设置…"
+    NSMenuItem *settingsItem = [[NSMenuItem alloc] initWithTitle:@"偏好设置…"
                                                           action:@selector(onOpenSettings:)
                                                    keyEquivalent:@","];
     settingsItem.target = g_tray_target;
     [menu addItem:settingsItem];
-
-    NSMenuItem *edgeCfgItem = [[NSMenuItem alloc] initWithTitle:@"手机边缘手势设置…"
-                                                         action:@selector(onOpenEdgeSettings:)
-                                                  keyEquivalent:@""];
-    edgeCfgItem.target = g_tray_target;
-    [menu addItem:edgeCfgItem];
-
-    NSMenuItem *ctxCfgItem = [[NSMenuItem alloc] initWithTitle:@"智能感应场景动作配置…"
-                                                        action:@selector(onOpenContextConfig:)
-                                                 keyEquivalent:@""];
-    ctxCfgItem.target = g_tray_target;
-    [menu addItem:ctxCfgItem];
-
-    NSMenuItem *agentCfgItem = [[NSMenuItem alloc] initWithTitle:@"Agent 键盘布局配置…"
-                                                          action:@selector(onOpenAgentConfig:)
-                                                   keyEquivalent:@""];
-    agentCfgItem.target = g_tray_target;
-    [menu addItem:agentCfgItem];
-
-    [menu addItem:[NSMenuItem separatorItem]];
 
     g_update_menu_item = [[NSMenuItem alloc] initWithTitle:@"检查更新…"
                                                     action:@selector(onCheckUpdate:)
                                              keyEquivalent:@""];
     g_update_menu_item.target = g_tray_target;
     [menu addItem:g_update_menu_item];
-
-    NSMenuItem *resetItem = [[NSMenuItem alloc] initWithTitle:@"重置所有面板位置"
-                                                       action:@selector(onResetPos:)
-                                                keyEquivalent:@""];
-    resetItem.target = g_tray_target;
-    [menu addItem:resetItem];
 
     [menu addItem:[NSMenuItem separatorItem]];
 
@@ -1159,6 +1127,45 @@ void gg_macos_init(void) {
                         ev.scale = sc;
                         gg_rust_push_macos_event(ev);
                     }];
+
+        static id s_appearance_observer = nil;
+        s_appearance_observer = [[NSDistributedNotificationCenter defaultCenter]
+            addObserverForName:@"AppleInterfaceThemeChangedNotification"
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        uint32_t sw = 1440, sh = 900;
+                        int32_t sc = 2;
+                        gg_macos_get_screen_info(&sw, &sh, &sc);
+                        GgMacRawEvent ev = {0};
+                        ev.kind = GG_EV_SCREEN_CHANGED;
+                        ev.width = sw;
+                        ev.height = sh;
+                        ev.scale = sc;
+                        gg_rust_push_macos_event(ev);
+                        gg_post_wakeup_event();
+                    }];
+        (void)s_appearance_observer;
+    }
+}
+
+bool gg_macos_is_dark_mode(void) {
+    @autoreleasepool {
+        if (NSApp != nil) {
+            NSAppearance *app = [NSApp effectiveAppearance];
+            if (app != nil) {
+                NSAppearanceName match = [app bestMatchFromAppearancesWithNames:@[
+                    NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+                ]];
+                if (match != nil) {
+                    return [match isEqualToString:NSAppearanceNameDarkAqua];
+                }
+            }
+        }
+        NSString *style =
+            [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleInterfaceStyle"];
+        return (style != nil && [style caseInsensitiveCompare:@"Dark"] == NSOrderedSame);
     }
 }
 

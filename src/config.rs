@@ -164,11 +164,25 @@ impl Default for CustomAppSceneConfig {
     }
 }
 
+fn default_context_trigger_mode() -> String {
+    "calm".into()
+}
+
+fn default_theme_preset() -> String {
+    "auto".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SmartContextConfig {
     /// 是否启用智能情境感应（Finder 文件/目录、选中文本、输入框聚焦、窗口标题栏分屏控制及自定义应用）
     pub enabled: bool,
+    /// 智能情境感知触发呈现方式（三种模式全支持）：
+    /// - "calm"（默认推荐）：静默微标球，平时不强弹大环打扰视线，仅浮球心切换情境微标与柔和光圈，点按或外滑浮球即展开情境圆环（删除后 4s 撤销与权限提示仍即时浮现）
+    /// - "pill"          ：PopClip 式轻量横向胶囊条，选中文件/划选文字/聚焦输入框时紧贴目标就近浮出单行小巧胶囊条
+    /// - "auto"          ：自动展开圆环，感知到情境时自动展开圆环
+    #[serde(default = "default_context_trigger_mode")]
+    pub trigger_mode: String,
     /// 智能环状轮盘展开位置模式：
     /// - "ball"   （默认 模式 A）：围绕悬浮球自动按屏幕边缘展开 360°/180°/90° 环状扇区
     /// - "cursor" （可选 模式 B）：在手指点击/选中目标附近自适应展开环状扇区
@@ -197,10 +211,21 @@ pub struct SmartContextConfig {
     pub scenes: BTreeMap<String, Vec<String>>,
 }
 
+impl SmartContextConfig {
+    pub fn normalized_trigger_mode(&self) -> &'static str {
+        match self.trigger_mode.trim().to_ascii_lowercase().as_str() {
+            "pill" | "capsule" | "popclip" | "bar" => "pill",
+            "auto" | "ring" | "always" => "auto",
+            _ => "calm",
+        }
+    }
+}
+
 impl Default for SmartContextConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            trigger_mode: default_context_trigger_mode(),
             position_mode: "ball".into(),
             finder_enabled: true,
             text_selection_enabled: true,
@@ -444,6 +469,15 @@ pub struct RadialItemConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeConfig {
+    /// 主题风格预设:
+    /// - "auto"     （默认）：macOS 自动跟随系统深浅色（曜石毛玻璃 / 晨雾浅色），Linux 支持 Waybar 自动提取或曜石暗色
+    /// - "obsidian" ：曜石毛玻璃（深石墨微渐变 + 冷白字 + 电光蓝点缀）
+    /// - "daylight" ：晨雾浅色（柔雾白微渐变 + 纯白微立体键帽 + 石板深灰字）
+    /// - "titanium" ：钛金极简（中性炭灰 + 青蓝点缀，极低视觉干扰）
+    /// - "ember"    ：暖珀暗色（深炭暖灰 + 柔和琥珀橙点缀）
+    /// - "custom"   ：使用 bg_hex / fg_hex / accent_hex 自定义颜色
+    #[serde(default = "default_theme_preset")]
+    pub preset: String,
     /// 是否尝试自动读取当前桌面（Waybar）配色以保持视觉统一
     pub auto_waybar_theme: bool,
     /// 背景主色 (#RRGGBB)
@@ -456,7 +490,7 @@ pub struct ThemeConfig {
     pub panel_alpha: f32,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RgbaColor {
     pub r: u8,
     pub g: u8,
@@ -478,6 +512,21 @@ impl RgbaColor {
         Self { a, ..self }
     }
 
+    pub fn mix(self, other: Self, t: f32) -> Self {
+        let k = t.clamp(0.0, 1.0);
+        let inv = 1.0 - k;
+        Self::new(
+            ((self.r as f32) * inv + (other.r as f32) * k).round() as u8,
+            ((self.g as f32) * inv + (other.g as f32) * k).round() as u8,
+            ((self.b as f32) * inv + (other.b as f32) * k).round() as u8,
+            ((self.a as f32) * inv + (other.a as f32) * k).round() as u8,
+        )
+    }
+
+    pub fn luminance(self) -> f32 {
+        (0.2126 * (self.r as f32) + 0.7152 * (self.g as f32) + 0.0722 * (self.b as f32)) / 255.0
+    }
+
     pub fn parse_hex(hex: &str, alpha: u8) -> Option<Self> {
         let s = hex.trim().trim_start_matches('#');
         if s.len() == 6 {
@@ -493,9 +542,87 @@ impl RgbaColor {
 
 #[derive(Debug, Clone, Copy)]
 pub struct ResolvedPalette {
+    pub is_light: bool,
     pub bg: RgbaColor,
+    pub bg_top: RgbaColor,
+    pub bg_bottom: RgbaColor,
     pub fg: RgbaColor,
+    pub fg_secondary: RgbaColor,
+    pub fg_muted: RgbaColor,
     pub accent: RgbaColor,
+    pub accent_fg: RgbaColor,
+    pub surface_1: RgbaColor,
+    pub surface_2: RgbaColor,
+    pub surface_hover: RgbaColor,
+    pub hairline_top: RgbaColor,
+    pub outer_border: RgbaColor,
+    pub key_border: RgbaColor,
+    pub key_shadow: RgbaColor,
+    pub success: RgbaColor,
+    pub danger: RgbaColor,
+    pub warning: RgbaColor,
+}
+
+impl ResolvedPalette {
+    pub fn from_base_colors(
+        bg_top: RgbaColor,
+        bg_bottom: RgbaColor,
+        fg: RgbaColor,
+        accent: RgbaColor,
+    ) -> Self {
+        let bg = bg_top.mix(bg_bottom, 0.5);
+        let is_light = bg.luminance() > 0.58;
+        let accent_fg = if accent.luminance() > 0.62 {
+            RgbaColor::new(15, 23, 42, 255)
+        } else {
+            RgbaColor::new(255, 255, 255, 255)
+        };
+        if is_light {
+            Self {
+                is_light: true,
+                bg,
+                bg_top,
+                bg_bottom,
+                fg,
+                fg_secondary: fg.mix(bg, 0.36).with_alpha(236),
+                fg_muted: fg.mix(bg, 0.58).with_alpha(200),
+                accent,
+                accent_fg,
+                surface_1: RgbaColor::new(255, 255, 255, 216),
+                surface_2: RgbaColor::new(15, 23, 42, 16),
+                surface_hover: RgbaColor::new(15, 23, 42, 28),
+                hairline_top: RgbaColor::new(255, 255, 255, 228),
+                outer_border: RgbaColor::new(15, 23, 42, 36),
+                key_border: RgbaColor::new(15, 23, 42, 20),
+                key_shadow: RgbaColor::new(15, 23, 42, 28),
+                success: RgbaColor::new(22, 163, 74, 255),
+                danger: RgbaColor::new(220, 38, 38, 255),
+                warning: RgbaColor::new(217, 119, 6, 255),
+            }
+        } else {
+            Self {
+                is_light: false,
+                bg,
+                bg_top,
+                bg_bottom,
+                fg,
+                fg_secondary: fg.mix(bg, 0.34).with_alpha(228),
+                fg_muted: fg.mix(bg, 0.56).with_alpha(186),
+                accent,
+                accent_fg,
+                surface_1: RgbaColor::new(255, 255, 255, 17),
+                surface_2: RgbaColor::new(255, 255, 255, 27),
+                surface_hover: RgbaColor::new(255, 255, 255, 42),
+                hairline_top: RgbaColor::new(255, 255, 255, 32),
+                outer_border: RgbaColor::new(255, 255, 255, 26),
+                key_border: RgbaColor::new(255, 255, 255, 17),
+                key_shadow: RgbaColor::new(0, 0, 0, 92),
+                success: RgbaColor::new(46, 194, 126, 255),
+                danger: RgbaColor::new(242, 95, 92, 255),
+                warning: RgbaColor::new(245, 166, 35, 255),
+            }
+        }
+    }
 }
 
 /// 单个面板在某套布局下的持久化坐标与缩放倍率
@@ -1112,12 +1239,36 @@ impl Default for RadialConfig {
 impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
+            preset: default_theme_preset(),
             auto_waybar_theme: true,
-            bg_hex: "#0b192c".into(),
-            fg_hex: "#f6dcac".into(),
-            accent_hex: "#faa968".into(),
-            panel_alpha: 0.92,
+            bg_hex: "#1e212a".into(),
+            fg_hex: "#f3f5f8".into(),
+            accent_hex: "#4f8cff".into(),
+            panel_alpha: 0.91,
         }
+    }
+}
+
+fn is_untouched_builtin_hex(bg: &str, fg: &str, acc: &str) -> bool {
+    let b = bg.trim();
+    let f = fg.trim();
+    let a = acc.trim();
+    (b.eq_ignore_ascii_case("#0b192c")
+        && f.eq_ignore_ascii_case("#f6dcac")
+        && a.eq_ignore_ascii_case("#faa968"))
+        || (b.eq_ignore_ascii_case("#1e212a")
+            && f.eq_ignore_ascii_case("#f3f5f8")
+            && a.eq_ignore_ascii_case("#4f8cff"))
+}
+
+fn is_system_dark_appearance() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { crate::macos::gg_macos_is_dark_mode() }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
     }
 }
 
@@ -1243,6 +1394,17 @@ impl AppConfig {
                             });
                             migrated = true;
                         }
+                        // 旧版配置文件若用户曾手改自定义主题色（非旧版默认 #0b192c/#f6dcac/#faa968），自动保留为 custom 预设
+                        if !raw.contains("preset =")
+                            && !is_untouched_builtin_hex(
+                                &cfg.theme.bg_hex,
+                                &cfg.theme.fg_hex,
+                                &cfg.theme.accent_hex,
+                            )
+                        {
+                            cfg.theme.preset = "custom".into();
+                            migrated = true;
+                        }
                         // 确保每套 Agent 键盘预设都内置 /new 开启新会话指令
                         for profile in &mut cfg.agent.profiles {
                             let has_new = profile
@@ -1344,22 +1506,85 @@ impl AppConfig {
 
     pub fn resolve_palette(&self) -> ResolvedPalette {
         let alpha_u8 = (self.theme.panel_alpha.clamp(0.35, 1.0) * 255.0).round() as u8;
-        let mut bg = RgbaColor::parse_hex(&self.theme.bg_hex, alpha_u8)
-            .unwrap_or(RgbaColor::new(11, 25, 44, alpha_u8));
-        let mut fg = RgbaColor::parse_hex(&self.theme.fg_hex, 255)
-            .unwrap_or(RgbaColor::new(246, 220, 172, 255));
-        let mut accent = RgbaColor::parse_hex(&self.theme.accent_hex, 255)
-            .unwrap_or(RgbaColor::new(250, 169, 104, 255));
+        let top_alpha = alpha_u8.saturating_sub(4).max(90);
+        let bot_alpha = alpha_u8.saturating_add(5);
+        let raw_preset = self.theme.preset.trim().to_ascii_lowercase();
 
-        if self.theme.auto_waybar_theme {
+        // 若未显式选定非 auto 预设，但用户修改了自定义 Hex 色值，则优先采用用户自定义色值
+        let effective_preset = if (raw_preset.is_empty() || raw_preset == "auto")
+            && !is_untouched_builtin_hex(
+                &self.theme.bg_hex,
+                &self.theme.fg_hex,
+                &self.theme.accent_hex,
+            )
+        {
+            "custom"
+        } else if raw_preset.is_empty() {
+            "auto"
+        } else {
+            raw_preset.as_str()
+        };
+
+        if effective_preset == "auto" && self.theme.auto_waybar_theme {
             if let Some((w_bg, w_fg, w_acc)) = detect_waybar_colors(alpha_u8) {
-                bg = w_bg;
-                fg = w_fg;
-                accent = w_acc;
+                let top = w_bg.mix(RgbaColor::new(255, 255, 255, top_alpha), 0.04);
+                let bot = w_bg.mix(RgbaColor::new(0, 0, 0, bot_alpha), 0.12);
+                return ResolvedPalette::from_base_colors(top, bot, w_fg, w_acc);
             }
         }
 
-        ResolvedPalette { bg, fg, accent }
+        let resolved_key = if effective_preset == "auto" {
+            if is_system_dark_appearance() {
+                "obsidian"
+            } else {
+                "daylight"
+            }
+        } else {
+            effective_preset
+        };
+
+        match resolved_key {
+            "daylight" | "light" => ResolvedPalette::from_base_colors(
+                RgbaColor::new(250, 252, 255, top_alpha),
+                RgbaColor::new(237, 242, 249, bot_alpha),
+                RgbaColor::new(20, 27, 41, 255),
+                RgbaColor::new(37, 99, 235, 255),
+            ),
+            "titanium" | "slate" => ResolvedPalette::from_base_colors(
+                RgbaColor::new(40, 42, 46, top_alpha),
+                RgbaColor::new(27, 28, 32, bot_alpha),
+                RgbaColor::new(236, 238, 242, 255),
+                RgbaColor::new(56, 189, 248, 255),
+            ),
+            "ember" | "warm" => ResolvedPalette::from_base_colors(
+                RgbaColor::new(36, 32, 39, top_alpha),
+                RgbaColor::new(24, 21, 27, bot_alpha),
+                RgbaColor::new(245, 239, 232, 255),
+                RgbaColor::new(245, 158, 86, 255),
+            ),
+            "custom" => {
+                let c_bg = RgbaColor::parse_hex(&self.theme.bg_hex, alpha_u8)
+                    .unwrap_or(RgbaColor::new(30, 33, 42, alpha_u8));
+                let c_fg = RgbaColor::parse_hex(&self.theme.fg_hex, 255)
+                    .unwrap_or(RgbaColor::new(243, 245, 248, 255));
+                let c_acc = RgbaColor::parse_hex(&self.theme.accent_hex, 255)
+                    .unwrap_or(RgbaColor::new(79, 140, 255, 255));
+                let top = c_bg
+                    .mix(RgbaColor::new(255, 255, 255, top_alpha), 0.04)
+                    .with_alpha(top_alpha);
+                let bot = c_bg
+                    .mix(RgbaColor::new(0, 0, 0, bot_alpha), 0.14)
+                    .with_alpha(bot_alpha);
+                ResolvedPalette::from_base_colors(top, bot, c_fg, c_acc)
+            }
+            _ => ResolvedPalette::from_base_colors(
+                // "obsidian" (默认暗色曜石毛玻璃)
+                RgbaColor::new(34, 37, 46, top_alpha),
+                RgbaColor::new(22, 24, 31, bot_alpha),
+                RgbaColor::new(243, 245, 248, 255),
+                RgbaColor::new(79, 140, 255, 255),
+            ),
+        }
     }
 }
 

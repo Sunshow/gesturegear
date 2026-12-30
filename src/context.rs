@@ -1420,6 +1420,8 @@ pub struct ContextEngine {
     pub voice_recording_active: bool,
     /// 删除文件后的临时防误触撤销护盾截止时间
     pub undo_delete_until: Option<Instant>,
+    /// 当前是否属于需即时透出的强安全/授权护盾（如 4s 撤销删除或辅助功能未授权，在静默微标模式下亦即时浮现）
+    pub immediate_shield: bool,
     pub orb_visual: BallOrbVisual,
     pub ring: Option<ContextRingModel>,
 }
@@ -1443,6 +1445,7 @@ impl ContextEngine {
             desktop_expanded: false,
             voice_recording_active: false,
             undo_delete_until: None,
+            immediate_shield: false,
             orb_visual: BallOrbVisual::default(),
             ring: None,
         }
@@ -1513,6 +1516,7 @@ impl ContextEngine {
         keyboard_open: bool,
         now: Instant,
     ) {
+        self.immediate_shield = false;
         if !cfg.enabled {
             self.last_snapshot = snap;
             self.orb_visual = BallOrbVisual::default();
@@ -1528,6 +1532,7 @@ impl ContextEngine {
 
         // 0. 辅助功能权限未就绪时：明确提示一键前往开启授权，绝不静默失效
         if !snap.ax_trusted {
+            self.immediate_shield = true;
             let orb = BallOrbVisual {
                 center_icon: Some('!'),
                 tint: Some(ContextThemeTint::UndoShield),
@@ -1608,6 +1613,7 @@ impl ContextEngine {
 
         // 3. 最高优先级：删除后 4 秒防误触撤销护盾环
         if self.undo_delete_until.is_some() && snap.is_finder {
+            self.immediate_shield = true;
             self.orb_visual = BallOrbVisual {
                 center_icon: Some('↶'),
                 tint: Some(ContextThemeTint::UndoShield),
@@ -1830,6 +1836,116 @@ impl ContextEngine {
             "settings",
             CapsuleActionStyle::Subtle,
         ));
+
+        ContextRingModel {
+            center_icon: '✦',
+            tag: "快捷".into(),
+            tint: ContextThemeTint::Content,
+            items,
+            anchor_click: None,
+        }
+    }
+
+    /// 构建「三环合一」全局默认灵动圆环（合并用户可编辑的 `config.radial.items` 与浏览器划词等动态增强项）
+    pub fn build_unified_global_ring_model(
+        &self,
+        cfg: &SmartContextConfig,
+        radial_items: &[crate::config::RadialItemConfig],
+        panels_open: bool,
+    ) -> ContextRingModel {
+        let snap = &self.last_snapshot;
+        let mut items: Vec<RingSectorItem> = Vec::with_capacity(radial_items.len() + 2);
+        let push_unique = |list: &mut Vec<RingSectorItem>, item: RingSectorItem| {
+            let norm = item.action.trim().to_ascii_lowercase();
+            let exists = list
+                .iter()
+                .any(|e| e.action.trim().eq_ignore_ascii_case(&norm));
+            if !exists {
+                list.push(item);
+            }
+        };
+
+        if cfg.enabled
+            && is_web_or_reader_app(snap)
+            && is_builtin_scene_enabled(cfg, ContextSceneId::TextSelection)
+        {
+            push_unique(
+                &mut items,
+                RingSectorItem::new("🖍 划词", "ctx:touch_select", CapsuleActionStyle::Primary),
+            );
+        } else if cfg.enabled
+            && snap.is_finder
+            && snap.is_desktop_surface
+            && snap.selected_file_count == 0
+            && is_builtin_scene_enabled(cfg, ContextSceneId::FinderEmpty)
+        {
+            push_unique(
+                &mut items,
+                RingSectorItem::new(
+                    "+ 桌面操作",
+                    "ctx:expand_desktop",
+                    CapsuleActionStyle::Primary,
+                ),
+            );
+        }
+
+        for r in radial_items {
+            let act_trim = r.action.trim();
+            if act_trim.is_empty() {
+                continue;
+            }
+            let lower = act_trim.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "layouts"
+                    | "layout"
+                    | "layout_menu"
+                    | "layout_picker"
+                    | "switch_layout"
+                    | "modes"
+                    | "switch_mode"
+                    | "ctx:toggle_last_panel"
+            ) {
+                push_unique(
+                    &mut items,
+                    RingSectorItem::new(
+                        if panels_open {
+                            "⌨ 收起工作台"
+                        } else {
+                            "⌨ 工作台"
+                        },
+                        "ctx:toggle_last_panel",
+                        if panels_open {
+                            CapsuleActionStyle::ActiveToggle
+                        } else {
+                            CapsuleActionStyle::Accent
+                        },
+                    ),
+                );
+                continue;
+            }
+            let style = match lower.as_str() {
+                "copy" | "ctx:touch_select" => CapsuleActionStyle::Primary,
+                "close_window" | "close_tab" => CapsuleActionStyle::Danger,
+                "settings" | "setting" | "preferences" | "config" => CapsuleActionStyle::Subtle,
+                _ => CapsuleActionStyle::Normal,
+            };
+            push_unique(&mut items, RingSectorItem::new(r.label.clone(), act_trim, style));
+        }
+
+        if cfg.enabled
+            && snap.has_window
+            && is_builtin_scene_enabled(cfg, ContextSceneId::WindowControl)
+        {
+            push_unique(
+                &mut items,
+                RingSectorItem::new("🪟 窗口分屏", "ctx:flip_window", CapsuleActionStyle::Normal),
+            );
+        }
+
+        if items.is_empty() {
+            return self.build_quick_ring_model(cfg, panels_open);
+        }
 
         ContextRingModel {
             center_icon: '✦',

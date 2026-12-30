@@ -121,6 +121,7 @@ pub fn pop_event() -> Option<GgMacRawEvent> {
 
 extern "C" {
     pub fn gg_macos_init();
+    pub fn gg_macos_is_dark_mode() -> bool;
     pub fn gg_macos_check_accessibility(prompt: bool) -> bool;
     pub fn gg_macos_get_screen_info(out_w: *mut u32, out_h: *mut u32, out_scale: *mut i32);
     pub fn gg_macos_wait_events(timeout_ms: i32);
