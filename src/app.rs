@@ -62,7 +62,8 @@ use crate::context::{
     is_builtin_scene_enabled, match_custom_app_scene, poll_platform_context,
     resolve_finder_target_dir, resolved_builtin_scene_items, set_builtin_scene_enabled,
     spawn_compress_paths_to_zip, spawn_terminal_at_dir, spawn_web_search_or_open, BallOrbVisual,
-    ContextEngine, ContextRingModel, ContextSceneId, ContextThemeTint, ALL_CONTEXT_SCENES,
+    ContextEngine, ContextRingModel, ContextSceneId, ContextSnapshot, ContextThemeTint,
+    ALL_CONTEXT_SCENES,
 };
 use crate::input::{
     hypr_ensure_noanim_layer_rule, VirtualInputEngine, BTN_LEFT, BTN_RIGHT, KEY_BACKSPACE,
@@ -991,6 +992,7 @@ pub struct AppState {
     pub voice_tap_recording: bool,
     pub capturing_voice_key: bool,
     pending_context_refresh_at: Option<Instant>,
+    ax_busy_consecutive_timeouts: u8,
     context_ui_dirty: bool,
     last_context_ball_visual: Option<(BallOrbVisual, bool)>,
     ball_press_from_ring_hub: bool,
@@ -1096,6 +1098,7 @@ impl AppState {
             voice_tap_recording: false,
             capturing_voice_key: false,
             pending_context_refresh_at: None,
+            ax_busy_consecutive_timeouts: 0,
             context_ui_dirty: false,
             last_context_ball_visual: None,
             ball_press_from_ring_hub: false,
@@ -8385,15 +8388,55 @@ impl AppState {
         }
     }
 
-    pub fn refresh_platform_context(&mut self, qh: &QueueHandle<Self>) {
-        let snap = poll_platform_context();
+    fn has_active_pointer_gesture(&self) -> bool {
+        if !matches!(self.ball_gesture, BallGesture::Idle) {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if self.mac_pointer_grab.is_some() {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if self.pointer_left_down {
+            return true;
+        }
+        false
+    }
+
+    pub fn ingest_context_snapshot(&mut self, snap: ContextSnapshot) -> bool {
+        // 当前台应用未切换但本次 AX 查询因目标主线程/渲染进程繁忙触发 60ms 超时（kAXErrorCannotComplete）时，
+        // 保持既有稳态圆环不闪烁销毁，并安排一次低频重试；连续 3 次仍超时则自动收敛落定，避免非标准 AX 应用死循环重试。
+        if snap.ax_busy_timeout
+            && snap.ax_trusted
+            && snap.front_pid > 0
+            && snap.front_pid == self.context_engine.last_snapshot.front_pid
+            && self.ax_busy_consecutive_timeouts < 3
+        {
+            self.ax_busy_consecutive_timeouts += 1;
+            self.pending_context_refresh_at =
+                Some(Instant::now() + Duration::from_millis(220));
+            return false;
+        }
+        self.ax_busy_consecutive_timeouts = 0;
         let kb_open = self.is_panel_open(ModeId::Keyboard);
         self.context_engine
             .evaluate(snap, &self.config.smart_context, kb_open, Instant::now());
         if self.context_engine.ring.is_some() {
             self.quick_ring_open = false;
         }
-        self.sync_context_ui(qh);
+        true
+    }
+
+    pub fn refresh_platform_context(&mut self, qh: &QueueHandle<Self>) {
+        if self.has_active_pointer_gesture() {
+            self.pending_context_refresh_at =
+                Some(Instant::now() + Duration::from_millis(70));
+            return;
+        }
+        let snap = poll_platform_context();
+        if self.ingest_context_snapshot(snap) {
+            self.sync_context_ui(qh);
+        }
     }
 
     pub fn reevaluate_cached_context(&mut self, qh: &QueueHandle<Self>) {
@@ -11621,6 +11664,75 @@ mod tests {
         assert_eq!(app.persist.last_layout.as_deref(), Some("agent+keyboard"));
     }
 
+    #[test]
+    fn transient_ax_busy_timeout_preserves_open_context_ring_and_settles_after_retry_limit() {
+        let mut app = AppState::new(
+            AppConfig::default(),
+            false,
+            std::path::PathBuf::from("/tmp/gesturegear-test-ax-timeout.toml"),
+        );
+
+        let healthy_input_snap = ContextSnapshot {
+            front_pid: 888,
+            window_hash: 0x55AA,
+            click_seq: 1,
+            ax_trusted: true,
+            bundle_id: "com.electron.app".into(),
+            app_name: "ElectronApp".into(),
+            has_window: true,
+            is_editable_input: true,
+            display_count: 1,
+            ..ContextSnapshot::default()
+        };
+        assert!(app.ingest_context_snapshot(healthy_input_snap.clone()));
+        assert_eq!(
+            app.context_engine.ring.as_ref().map(|r| r.tag.as_str()),
+            Some("输入")
+        );
+        assert_eq!(app.ax_busy_consecutive_timeouts, 0);
+
+        // 模拟同机 Electron 渲染进程流式高负载输出导致 AX 60ms 超时（返回残缺快照 is_editable_input = false）
+        let transient_busy_snap = ContextSnapshot {
+            front_pid: 888,
+            window_hash: 0x55AA,
+            click_seq: 1,
+            ax_trusted: true,
+            bundle_id: "com.electron.app".into(),
+            app_name: "ElectronApp".into(),
+            has_window: true,
+            is_editable_input: false,
+            ax_busy_timeout: true,
+            display_count: 1,
+            ..ContextSnapshot::default()
+        };
+        assert!(!app.ingest_context_snapshot(transient_busy_snap.clone()));
+        assert_eq!(
+            app.context_engine.ring.as_ref().map(|r| r.tag.as_str()),
+            Some("输入"),
+            "transient AX busy timeout on same front_pid must not tear down active input ring"
+        );
+        assert_eq!(app.ax_busy_consecutive_timeouts, 1);
+        assert!(app.pending_context_refresh_at.is_some());
+
+        // 恢复正常快照后重试计数清零，保持稳态圆环
+        app.pending_context_refresh_at = None;
+        assert!(app.ingest_context_snapshot(healthy_input_snap));
+        assert_eq!(app.ax_busy_consecutive_timeouts, 0);
+        assert_eq!(
+            app.context_engine.ring.as_ref().map(|r| r.tag.as_str()),
+            Some("输入")
+        );
+
+        // 连续 3 次超时均保持稳态，第 4 次自动放行收敛以避免异常 AX 应用无限重试
+        assert!(!app.ingest_context_snapshot(transient_busy_snap.clone()));
+        assert!(!app.ingest_context_snapshot(transient_busy_snap.clone()));
+        assert!(!app.ingest_context_snapshot(transient_busy_snap.clone()));
+        assert_eq!(app.ax_busy_consecutive_timeouts, 3);
+        assert!(app.ingest_context_snapshot(transient_busy_snap));
+        assert_eq!(app.ax_busy_consecutive_timeouts, 0);
+        assert!(app.context_engine.ring.is_none());
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_context_ring_center_long_press_defers_window_destroy_and_preserves_radial_slide_selection() {
@@ -11724,6 +11836,15 @@ mod tests {
         );
         assert!(matches!(app.ball_gesture, BallGesture::Pressed { .. }));
         assert!(app.mac_pointer_grab.is_some());
+
+        // 按住交互期间若收到外部 GG_EV_CONTEXT_CHANGED，必须挂起延后刷新而非打断当前按压手势
+        app.pending_context_refresh_at = None;
+        app.refresh_platform_context(&qh);
+        assert!(
+            app.pending_context_refresh_at.is_some(),
+            "context refresh during active pointer grab must defer instead of polling synchronously"
+        );
+        assert!(app.context_bar_state.is_some());
 
         // 模拟长按 320ms 到期展开轮盘：ContextBar 窗口必须暂存延迟销毁而非按住中途直接 drop
         app.quick_ring_open = false;

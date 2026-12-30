@@ -17,8 +17,10 @@ mod t9_engine;
 mod updater;
 
 use std::env;
-#[cfg(target_os = "linux")]
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -87,6 +89,112 @@ fn print_help() {
     );
 }
 
+pub struct InstanceLockGuard {
+    _file: File,
+}
+
+pub fn try_acquire_instance_lock_at(path: &Path) -> std::io::Result<Option<InstanceLockGuard>> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        let raw = err.raw_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock
+            || raw == Some(libc::EWOULDBLOCK)
+            || raw == Some(libc::EAGAIN)
+        {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+
+    let _ = file.set_len(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    let _ = writeln!(file, "{}", std::process::id());
+    let _ = file.flush();
+    Ok(Some(InstanceLockGuard { _file: file }))
+}
+
+fn read_locked_pid(path: &Path) -> Option<u32> {
+    let mut file = File::open(path).ok()?;
+    let mut s = String::new();
+    file.read_to_string(&mut s).ok()?;
+    s.trim().parse::<u32>().ok()
+}
+
+fn fallback_instance_lock_path() -> PathBuf {
+    let uid = unsafe { libc::geteuid() };
+    env::temp_dir().join(format!("gesturegear-{}.lock", uid))
+}
+
+fn default_instance_lock_path() -> PathBuf {
+    if let Some(xdg) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("gesturegear").join("instance.lock");
+    }
+    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("gesturegear")
+            .join("instance.lock");
+    }
+    fallback_instance_lock_path()
+}
+
+fn report_existing_instance_and_exit(lock_path: &Path) {
+    if let Some(pid) = read_locked_pid(lock_path) {
+        eprintln!(
+            "[gesturegear] 检测到已有 GestureGear 实例正在运行 (PID: {})，本次启动自动退出。",
+            pid
+        );
+    } else {
+        eprintln!("[gesturegear] 检测到已有 GestureGear 实例正在运行，本次启动自动退出。");
+    }
+}
+
+fn acquire_process_instance_lock() -> Option<InstanceLockGuard> {
+    let primary = default_instance_lock_path();
+    match try_acquire_instance_lock_at(&primary) {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => {
+            report_existing_instance_and_exit(&primary);
+            None
+        }
+        Err(_) => {
+            let fallback = fallback_instance_lock_path();
+            match try_acquire_instance_lock_at(&fallback) {
+                Ok(Some(guard)) => Some(guard),
+                Ok(None) => {
+                    report_existing_instance_and_exit(&fallback);
+                    None
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[gesturegear] 警告: 无法创建单实例锁文件 ({}): {}",
+                        fallback.display(),
+                        e
+                    );
+                    // 极端文件系统只读场景下不阻断主流程，用只读句柄占位或直接放行
+                    File::open("/dev/null")
+                        .ok()
+                        .map(|f| InstanceLockGuard { _file: f })
+                }
+            }
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut custom_config: Option<String> = None;
@@ -118,6 +226,10 @@ fn main() {
         }
         i += 1;
     }
+
+    let Some(_instance_lock) = acquire_process_instance_lock() else {
+        return;
+    };
 
     let config_path = AppConfig::config_path(custom_config.as_deref());
     let cfg = AppConfig::load_or_create(custom_config.as_deref());
@@ -302,7 +414,44 @@ fn run_macos(cfg: AppConfig, reset_pos: bool, config_path: std::path::PathBuf) {
         }
     }
 
+    #[cfg(target_os = "macos")]
     unsafe {
         macos::gg_macos_set_finder_multiselect(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_instance_lock_rejects_second_holder_and_releases_on_drop() {
+        let lock_path = env::temp_dir().join(format!(
+            "gesturegear-lock-test-{}-{}.lock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+
+        let guard1 = try_acquire_instance_lock_at(&lock_path)
+            .expect("first lock io")
+            .expect("first lock should succeed");
+        assert_eq!(read_locked_pid(&lock_path), Some(std::process::id()));
+
+        let second = try_acquire_instance_lock_at(&lock_path).expect("second lock io");
+        assert!(
+            second.is_none(),
+            "second instance lock on same path must be rejected while first guard is alive"
+        );
+
+        drop(guard1);
+
+        let guard3 = try_acquire_instance_lock_at(&lock_path)
+            .expect("third lock io")
+            .expect("lock must become available again after dropping first guard");
+        drop(guard3);
+        let _ = fs::remove_file(&lock_path);
     }
 }
