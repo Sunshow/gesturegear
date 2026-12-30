@@ -866,6 +866,14 @@ const CATALOG_WINDOW_CONTROL: &[ActionCandidate] = &[
     },
 ];
 
+const REFRESH_PAGE: ActionCandidate = ActionCandidate {
+    action: "key:CMD+R",
+    label: "刷新 ⌘R",
+    desc: "刷新页面或重新加载 (⌘R)",
+    style: CapsuleActionStyle::Primary,
+    default_on: false,
+};
+
 /// 跨应用通用快捷动作库（供「应用专属场景」及所有场景在动作库中一键选用）
 pub const UNIVERSAL_ACTION_CATALOG: &[ActionCandidate] = &[
     ActionCandidate {
@@ -882,13 +890,7 @@ pub const UNIVERSAL_ACTION_CATALOG: &[ActionCandidate] = &[
         style: CapsuleActionStyle::Normal,
         default_on: false,
     },
-    ActionCandidate {
-        action: "key:CMD+R",
-        label: "刷新 ⌘R",
-        desc: "刷新页面或重新加载 (⌘R)",
-        style: CapsuleActionStyle::Primary,
-        default_on: false,
-    },
+    REFRESH_PAGE,
     ActionCandidate {
         action: "new_tab",
         label: "+ 新页",
@@ -1286,6 +1288,43 @@ impl Default for ContextSnapshot {
             selected_text: String::new(),
             selected_paths: Vec::new(),
         }
+    }
+}
+
+// 划词支持阅读器和宽松匹配。刷新会发送 ⌘R，只匹配浏览器本身，避免误中 Archive 等应用。
+fn is_browser_window(snap: &ContextSnapshot) -> bool {
+    if snap.is_finder || snap.is_terminal || !snap.has_window {
+        return false;
+    }
+    const BROWSERS: &[(&str, &str)] = &[
+        ("com.apple.Safari", "Safari"),
+        (
+            "com.apple.SafariTechnologyPreview",
+            "Safari Technology Preview",
+        ),
+        ("com.microsoft.edgemac", "Microsoft Edge"),
+        ("com.google.Chrome", "Google Chrome"),
+        ("org.chromium.Chromium", "Chromium"),
+        ("org.mozilla.firefox", "Firefox"),
+        ("company.thebrowser.Browser", "Arc"),
+        ("com.brave.Browser", "Brave Browser"),
+        ("com.vivaldi.Vivaldi", "Vivaldi"),
+        ("com.operasoftware.Opera", "Opera"),
+        ("com.kagi.kagimacOS", "Orion"),
+        ("app.zen-browser.zen", "Zen"),
+        ("com.sigmaos.sigmaos.macos", "SigmaOS"),
+        ("com.duckduckgo.macos.browser", "DuckDuckGo"),
+        ("net.waterfox.waterfox", "Waterfox"),
+    ];
+    let bundle = snap.bundle_id.trim();
+    if bundle.is_empty() {
+        BROWSERS
+            .iter()
+            .any(|(_, name)| snap.app_name.trim().eq_ignore_ascii_case(name))
+    } else {
+        BROWSERS
+            .iter()
+            .any(|(id, _)| bundle.eq_ignore_ascii_case(id))
     }
 }
 
@@ -1747,17 +1786,19 @@ impl ContextEngine {
         self.last_snapshot = snap;
     }
 
-    /// 构建仿 iOS 小白点的「单击悬浮球按需展开」智能快捷圆环（按当前窗口动态组合高频大扇区，点完即收）
-    pub fn build_quick_ring_model(
+    /// 单击浮球时按前台窗口补充操作，保留用户已配置的刷新名称和位置。
+    fn context_shortcuts(
         &self,
         cfg: &SmartContextConfig,
-        panels_open: bool,
-    ) -> ContextRingModel {
+        radial_items: &[crate::config::RadialItemConfig],
+    ) -> Vec<RingSectorItem> {
         let snap = &self.last_snapshot;
-        let mut items = Vec::with_capacity(6);
+        let mut items = Vec::with_capacity((radial_items.len() + 3).max(7));
+        if !cfg.enabled {
+            return items;
+        }
 
-        if cfg.enabled
-            && is_web_or_reader_app(snap)
+        if is_web_or_reader_app(snap)
             && is_builtin_scene_enabled(cfg, ContextSceneId::TextSelection)
         {
             items.push(RingSectorItem::new(
@@ -1765,8 +1806,7 @@ impl ContextEngine {
                 "ctx:touch_select",
                 CapsuleActionStyle::Primary,
             ));
-        } else if cfg.enabled
-            && snap.is_finder
+        } else if snap.is_finder
             && snap.is_desktop_surface
             && snap.selected_file_count == 0
             && is_builtin_scene_enabled(cfg, ContextSceneId::FinderEmpty)
@@ -1778,6 +1818,33 @@ impl ContextEngine {
             ));
         }
 
+        // 按实际按键去重，兼容 key:COMMAND+R 等等价写法。
+        if is_browser_window(snap)
+            && !radial_items.iter().any(|item| {
+                item.action
+                    .trim()
+                    .strip_prefix("key:")
+                    .and_then(crate::action::parse_key_chord)
+                    == Some((crate::input::MOD_SUPER, crate::input::KEY_R))
+            })
+        {
+            items.push(RingSectorItem::new(
+                REFRESH_PAGE.label,
+                REFRESH_PAGE.action,
+                REFRESH_PAGE.style,
+            ));
+        }
+        items
+    }
+
+    /// 构建仿 iOS 小白点的「单击悬浮球按需展开」智能快捷圆环（按当前窗口动态组合高频大扇区，点完即收）
+    pub fn build_quick_ring_model(
+        &self,
+        cfg: &SmartContextConfig,
+        panels_open: bool,
+    ) -> ContextRingModel {
+        let snap = &self.last_snapshot;
+        let mut items = self.context_shortcuts(cfg, &[]);
         items.push(RingSectorItem::new(
             if cfg!(target_os = "macos") {
                 "🗂 调度中心"
@@ -1854,7 +1921,7 @@ impl ContextEngine {
         panels_open: bool,
     ) -> ContextRingModel {
         let snap = &self.last_snapshot;
-        let mut items: Vec<RingSectorItem> = Vec::with_capacity(radial_items.len() + 2);
+        let mut items = self.context_shortcuts(cfg, radial_items);
         let push_unique = |list: &mut Vec<RingSectorItem>, item: RingSectorItem| {
             let norm = item.action.trim().to_ascii_lowercase();
             let exists = list
@@ -1864,30 +1931,6 @@ impl ContextEngine {
                 list.push(item);
             }
         };
-
-        if cfg.enabled
-            && is_web_or_reader_app(snap)
-            && is_builtin_scene_enabled(cfg, ContextSceneId::TextSelection)
-        {
-            push_unique(
-                &mut items,
-                RingSectorItem::new("🖍 划词", "ctx:touch_select", CapsuleActionStyle::Primary),
-            );
-        } else if cfg.enabled
-            && snap.is_finder
-            && snap.is_desktop_surface
-            && snap.selected_file_count == 0
-            && is_builtin_scene_enabled(cfg, ContextSceneId::FinderEmpty)
-        {
-            push_unique(
-                &mut items,
-                RingSectorItem::new(
-                    "+ 桌面操作",
-                    "ctx:expand_desktop",
-                    CapsuleActionStyle::Primary,
-                ),
-            );
-        }
 
         for r in radial_items {
             let act_trim = r.action.trim();
@@ -2675,6 +2718,97 @@ mod tests {
             .iter()
             .any(|m| m.action == "ctx:win_next_display"));
         assert!(ring.items.iter().any(|m| m.action == "mission_control"));
+    }
+
+    #[test]
+    fn browser_refresh_is_only_added_to_browser_shortcuts() {
+        let cfg = SmartContextConfig::default();
+        let radial = crate::config::RadialConfig::default();
+        let mut engine = ContextEngine::new();
+        for (bundle, name, expected) in [
+            ("com.apple.Safari", "Safari", true),
+            ("com.microsoft.edgemac", "Microsoft Edge", true),
+            ("com.google.Chrome", "Google Chrome", true),
+            ("org.mozilla.firefox", "Firefox", true),
+            ("company.thebrowser.Browser", "Arc", true),
+            ("", "Microsoft Edge", true),
+            ("com.apple.Preview", "预览", false),
+            ("com.apple.archiveutility", "Archive Utility", false),
+            ("com.apple.Notes", "Notes", false),
+        ] {
+            let snap = ContextSnapshot {
+                bundle_id: bundle.into(),
+                app_name: name.into(),
+                has_window: true,
+                ..ContextSnapshot::default()
+            };
+            engine.evaluate(snap, &cfg, false, Instant::now());
+            for ring in [
+                engine.build_quick_ring_model(&cfg, false),
+                engine.build_unified_global_ring_model(&cfg, &radial.items, false),
+            ] {
+                let refresh = ring.items.iter().filter(|i| i.action == "key:CMD+R");
+                assert_eq!(refresh.count(), usize::from(expected), "{name}");
+                if expected || name == "预览" {
+                    assert_eq!(ring.items[0].action, "ctx:touch_select");
+                }
+                if expected {
+                    assert_eq!(ring.items[1].label, "刷新 ⌘R");
+                    assert_eq!(ring.items[1].action, "key:CMD+R");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn browser_refresh_needs_a_window_and_smart_context_but_not_text_selection() {
+        let mut cfg = SmartContextConfig {
+            text_selection_enabled: false,
+            ..SmartContextConfig::default()
+        };
+        let radial = crate::config::RadialConfig::default();
+        let mut engine = ContextEngine::new();
+        engine.last_snapshot.bundle_id = "com.microsoft.edgemac".into();
+        engine.last_snapshot.has_window = true;
+        let ring = engine.build_unified_global_ring_model(&cfg, &radial.items, true);
+        assert_eq!(ring.items[0].action, "key:CMD+R");
+        assert!(!ring.items.iter().any(|i| i.action == "ctx:touch_select"));
+
+        cfg.enabled = false;
+        let ring = engine.build_unified_global_ring_model(&cfg, &radial.items, false);
+        assert!(!ring.items.iter().any(|i| i.action == "key:CMD+R"));
+        cfg.enabled = true;
+        engine.last_snapshot.has_window = false;
+        let ring = engine.build_unified_global_ring_model(&cfg, &radial.items, false);
+        assert!(!ring.items.iter().any(|i| i.action == "key:CMD+R"));
+    }
+
+    #[test]
+    fn browser_refresh_respects_custom_shortcuts_and_focused_input() {
+        let cfg = SmartContextConfig::default();
+        let mut engine = ContextEngine::new();
+        let mut snap = ContextSnapshot {
+            bundle_id: "com.microsoft.edgemac".into(),
+            has_window: true,
+            ..ContextSnapshot::default()
+        };
+        engine.evaluate(snap.clone(), &cfg, false, Instant::now());
+        for action in ["key:CMD+R", "key:cmd+r", "key:COMMAND + R"] {
+            let items = [crate::config::RadialItemConfig {
+                label: "重新载入".into(),
+                action: action.into(),
+            }];
+            let ring = engine.build_unified_global_ring_model(&cfg, &items, false);
+            assert_eq!(ring.items[1].label, "重新载入");
+            assert_eq!(ring.items[1].action, action);
+            assert!(!ring.items.iter().any(|i| i.label == "刷新 ⌘R"));
+        }
+
+        snap.is_editable_input = true;
+        engine.evaluate(snap, &cfg, false, Instant::now());
+        let input = engine.ring.as_ref().expect("focused input ring");
+        assert_eq!(input.tag, "输入");
+        assert!(!input.items.iter().any(|i| i.action == "key:CMD+R"));
     }
 
     #[test]
