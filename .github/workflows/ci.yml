@@ -52,8 +52,8 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
 
-      - name: Run unit tests
-        run: cargo test
+      - name: Run unit tests and AppKit input regression
+        run: make test
 
       - name: Build GestureGear.app bundle (ad-hoc verify)
         run: make app

@@ -1,0 +1,74 @@
+// Exercise the real AppKit queue on the main thread, without posting mouse
+// events, displaying a window, or granting the test Accessibility permissions.
+#import "../src/macos_bridge.m"
+
+static uint32_t received;
+
+void gg_rust_push_macos_event(GgMacRawEvent ev) {
+    if (ev.flags & GG_DIRECT_TOUCH) received = ev.kind;
+}
+
+void gg_rust_request_stop(void) {}
+
+// One simulated finger. AppKit supplies the touch and its containing event.
+@interface TestContact : NSObject
+@property NSTouchPhase phase;
+@end
+
+@implementation TestContact
+- (NSTouchType)type { return NSTouchTypeDirect; }
+- (NSNumber *)identity { return @1; }
+- (NSPoint)locationInView:(NSView *)view { return NSMakePoint(30, 30); }
+- (NSSet *)touchesMatchingPhase:(NSTouchPhase)phase inView:(NSView *)view {
+    return (phase & self.phase) ? [NSSet setWithObject:self] : [NSSet set];
+}
+@end
+
+int main(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+        GGView *view = [[GGView alloc] initWithFrame:NSMakeRect(0, 0, 68, 68)];
+        GGDirectTouch *recognizer = [[GGDirectTouch alloc] initWithTarget:nil action:nil];
+        recognizer.allowedTouchTypes = NSTouchTypeMaskDirect;
+        [view addGestureRecognizer:recognizer];
+
+        const uint32_t expected[] = {GG_EV_MOUSE_DOWN, GG_EV_MOUSE_DRAGGED, GG_EV_MOUSE_UP,
+                                     GG_EV_MOUSE_DOWN, GG_EV_TOUCH_CANCEL};
+        for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
+            uint32_t kind = expected[i];
+            received = 0;
+            TestContact *contact = [TestContact new];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                switch (kind) {
+                    case GG_EV_MOUSE_DOWN:
+                        contact.phase = NSTouchPhaseBegan;
+                        [recognizer touchesBeganWithEvent:(id)contact];
+                        break;
+                    case GG_EV_MOUSE_DRAGGED:
+                        contact.phase = NSTouchPhaseMoved;
+                        [recognizer touchesMovedWithEvent:(id)contact];
+                        break;
+                    case GG_EV_MOUSE_UP:
+                        contact.phase = NSTouchPhaseEnded;
+                        [recognizer touchesEndedWithEvent:(id)contact];
+                        break;
+                    case GG_EV_TOUCH_CANCEL:
+                        contact.phase = NSTouchPhaseCancelled;
+                        [recognizer touchesCancelledWithEvent:(id)contact];
+                        break;
+                }
+            });
+            // Only the bridge may wake this wait. A later mouse event must not
+            // accidentally turn a missing wakeup into a passing test.
+            NSEvent *wake = [NSApp nextEventMatchingMask:NSEventMaskApplicationDefined
+                                               untilDate:[NSDate dateWithTimeIntervalSinceNow:2]
+                                                  inMode:NSDefaultRunLoopMode dequeue:YES];
+            if (!wake || received != kind) {
+                fprintf(stderr, "Missing direct touch or wakeup for kind %u\n", kind);
+                return 1;
+            }
+        }
+        return 0;
+    }
+}

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct GgMacRawEvent {
     pub kind: u32,
     pub role: u32,
@@ -46,6 +46,9 @@ pub const GG_EV_EDGE_GESTURE_HOLD: u32 = 22;
 pub const GG_EV_EDGE_GESTURE_END: u32 = 23;
 pub const GG_EV_EDGE_GESTURE_CANCEL: u32 = 24;
 pub const GG_EV_TRAY_OPEN_EDGE_SETTINGS: u32 = 25;
+pub const GG_EV_TOUCH_CANCEL: u32 = 26;
+pub const GG_EV_KEYBOARD_BOUNDS: u32 = 27;
+pub const GG_DIRECT_TOUCH: u8 = 2;
 
 pub const GG_EDGE_ROLE_BOTTOM_UP: u32 = 1;
 pub const GG_EDGE_ROLE_BOTTOM_HORIZ: u32 = 2;
@@ -140,6 +143,15 @@ extern "C" {
     pub fn gg_macos_window_set_ignores_mouse(handle: *mut c_void, ignores: bool);
     pub fn gg_macos_window_clear_contents(handle: *mut c_void);
     pub fn gg_macos_window_set_visible(handle: *mut c_void, visible: bool);
+    pub fn gg_macos_trackpad_contact(
+        handle: *mut c_void,
+        x: f32,
+        y: f32,
+        scale: f32,
+        r: u8,
+        g: u8,
+        b: u8,
+    );
     pub fn gg_macos_window_present_rgba(
         handle: *mut c_void,
         rgba_ptr: *const u8,
@@ -149,7 +161,7 @@ extern "C" {
     );
     pub fn gg_macos_window_destroy(handle: *mut c_void);
 
-    pub fn gg_macos_get_cursor_pos(out_x: *mut f64, out_y: *mut f64);
+    pub fn gg_macos_get_external_cursor_pos(out_x: *mut f64, out_y: *mut f64) -> bool;
     pub fn gg_macos_begin_trackpad_capture(
         role: u32,
         win_id: u64,
