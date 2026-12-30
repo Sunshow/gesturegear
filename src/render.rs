@@ -8062,6 +8062,9 @@ pub fn draw_settings(
             let mode_hint = match trig_mode {
                 "pill" => "轻量胶囊：自动在选区旁浮现横向毛玻璃短条（不挡文字）",
                 "auto" => "自动圆环：感知到场景时自动展开毛玻璃扇区圆环",
+                #[cfg(target_os = "macos")]
+                _ => "静默微标（推荐）单击展开情境圆环，长按展开全局轮盘",
+                #[cfg(not(target_os = "macos"))]
                 _ => "静默微标（推荐）：仅变换浮球图标与柔光，点按或长按滑选才展开",
             };
             font.draw_left_text_fitted(
@@ -8281,7 +8284,11 @@ pub fn draw_settings(
                     );
                     font.draw_left_text_fitted(
                         &mut pixmap.as_mut(),
-                        "无特殊情境时单击或长按悬浮球展开的扇区（自动智能置顶窗口分屏 / 桌面 / 划词入口）",
+                        if cfg!(target_os = "macos") {
+                            "长按悬浮球或圆环中心即可使用这些动作。无特殊情境时，单击也可展开。"
+                        } else {
+                            "无特殊情境时单击或长按悬浮球展开的扇区（自动智能置顶窗口分屏 / 桌面 / 划词入口）"
+                        },
                         txt_left,
                         hy + hh * 0.74,
                         9.1 * hs * out_scale,

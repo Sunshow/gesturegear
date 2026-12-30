@@ -1690,9 +1690,10 @@ impl AppState {
                 origin_win_x: ox,
                 origin_win_y: oy,
             };
-            // 在静默微标模式 ("calm") 下，从未展开圆环的微标球直接按住外滑时，优先一笔滑选当前感知场景扇区；
-            // 若已处于圆环展开态并长按中心圆盘（或当前无感知场景），则展开全局快捷轮盘。
-            if !was_from_ring_hub
+            // macOS 单击按当前情境展开，长按始终保留用户配置的全局轮盘。
+            // Wayland 保留静默微标球长按滑选当前情境的行为。
+            if cfg!(target_os = "linux")
+                && !was_from_ring_hub
                 && self.config.smart_context.enabled
                 && self.config.smart_context.normalized_trigger_mode() == "calm"
                 && self.context_bar_state.is_none()

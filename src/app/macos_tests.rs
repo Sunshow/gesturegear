@@ -83,6 +83,82 @@ fn direct_pad_uses_relative_motion_and_never_accepts_a_mouse_release() {
 }
 
 #[test]
+fn focused_input_keeps_tap_contextual_and_hold_global() {
+    let mut app = fixture();
+    app.config.long_press_ms = 320;
+    let qh = PlatformQh::new();
+    assert!(app.ingest_context_snapshot(ContextSnapshot {
+        front_pid: 901,
+        ax_trusted: true,
+        has_window: true,
+        is_editable_input: true,
+        display_count: 1,
+        ..Default::default()
+    }));
+    assert_eq!(app.context_engine.ring.as_ref().unwrap().tag, "输入");
+
+    let ball = finger(app.ball_win.as_ref().unwrap(), 1288.0, 632.0);
+    for action in ["layouts", "settings"] {
+        send(&mut app, ball);
+        let BallGesture::Pressed { down_at, .. } = app.ball_gesture else {
+            panic!("expected a pending ball press");
+        };
+        app.advance_ball_long_press(down_at + Duration::from_millis(319), &qh);
+        assert!(app.radial_state.is_none() && app.context_bar_state.is_none());
+        app.advance_ball_long_press(down_at + Duration::from_millis(320), &qh);
+        let menu = app.radial_state.as_ref().unwrap();
+        assert_eq!(
+            menu.items.iter().map(|i| &i.action).collect::<Vec<_>>(),
+            app.config
+                .radial
+                .items
+                .iter()
+                .map(|i| &i.action)
+                .collect::<Vec<_>>()
+        );
+        let i = menu
+            .items
+            .iter()
+            .position(|it| it.action == action)
+            .unwrap();
+        let (a, b) = menu.layout.sector_angles(i);
+        let angle = ((a + b) / 2.0) as f64;
+        let release = GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            global_x: ball.global_x + 90.0 * angle.cos(),
+            global_y: ball.global_y + 90.0 * angle.sin(),
+            ..ball
+        };
+        send(&mut app, release);
+        match action {
+            "layouts" => {
+                let picker = app.radial_state.as_ref().unwrap();
+                assert!(
+                    picker.sticky
+                        && picker
+                            .items
+                            .iter()
+                            .all(|i| parse_layout_action(&i.action).is_some())
+                );
+                app.close_radial_menu();
+            }
+            _ => assert!(app.settings_state.is_some() && app.radial_state.is_none()),
+        }
+    }
+    app.close_settings_window();
+    send(&mut app, ball);
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            ..ball
+        },
+    );
+    assert_eq!(app.context_bar_state.as_ref().unwrap().model.tag, "输入");
+    assert!(app.radial_state.is_none());
+}
+
+#[test]
 fn release_outside_ball_after_deadline_selects_even_without_last_drag() {
     let mut app = fixture();
     app.config.radial.items = vec![RadialItemConfig {
