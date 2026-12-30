@@ -1242,6 +1242,7 @@ pub struct ContextSnapshot {
     pub window_is_maximized: bool,
     pub multiselect_active: bool,
     pub last_click_is_touch: bool,
+    pub ax_busy_timeout: bool,
     pub touch_select_armed: bool,
     pub selection_bounds: Option<SelectionBounds>,
     pub display_count: u32,
@@ -1274,6 +1275,7 @@ impl Default for ContextSnapshot {
             window_is_maximized: false,
             multiselect_active: false,
             last_click_is_touch: false,
+            ax_busy_timeout: false,
             touch_select_armed: false,
             selection_bounds: None,
             display_count: 1,
@@ -2259,6 +2261,7 @@ pub fn poll_platform_context() -> ContextSnapshot {
         window_is_maximized: raw.window_is_maximized != 0,
         multiselect_active: raw.multiselect_active != 0,
         last_click_is_touch: raw.last_click_is_touch != 0,
+        ax_busy_timeout: raw.ax_busy_timeout != 0,
         touch_select_armed: raw.touch_select_armed != 0,
         selection_bounds: (raw.sel_bounds_valid != 0).then_some(SelectionBounds {
             start_x: raw.sel_start_x,

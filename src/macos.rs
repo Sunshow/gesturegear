@@ -81,6 +81,7 @@ pub struct GgMacContextRaw {
     pub window_is_maximized: u8,
     pub multiselect_active: u8,
     pub last_click_is_touch: u8,
+    pub ax_busy_timeout: u8,
     pub display_count: u32,
     pub selected_file_count: u32,
     pub last_click_x: f64,

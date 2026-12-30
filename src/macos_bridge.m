@@ -92,6 +92,7 @@ typedef struct {
     uint8_t window_is_maximized;
     uint8_t multiselect_active;
     uint8_t last_click_is_touch;
+    uint8_t ax_busy_timeout;
     uint32_t display_count;
     uint32_t selected_file_count;
     double last_click_x;
@@ -158,6 +159,7 @@ static void gg_homebar_direct_mouse_down(NSWindow *win, double gx, double gy, ui
                                          CGEventFlags flags);
 static void gg_homebar_direct_mouse_dragged(double gx, double gy);
 static void gg_homebar_direct_mouse_up(NSWindow *win, double gx, double gy);
+static void gg_flush_deferred_context_notify_soon(void);
 
 @interface GGView : NSView
 @property(nonatomic, assign) uint32_t role;
@@ -291,9 +293,11 @@ static uint64_t g_suppress_next_view_mouse_up_win_id = 0;
     gg_fill_mouse_coords(self, event, &ev);
     if (self.role == 12) {
         gg_homebar_direct_mouse_up(self.window, ev.global_x, ev.global_y);
+        gg_flush_deferred_context_notify_soon();
         return;
     }
     gg_rust_push_macos_event(ev);
+    gg_flush_deferred_context_notify_soon();
 }
 
 - (void)mouseMoved:(NSEvent *)event {
@@ -397,9 +401,70 @@ void gg_macos_set_finder_multiselect(bool enabled);
 void gg_macos_set_touch_select_armed(bool armed);
 static void gg_refresh_cached_edge_screens(void);
 static void gg_apply_edge_taps_state(void);
+static bool gg_has_active_pointer_interaction(void);
 static bool g_front_window_is_fullscreen = false;
 
+// AX IPC 超时隔离与高频流式通知节流：
+// 默认 AXUIElement 超时为 6.0s，当 Electron / 浏览器渲染进程高负载输出或输入法划词助手并发查询时，
+// 无超时的同步 AX IPC 会直接阻塞主线程 CFRunLoop 并触发 CGEventTap 超时失活或感应圆环闪烁。
+static const float GG_AX_QUERY_TIMEOUT_SEC = 0.06f;
+static const float GG_AX_ACTION_TIMEOUT_SEC = 0.25f;
+static const CFAbsoluteTime GG_AX_OBSERVER_MIN_INTERVAL_SEC = 0.16;
+static CFAbsoluteTime g_last_context_pushed_at = 0.0;
+static bool g_ax_observer_timer_pending = false;
+static bool g_context_notify_deferred_by_interaction = false;
+static bool g_deferred_interaction_flush_armed = false;
+
+static AXUIElementRef gg_create_ax_app_with_timeout(pid_t pid, float timeoutSec) {
+    AXUIElementRef axApp = AXUIElementCreateApplication(pid);
+    if (axApp != NULL) {
+        AXUIElementSetMessagingTimeout(axApp, timeoutSec);
+    }
+    return axApp;
+}
+
+static void gg_schedule_context_notify(uint64_t delay_ms);
+
+static void gg_arm_deferred_interaction_flush(void) {
+    if (g_deferred_interaction_flush_armed) {
+        return;
+    }
+    g_deferred_interaction_flush_armed = true;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(85 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+                       g_deferred_interaction_flush_armed = false;
+                       if (!g_context_notify_deferred_by_interaction) {
+                           return;
+                       }
+                       if (gg_has_active_pointer_interaction()) {
+                           gg_arm_deferred_interaction_flush();
+                       } else {
+                           g_context_notify_deferred_by_interaction = false;
+                           gg_schedule_context_notify(35);
+                       }
+                   });
+}
+
+static void gg_flush_deferred_context_notify_soon(void) {
+    if (!g_context_notify_deferred_by_interaction) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_context_notify_deferred_by_interaction && !gg_has_active_pointer_interaction()) {
+            g_context_notify_deferred_by_interaction = false;
+            gg_schedule_context_notify(38);
+        }
+    });
+}
+
 static void gg_push_context_changed_now(void) {
+    if (gg_has_active_pointer_interaction()) {
+        g_context_notify_deferred_by_interaction = true;
+        gg_arm_deferred_interaction_flush();
+        return;
+    }
+    g_context_notify_deferred_by_interaction = false;
+    g_last_context_pushed_at = CFAbsoluteTimeGetCurrent();
     GgMacRawEvent ev = {0};
     ev.kind = GG_EV_CONTEXT_CHANGED;
     gg_rust_push_macos_event(ev);
@@ -438,13 +503,35 @@ static void gg_ax_observer_callback(AXObserverRef observer, AXUIElementRef eleme
                                     CFStringRef notification, void *refcon) {
     (void)observer;
     (void)element;
+    (void)notification;
     (void)refcon;
-    // 若焦点窗口切换或选区变化非由点击标题栏引起，则在聚焦元素变为内容控件时刷新上下文
-    if (notification != NULL &&
-        CFEqual(notification, kAXFocusedWindowChangedNotification)) {
-        // 切换了窗口但若非刚刚点击该窗口标题栏，保留最近点击判定由 query_context 核验
+    if (gg_has_active_pointer_interaction()) {
+        g_context_notify_deferred_by_interaction = true;
+        gg_arm_deferred_interaction_flush();
+        return;
     }
-    gg_schedule_context_notify(25);
+    if (g_ax_observer_timer_pending) {
+        return;
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    CFAbsoluteTime elapsed = now - g_last_context_pushed_at;
+    uint64_t delay_ms = 40;
+    if (elapsed < GG_AX_OBSERVER_MIN_INTERVAL_SEC) {
+        uint64_t rem_ms =
+            (uint64_t)llround((GG_AX_OBSERVER_MIN_INTERVAL_SEC - elapsed) * 1000.0);
+        if (rem_ms > delay_ms) {
+            delay_ms = rem_ms;
+        }
+    }
+    g_ax_observer_timer_pending = true;
+    uint64_t base_tok = g_context_notify_token;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay_ms * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+                       g_ax_observer_timer_pending = false;
+                       if (base_tok == g_context_notify_token) {
+                           gg_push_context_changed_now();
+                       }
+                   });
 }
 
 static void gg_detach_ax_observer(void) {
@@ -490,7 +577,7 @@ static void gg_rebind_ax_observer_for_frontmost(void) {
         if (AXObserverCreate(pid, gg_ax_observer_callback, &obs) != kAXErrorSuccess || obs == NULL) {
             return;
         }
-        AXUIElementRef axApp = AXUIElementCreateApplication(pid);
+        AXUIElementRef axApp = gg_create_ax_app_with_timeout(pid, GG_AX_QUERY_TIMEOUT_SEC);
         if (axApp == NULL) {
             CFRelease(obs);
             return;
@@ -546,7 +633,7 @@ static bool gg_point_in_frontmost_finder_titlebar(CGPoint pt) {
     pid_t pid = app.processIdentifier;
     if (pid <= 0 || !AXIsProcessTrusted()) return false;
 
-    AXUIElementRef axApp = AXUIElementCreateApplication(pid);
+    AXUIElementRef axApp = gg_create_ax_app_with_timeout(pid, GG_AX_QUERY_TIMEOUT_SEC);
     if (axApp == NULL) return false;
     CFTypeRef axWin = NULL;
     AXError err = AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute, &axWin);
@@ -946,6 +1033,10 @@ void gg_macos_init(void) {
         g_live_panels = [NSHashTable weakObjectsHashTable];
         g_saved_window_frames = [NSMutableDictionary dictionary];
         g_ax_system_wide = AXUIElementCreateSystemWide();
+        if (g_ax_system_wide != NULL) {
+            // 设置进程级 AX IPC 默认超时上限（覆盖所有子元素查询），防止目标进程卡顿阻塞主线程 RunLoop
+            AXUIElementSetMessagingTimeout(g_ax_system_wide, GG_AX_QUERY_TIMEOUT_SEC);
+        }
 
         NSEventMask extMask = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp |
                               NSEventMaskRightMouseDown | NSEventMaskRightMouseUp;
@@ -1399,6 +1490,7 @@ static CGEventRef gg_trackpad_drag_tap_cb(CGEventTapProxy proxy, CGEventType typ
         upEv.flags = gg_cgevent_is_touch_or_tablet(event);
         gg_rust_push_macos_event(upEv);
         gg_post_wakeup_event();
+        gg_flush_deferred_context_notify_soon();
 
         CGEventSetLocation(event, keepPt);
         CGEventSetIntegerValueField(event, kCGEventSourceUserData, GG_PASS_USER_DATA);
@@ -1657,7 +1749,7 @@ bool gg_macos_close_frontmost_window(void) {
         pid_t pid = app.processIdentifier;
         if (pid <= 0) return false;
 
-        AXUIElementRef axApp = AXUIElementCreateApplication(pid);
+        AXUIElementRef axApp = gg_create_ax_app_with_timeout(pid, GG_AX_ACTION_TIMEOUT_SEC);
         if (axApp == NULL) return false;
 
         CFTypeRef axWin = NULL;
@@ -1666,6 +1758,7 @@ bool gg_macos_close_frontmost_window(void) {
         if (err != kAXErrorSuccess || axWin == NULL) {
             return false;
         }
+        AXUIElementSetMessagingTimeout((AXUIElementRef)axWin, GG_AX_ACTION_TIMEOUT_SEC);
 
         CFTypeRef closeBtn = NULL;
         err = AXUIElementCopyAttributeValue((AXUIElementRef)axWin, kAXCloseButtonAttribute, &closeBtn);
@@ -1673,6 +1766,7 @@ bool gg_macos_close_frontmost_window(void) {
         if (err != kAXErrorSuccess || closeBtn == NULL) {
             return false;
         }
+        AXUIElementSetMessagingTimeout((AXUIElementRef)closeBtn, GG_AX_ACTION_TIMEOUT_SEC);
 
         AXError pressErr = AXUIElementPerformAction((AXUIElementRef)closeBtn, kAXPressAction);
         CFRelease(closeBtn);
@@ -2612,15 +2706,15 @@ size_t gg_macos_query_context(GgMacContextRaw *out_raw, uint8_t *utf8_buf, size_
             gg_apply_edge_taps_state();
             gg_rebind_ax_observer_for_frontmost();
 
-            AXUIElementRef axApp = AXUIElementCreateApplication(pid);
+            AXUIElementRef axApp = gg_create_ax_app_with_timeout(pid, GG_AX_QUERY_TIMEOUT_SEC);
             if (axApp != NULL) {
                 // 1. 检查当前焦点窗口
                 CFTypeRef winVal = NULL;
                 AXUIElementRef axWin = NULL;
                 CGRect winRect = CGRectZero;
-                if (AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute, &winVal) ==
-                        kAXErrorSuccess &&
-                    winVal != NULL) {
+                AXError winErr =
+                    AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute, &winVal);
+                if (winErr == kAXErrorSuccess && winVal != NULL) {
                     axWin = (AXUIElementRef)winVal;
                     NSString *winRole = gg_ax_copy_string_attr(axWin, kAXRoleAttribute) ?: @"";
                     NSString *winSubrole =
@@ -2665,11 +2759,23 @@ size_t gg_macos_query_context(GgMacContextRaw *out_raw, uint8_t *utf8_buf, size_
                 // 2. 检查聚焦 UI 元素（输入框聚焦、选中文本）
                 CFTypeRef focVal = NULL;
                 AXUIElementRef axFocused = NULL;
-                if (AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute, &focVal) ==
-                        kAXErrorSuccess &&
-                    focVal != NULL) {
+                AXError focErr =
+                    AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute, &focVal);
+                AXError focRoleErr = kAXErrorSuccess;
+                if (focErr == kAXErrorSuccess && focVal != NULL) {
                     axFocused = (AXUIElementRef)focVal;
-                    NSString *fRole = gg_ax_copy_string_attr(axFocused, kAXRoleAttribute) ?: @"";
+                    CFTypeRef fRoleVal = NULL;
+                    focRoleErr =
+                        AXUIElementCopyAttributeValue(axFocused, kAXRoleAttribute, &fRoleVal);
+                    NSString *fRole = @"";
+                    if (focRoleErr == kAXErrorSuccess && fRoleVal != NULL) {
+                        if (CFGetTypeID(fRoleVal) == CFStringGetTypeID()) {
+                            fRole = [(__bridge NSString *)fRoleVal copy];
+                        }
+                        CFRelease(fRoleVal);
+                    } else if (fRoleVal != NULL) {
+                        CFRelease(fRoleVal);
+                    }
                     NSString *fSub = gg_ax_copy_string_attr(axFocused, kAXSubroleAttribute) ?: @"";
                     if (isFinder) {
                         bool hitDesktopAnc = [fSub isEqualToString:@"AXDesktop"];
@@ -2857,6 +2963,12 @@ size_t gg_macos_query_context(GgMacContextRaw *out_raw, uint8_t *utf8_buf, size_
                     }
                 }
 
+                if ((winErr == kAXErrorCannotComplete || focErr == kAXErrorCannotComplete ||
+                     focRoleErr == kAXErrorCannotComplete) &&
+                    !app.terminated) {
+                    out_raw->ax_busy_timeout = 1;
+                }
+
                 if (axFocused != NULL) CFRelease(axFocused);
                 if (axWin != NULL) CFRelease(axWin);
                 CFRelease(axApp);
@@ -2910,7 +3022,7 @@ bool gg_macos_window_action(uint32_t action) {
         pid_t pid = app.processIdentifier;
         if (pid <= 0) return false;
 
-        AXUIElementRef axApp = AXUIElementCreateApplication(pid);
+        AXUIElementRef axApp = gg_create_ax_app_with_timeout(pid, GG_AX_ACTION_TIMEOUT_SEC);
         if (axApp == NULL) return false;
         CFTypeRef winVal = NULL;
         AXError err = AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute, &winVal);
@@ -2919,6 +3031,7 @@ bool gg_macos_window_action(uint32_t action) {
             return false;
         }
         AXUIElementRef axWin = (AXUIElementRef)winVal;
+        AXUIElementSetMessagingTimeout(axWin, GG_AX_ACTION_TIMEOUT_SEC);
 
         if (action == GG_WIN_ACT_MINIMIZE) {
             AXError e = AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute, kCFBooleanTrue);
