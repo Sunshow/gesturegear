@@ -444,6 +444,12 @@ pub struct RadialConfig {
     pub outer_radius: f32,
     /// 轮盘内死区半径（逻辑像素，手指在此范围内松手则保持菜单展开等待点选）
     pub inner_radius: f32,
+    /// 圆环扇区文字排布方向（同时作用于智能情境圆环与全局/布局快捷圆环）：
+    /// - "horizontal"（默认）：水平正向排布
+    /// - "radial"           ：沿扇区中心半径辐射排布（左半圈自动翻转 180° 防倒置）
+    /// - "tangent"          ：顺圆周切线弧向倾斜排布（下半圈自动翻转 180° 防倒置）
+    #[serde(default = "default_radial_text_direction")]
+    pub text_direction: String,
     /// 轮盘主菜单项（action = "layouts" 会展开二级布局选择，action = "layout:agent+keyboard" 可一键直达多面板平铺布局）
     pub items: Vec<RadialItemConfig>,
     /// 二级「布局」菜单的可选自定义配置；留空时自动生成单面板 + 多面板平铺组合预设
@@ -452,6 +458,46 @@ pub struct RadialConfig {
     /// 旧版二级「模式」菜单配置（向后兼容：当 layout_items 为空时自动回退读取）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mode_items: Vec<RadialItemConfig>,
+}
+
+fn default_radial_text_direction() -> String {
+    "horizontal".into()
+}
+
+/// 圆环外圈扇区文字与图标的三档朝向
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RadialTextDirection {
+    /// 水平正向（现有默认）
+    #[default]
+    Horizontal,
+    /// 沿扇区半径向外/向内辐射
+    Radial,
+    /// 顺圆弧切线倾斜
+    Tangent,
+}
+
+impl RadialTextDirection {
+    pub fn from_config_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "radial" | "spoke" | "sector" | "ray" => Self::Radial,
+            "tangent" | "tangential" | "arc" | "curve" => Self::Tangent,
+            _ => Self::Horizontal,
+        }
+    }
+
+    pub const fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Horizontal => "horizontal",
+            Self::Radial => "radial",
+            Self::Tangent => "tangent",
+        }
+    }
+}
+
+impl RadialConfig {
+    pub fn normalized_text_direction(&self) -> RadialTextDirection {
+        RadialTextDirection::from_config_str(&self.text_direction)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1206,6 +1252,7 @@ impl Default for RadialConfig {
         Self {
             outer_radius: 136.0,
             inner_radius: 36.0,
+            text_direction: default_radial_text_direction(),
             items: vec![
                 RadialItemConfig {
                     label: "复制".into(),
@@ -1760,6 +1807,53 @@ impl PersistentState {
         }
         if let Ok(raw) = toml::to_string_pretty(self) {
             let _ = fs::write(path, raw);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_radial_config_without_text_direction_defaults_to_horizontal() {
+        let legacy_toml = r#"
+            ball_diameter = 54
+            [radial]
+            outer_radius = 140.0
+            inner_radius = 36.0
+            [[radial.items]]
+            label = "复制"
+            action = "copy"
+        "#;
+        let cfg: AppConfig =
+            toml::from_str(legacy_toml).expect("legacy radial config should deserialize");
+        assert_eq!(cfg.radial.text_direction, "horizontal");
+        assert_eq!(
+            cfg.radial.normalized_text_direction(),
+            RadialTextDirection::Horizontal
+        );
+    }
+
+    #[test]
+    fn radial_text_direction_round_trips_and_normalizes_aliases() {
+        for (raw, expected, canonical) in [
+            ("horizontal", RadialTextDirection::Horizontal, "horizontal"),
+            ("radial", RadialTextDirection::Radial, "radial"),
+            ("SPOKE", RadialTextDirection::Radial, "radial"),
+            ("tangent", RadialTextDirection::Tangent, "tangent"),
+            ("Arc", RadialTextDirection::Tangent, "tangent"),
+            ("unknown_value", RadialTextDirection::Horizontal, "horizontal"),
+        ] {
+            let parsed = RadialTextDirection::from_config_str(raw);
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.as_config_str(), canonical);
+
+            let mut cfg = AppConfig::default();
+            cfg.radial.text_direction = parsed.as_config_str().into();
+            let dumped = toml::to_string_pretty(&cfg).expect("serialize config");
+            let restored: AppConfig = toml::from_str(&dumped).expect("deserialize config");
+            assert_eq!(restored.radial.normalized_text_direction(), expected);
         }
     }
 }

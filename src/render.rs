@@ -6,7 +6,7 @@ use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::process::Command;
 
-use ab_glyph::{Font, FontArc, FontVec, PxScale, ScaleFont};
+use ab_glyph::{Font, FontArc, FontVec, OutlineCurve, PxScale, ScaleFont};
 use tiny_skia::{
     Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, PathBuilder, Pixmap,
     PixmapMut, Point, Rect, SpreadMode, Stroke, Transform,
@@ -18,8 +18,8 @@ use crate::config_ui::{
     VOICE_KEY_PRESETS,
 };
 use crate::config::{
-    ContextActionItemConfig, EdgeGestureConfig, RadialItemConfig, ResolvedPalette, RgbaColor,
-    ShortcutItemConfig, SmartContextConfig, TrackpadConfig,
+    ContextActionItemConfig, EdgeGestureConfig, RadialItemConfig, RadialTextDirection,
+    ResolvedPalette, RgbaColor, ShortcutItemConfig, SmartContextConfig, TrackpadConfig,
 };
 use crate::context::{
     is_builtin_scene_enabled, library_candidates_for_app_scene,
@@ -515,6 +515,156 @@ impl FontRenderer {
             draw_builtin_vector_icon(pixmap, ch, icx, icy, px_size, color);
         }
     }
+
+    /// 居中绘制支持任意旋转角度的自适应缩字文本（角度为 0 时直接走水平极速路径；旋转态走纯矢量字形与图标直绘）
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_fitted_rotated(
+        &self,
+        pixmap: &mut PixmapMut,
+        text: &str,
+        cx: f32,
+        cy: f32,
+        px_size: f32,
+        max_width_px: f32,
+        angle_deg: f32,
+        color: RgbaColor,
+    ) {
+        if text.is_empty() || color.a == 0 {
+            return;
+        }
+        if angle_deg.abs() <= 0.05 {
+            self.draw_text_fitted(pixmap, text, cx, cy, px_size, max_width_px, color);
+            return;
+        }
+        let width = self.measure_text_width(text, px_size);
+        if max_width_px > 0.0 && width > 0.0 {
+            let size = px_size * (max_width_px / width).min(1.0);
+            self.draw_centered_text_rotated(pixmap, text, cx, cy, size, angle_deg, color);
+        }
+    }
+
+    /// 在物理像素坐标系绕 `(cx, cy)` 旋转 `angle_deg`（顺时针角度）纯矢量抗锯齿居中绘制文本与内置图标
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_centered_text_rotated(
+        &self,
+        pixmap: &mut PixmapMut,
+        text: &str,
+        cx: f32,
+        cy: f32,
+        px_size: f32,
+        angle_deg: f32,
+        color: RgbaColor,
+    ) {
+        if angle_deg.abs() <= 0.05 {
+            self.draw_centered_text(pixmap, text, cx, cy, px_size, color);
+            return;
+        }
+        let Some(primary) = self.fonts.first() else {
+            return;
+        };
+        if text.is_empty() || color.a == 0 {
+            return;
+        }
+
+        let (positioned, total_w) = self.layout_glyphs(text, px_size);
+        let primary_scaled = primary.as_scaled(text_scale(primary, px_size));
+        let ascent = primary_scaled.ascent();
+        let descent = primary_scaled.descent();
+        let start_x = cx - total_w * 0.5;
+        let baseline_y = cy + (ascent + descent) * 0.5;
+        let transform = Transform::from_rotate_at(angle_deg, cx, cy);
+
+        let mut glyph_paint = Paint::default();
+        glyph_paint.set_color(to_skia_color(color));
+        glyph_paint.anti_alias = true;
+
+        for item in positioned {
+            match item {
+                PositionedGlyph::FontGlyph { font_idx, gid, x } => {
+                    let font = &self.fonts[font_idx];
+                    let sf = font.as_scaled(text_scale(font, px_size)).scale_factor();
+                    if let Some(outline) = font.outline(gid) {
+                        if let Some(path) = build_glyph_outline_path(
+                            &outline,
+                            start_x + x,
+                            baseline_y,
+                            sf.horizontal,
+                            sf.vertical,
+                        ) {
+                            pixmap.fill_path(
+                                &path,
+                                &glyph_paint,
+                                FillRule::Winding,
+                                transform,
+                                None,
+                            );
+                        }
+                    }
+                }
+                PositionedGlyph::VectorIcon { ch, x, advance } => {
+                    draw_builtin_vector_icon_transformed(
+                        pixmap,
+                        ch,
+                        start_x + x + advance * 0.5,
+                        cy,
+                        px_size,
+                        color,
+                        transform,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn build_glyph_outline_path(
+    outline: &ab_glyph::Outline,
+    ox: f32,
+    oy: f32,
+    h_scale: f32,
+    v_scale: f32,
+) -> Option<tiny_skia::Path> {
+    if outline.curves.is_empty() {
+        return None;
+    }
+    let tx = |x: f32| ox + x * h_scale;
+    let ty = |y: f32| oy - y * v_scale;
+    let mut pb = PathBuilder::new();
+    let mut prev_end: Option<ab_glyph::Point> = None;
+
+    for curve in &outline.curves {
+        let p0 = match curve {
+            OutlineCurve::Line(p0, _)
+            | OutlineCurve::Quad(p0, _, _)
+            | OutlineCurve::Cubic(p0, _, _, _) => *p0,
+        };
+        if prev_end != Some(p0) {
+            if prev_end.is_some() {
+                pb.close();
+            }
+            pb.move_to(tx(p0.x), ty(p0.y));
+        }
+        match *curve {
+            OutlineCurve::Line(a, b) => {
+                if a != b {
+                    pb.line_to(tx(b.x), ty(b.y));
+                }
+                prev_end = Some(b);
+            }
+            OutlineCurve::Quad(_, c1, b) => {
+                pb.quad_to(tx(c1.x), ty(c1.y), tx(b.x), ty(b.y));
+                prev_end = Some(b);
+            }
+            OutlineCurve::Cubic(_, c1, c2, b) => {
+                pb.cubic_to(tx(c1.x), ty(c1.y), tx(c2.x), ty(c2.y), tx(b.x), ty(b.y));
+                prev_end = Some(b);
+            }
+        }
+    }
+    if prev_end.is_some() {
+        pb.close();
+    }
+    pb.finish()
 }
 
 fn prefer_builtin_vector_icon(ch: char) -> bool {
@@ -580,6 +730,18 @@ fn draw_builtin_vector_icon(
     px_size: f32,
     col: RgbaColor,
 ) {
+    draw_builtin_vector_icon_transformed(pixmap, ch, cx, cy, px_size, col, Transform::identity());
+}
+
+fn draw_builtin_vector_icon_transformed(
+    pixmap: &mut PixmapMut,
+    ch: char,
+    cx: f32,
+    cy: f32,
+    px_size: f32,
+    col: RgbaColor,
+    transform: Transform,
+) {
     let r = px_size * 0.34;
     let sw = (px_size * 0.088).max(1.1);
     let mut stroke_paint = Paint::default();
@@ -599,7 +761,7 @@ fn draw_builtin_vector_icon(
             pb.line_to(cx - r * 0.20, cy + r * 0.72);
             pb.line_to(cx + r * 0.90, cy - r * 0.68);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '✕' | '✖' => {
@@ -610,13 +772,13 @@ fn draw_builtin_vector_icon(
             pb.move_to(cx + d, cy - d);
             pb.line_to(cx - d, cy + d);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '⏹' => {
             let s = r * 1.25;
             if let Some(rect) = Rect::from_xywh(cx - s * 0.5, cy - s * 0.5, s, s) {
-                pixmap.fill_rect(rect, &stroke_paint, Transform::identity(), None);
+                pixmap.fill_rect(rect, &stroke_paint, transform, None);
             }
         }
         '⚡' => {
@@ -629,7 +791,7 @@ fn draw_builtin_vector_icon(
             pb.line_to(cx - r * 0.05, cy - r * 0.08);
             pb.close();
             if let Some(p) = pb.finish() {
-                pixmap.fill_path(&p, &stroke_paint, FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(&p, &stroke_paint, FillRule::Winding, transform, None);
             }
         }
         '↵' => {
@@ -641,7 +803,7 @@ fn draw_builtin_vector_icon(
             pb.line_to(cx - r * 0.68, cy + r * 0.22);
             pb.line_to(cx - r * 0.25, cy + r * 0.62);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '⇄' => {
@@ -653,7 +815,7 @@ fn draw_builtin_vector_icon(
             pb.line_to(cx - r * 0.75, cy + r * 0.32);
             pb.line_to(cx - r * 0.38, cy + r * 0.65);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '␣' => {
@@ -663,7 +825,7 @@ fn draw_builtin_vector_icon(
             pb.line_to(cx + r * 0.75, cy + r * 0.52);
             pb.line_to(cx + r * 0.75, cy + r * 0.08);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '✦' => {
@@ -676,24 +838,24 @@ fn draw_builtin_vector_icon(
             pb.quad_to(cx - inner, cy - inner, cx, cy - r);
             pb.close();
             if let Some(p) = pb.finish() {
-                pixmap.fill_path(&p, &stroke_paint, FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(&p, &stroke_paint, FillRule::Winding, transform, None);
             }
         }
         '📋' => {
             if let Some(path) =
                 build_rounded_rect_path(cx - r * 0.65, cy - r * 0.68, r * 1.3, r * 1.5, r * 0.2)
             {
-                pixmap.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&path, &stroke_paint, &stroke, transform, None);
             }
             if let Some(clip) = Rect::from_xywh(cx - r * 0.32, cy - r * 0.85, r * 0.64, r * 0.30) {
-                pixmap.fill_rect(clip, &stroke_paint, Transform::identity(), None);
+                pixmap.fill_rect(clip, &stroke_paint, transform, None);
             }
         }
         '🎤' => {
             if let Some(path) =
                 build_rounded_rect_path(cx - r * 0.35, cy - r * 0.85, r * 0.70, r * 1.05, r * 0.35)
             {
-                pixmap.fill_path(&path, &stroke_paint, FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(&path, &stroke_paint, FillRule::Winding, transform, None);
             }
             let mut pb = PathBuilder::new();
             pb.move_to(cx - r * 0.62, cy - r * 0.10);
@@ -701,12 +863,12 @@ fn draw_builtin_vector_icon(
             pb.move_to(cx, cy + r * 0.42);
             pb.line_to(cx, cy + r * 0.85);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '⚙' => {
             if let Some(outer) = PathBuilder::from_circle(cx, cy, r * 0.62) {
-                pixmap.stroke_path(&outer, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&outer, &stroke_paint, &stroke, transform, None);
             }
             let mut pb = PathBuilder::new();
             for i in 0..6 {
@@ -715,7 +877,7 @@ fn draw_builtin_vector_icon(
                 pb.line_to(cx + r * 0.90 * a.cos(), cy + r * 0.90 * a.sin());
             }
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '⌘' => {
@@ -724,14 +886,14 @@ fn draw_builtin_vector_icon(
                 let mut pb = PathBuilder::new();
                 pb.push_rect(center);
                 if let Some(p) = pb.finish() {
-                    pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                    pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
                 }
             }
             for (dx, dy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
                 if let Some(loop_c) =
                     PathBuilder::from_circle(cx + dx * s * 1.65, cy + dy * s * 1.65, s * 0.72)
                 {
-                    pixmap.stroke_path(&loop_c, &stroke_paint, &stroke, Transform::identity(), None);
+                    pixmap.stroke_path(&loop_c, &stroke_paint, &stroke, transform, None);
                 }
             }
         }
@@ -739,7 +901,7 @@ fn draw_builtin_vector_icon(
             if let Some(p) =
                 build_rounded_rect_path(cx - r * 0.86, cy - r * 0.72, r * 1.72, r * 1.44, r * 0.24)
             {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
             let mut pb = PathBuilder::new();
             pb.move_to(cx - r * 0.82, cy - r * 0.22);
@@ -747,7 +909,7 @@ fn draw_builtin_vector_icon(
             pb.move_to(cx, cy - r * 0.22);
             pb.line_to(cx, cy + r * 0.68);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '📄' => {
@@ -766,7 +928,7 @@ fn draw_builtin_vector_icon(
             pb.move_to(cx - r * 0.34, cy + r * 0.42);
             pb.line_to(cx + r * 0.22, cy + r * 0.42);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '📁' => {
@@ -779,14 +941,14 @@ fn draw_builtin_vector_icon(
             pb.line_to(cx - r * 0.86, cy + r * 0.68);
             pb.close();
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '📦' => {
             if let Some(p) =
                 build_rounded_rect_path(cx - r * 0.80, cy - r * 0.72, r * 1.60, r * 1.44, r * 0.20)
             {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
             let mut pb = PathBuilder::new();
             pb.move_to(cx - r * 0.78, cy - r * 0.20);
@@ -794,7 +956,7 @@ fn draw_builtin_vector_icon(
             pb.move_to(cx, cy - r * 0.70);
             pb.line_to(cx, cy + r * 0.16);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '🗑' => {
@@ -814,7 +976,7 @@ fn draw_builtin_vector_icon(
             pb.move_to(cx + r * 0.18, cy - r * 0.18);
             pb.line_to(cx + r * 0.14, cy + r * 0.48);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '👁' => {
@@ -824,10 +986,10 @@ fn draw_builtin_vector_icon(
             pb.quad_to(cx, cy + r * 0.82, cx - r * 0.92, cy);
             pb.close();
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
             if let Some(pupil) = PathBuilder::from_circle(cx, cy, r * 0.27) {
-                pixmap.fill_path(&pupil, &stroke_paint, FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(&pupil, &stroke_paint, FillRule::Winding, transform, None);
             }
         }
         '✎' => {
@@ -839,14 +1001,14 @@ fn draw_builtin_vector_icon(
             pb.line_to(cx - r * 0.24, cy + r * 0.60);
             pb.close();
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '☑' | '☐' => {
             if let Some(p) =
                 build_rounded_rect_path(cx - r * 0.76, cy - r * 0.76, r * 1.52, r * 1.52, r * 0.26)
             {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
             if ch == '☑' {
                 let mut pb = PathBuilder::new();
@@ -854,7 +1016,7 @@ fn draw_builtin_vector_icon(
                 pb.line_to(cx - r * 0.10, cy + r * 0.38);
                 pb.line_to(cx + r * 0.48, cy - r * 0.34);
                 if let Some(p) = pb.finish() {
-                    pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                    pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
                 }
             }
         }
@@ -869,7 +1031,7 @@ fn draw_builtin_vector_icon(
             pb.line_to(cx - r * 0.72, cy - r * 0.12);
             pb.line_to(cx - r * 0.28, cy + r * 0.28);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '⏏' => {
@@ -879,13 +1041,13 @@ fn draw_builtin_vector_icon(
             pb.line_to(cx + r * 0.72, cy + r * 0.14);
             pb.close();
             if let Some(p) = pb.finish() {
-                pixmap.fill_path(&p, &stroke_paint, FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(&p, &stroke_paint, FillRule::Winding, transform, None);
             }
             let mut bar = PathBuilder::new();
             bar.move_to(cx - r * 0.70, cy + r * 0.58);
             bar.line_to(cx + r * 0.70, cy + r * 0.58);
             if let Some(p) = bar.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '◧' | '◨' | '⬒' | '⬓' => {
@@ -894,7 +1056,7 @@ fn draw_builtin_vector_icon(
             let bw = r * 1.68;
             let bh = r * 1.36;
             if let Some(p) = build_rounded_rect_path(bx, by, bw, bh, r * 0.22) {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
             let fill_r = match ch {
                 '◧' => Rect::from_xywh(bx + sw * 0.6, by + sw * 0.6, bw * 0.48, bh - sw * 1.2),
@@ -903,7 +1065,7 @@ fn draw_builtin_vector_icon(
                 _ => Rect::from_xywh(bx + sw * 0.6, cy + sw * 0.2, bw - sw * 1.2, bh * 0.48 - sw * 0.6),
             };
             if let Some(fr) = fill_r {
-                pixmap.fill_rect(fr, &stroke_paint, Transform::identity(), None);
+                pixmap.fill_rect(fr, &stroke_paint, transform, None);
             }
         }
         '⛶' => {
@@ -923,14 +1085,14 @@ fn draw_builtin_vector_icon(
             pb.line_to(cx + d, cy + d);
             pb.line_to(cx + d, cy + d - arm);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '❐' => {
             if let Some(front) =
                 build_rounded_rect_path(cx - r * 0.78, cy - r * 0.38, r * 1.16, r * 1.06, r * 0.18)
             {
-                pixmap.stroke_path(&front, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&front, &stroke_paint, &stroke, transform, None);
             }
             let mut pb = PathBuilder::new();
             pb.move_to(cx - r * 0.34, cy - r * 0.40);
@@ -939,54 +1101,54 @@ fn draw_builtin_vector_icon(
             pb.line_to(cx + r * 0.76, cy + r * 0.30);
             pb.line_to(cx + r * 0.40, cy + r * 0.30);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '⊡' => {
             if let Some(outer) =
                 build_rounded_rect_path(cx - r * 0.82, cy - r * 0.68, r * 1.64, r * 1.36, r * 0.22)
             {
-                pixmap.stroke_path(&outer, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&outer, &stroke_paint, &stroke, transform, None);
             }
             if let Some(inner) = Rect::from_xywh(cx - r * 0.36, cy - r * 0.28, r * 0.72, r * 0.56) {
-                pixmap.fill_rect(inner, &stroke_paint, Transform::identity(), None);
+                pixmap.fill_rect(inner, &stroke_paint, transform, None);
             }
         }
         '🔍' => {
             if let Some(lens) = PathBuilder::from_circle(cx - r * 0.14, cy - r * 0.14, r * 0.54) {
-                pixmap.stroke_path(&lens, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&lens, &stroke_paint, &stroke, transform, None);
             }
             let mut pb = PathBuilder::new();
             pb.move_to(cx + r * 0.26, cy + r * 0.26);
             pb.line_to(cx + r * 0.78, cy + r * 0.78);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '⌨' => {
             if let Some(frame) =
                 build_rounded_rect_path(cx - r * 0.88, cy - r * 0.58, r * 1.76, r * 1.16, r * 0.22)
             {
-                pixmap.stroke_path(&frame, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&frame, &stroke_paint, &stroke, transform, None);
             }
             let mut pb = PathBuilder::new();
             pb.move_to(cx - r * 0.38, cy + r * 0.26);
             pb.line_to(cx + r * 0.38, cy + r * 0.26);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
             for col_i in [-0.46f32, 0.0, 0.46] {
                 if let Some(dot) =
                     PathBuilder::from_circle(cx + r * col_i, cy - r * 0.14, (sw * 0.68).max(1.1))
                 {
-                    pixmap.fill_path(&dot, &stroke_paint, FillRule::Winding, Transform::identity(), None);
+                    pixmap.fill_path(&dot, &stroke_paint, FillRule::Winding, transform, None);
                 }
             }
         }
         '✂' => {
             for dy in [-0.42f32, 0.42] {
                 if let Some(c) = PathBuilder::from_circle(cx - r * 0.52, cy + r * dy, r * 0.26) {
-                    pixmap.stroke_path(&c, &stroke_paint, &stroke, Transform::identity(), None);
+                    pixmap.stroke_path(&c, &stroke_paint, &stroke, transform, None);
                 }
             }
             let mut pb = PathBuilder::new();
@@ -995,7 +1157,7 @@ fn draw_builtin_vector_icon(
             pb.move_to(cx - r * 0.28, cy + r * 0.28);
             pb.line_to(cx + r * 0.78, cy - r * 0.52);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '🧹' => {
@@ -1008,7 +1170,7 @@ fn draw_builtin_vector_icon(
             pb.line_to(cx - r * 0.78, cy + r * 0.34);
             pb.close();
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '↗' => {
@@ -1019,14 +1181,14 @@ fn draw_builtin_vector_icon(
             pb.line_to(cx + r * 0.58, cy - r * 0.58);
             pb.line_to(cx + r * 0.58, cy + r * 0.08);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '⋯' => {
             let dr = (sw * 0.85).max(1.4);
             for dx in [-0.58f32, 0.0, 0.58] {
                 if let Some(dot) = PathBuilder::from_circle(cx + r * dx, cy, dr) {
-                    pixmap.fill_path(&dot, &stroke_paint, FillRule::Winding, Transform::identity(), None);
+                    pixmap.fill_path(&dot, &stroke_paint, FillRule::Winding, transform, None);
                 }
             }
         }
@@ -1036,7 +1198,7 @@ fn draw_builtin_vector_icon(
             pb.line_to(cx - r * 0.34, cy);
             pb.line_to(cx + r * 0.28, cy + r * 0.62);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '›' => {
@@ -1045,19 +1207,19 @@ fn draw_builtin_vector_icon(
             pb.line_to(cx + r * 0.34, cy);
             pb.line_to(cx - r * 0.28, cy + r * 0.62);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '🗂' => {
             if let Some(back) =
                 build_rounded_rect_path(cx - r * 0.72, cy - r * 0.76, r * 1.56, r * 1.12, r * 0.18)
             {
-                pixmap.stroke_path(&back, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&back, &stroke_paint, &stroke, transform, None);
             }
             if let Some(front) =
                 build_rounded_rect_path(cx - r * 0.88, cy - r * 0.34, r * 1.56, r * 1.12, r * 0.18)
             {
-                pixmap.stroke_path(&front, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&front, &stroke_paint, &stroke, transform, None);
             }
             let mut pb = PathBuilder::new();
             pb.move_to(cx - r * 0.56, cy + r * 0.08);
@@ -1065,7 +1227,7 @@ fn draw_builtin_vector_icon(
             pb.move_to(cx - r * 0.56, cy + r * 0.42);
             pb.line_to(cx + r * 0.14, cy + r * 0.42);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '🖍' => {
@@ -1079,7 +1241,7 @@ fn draw_builtin_vector_icon(
             pb.move_to(cx - r * 0.82, cy + r * 0.82);
             pb.line_to(cx + r * 0.68, cy + r * 0.82);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '💧' => {
@@ -1091,12 +1253,12 @@ fn draw_builtin_vector_icon(
             pb.quad_to(cx - r * 0.74, cy + r * 0.05, cx, cy - r * 0.88);
             pb.close();
             if let Some(p) = pb.finish() {
-                pixmap.fill_path(&p, &stroke_paint, FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(&p, &stroke_paint, FillRule::Winding, transform, None);
             }
         }
         '🔴' => {
             if let Some(c) = PathBuilder::from_circle(cx, cy, r * 0.68) {
-                pixmap.fill_path(&c, &stroke_paint, FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(&c, &stroke_paint, FillRule::Winding, transform, None);
             }
         }
         '↻' => {
@@ -1120,20 +1282,20 @@ fn draw_builtin_vector_icon(
             pb.line_to(tx, ty);
             pb.line_to(tx + r * 0.14, ty - r * 0.38);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '🖱' => {
             if let Some(body) =
                 build_rounded_rect_path(cx - r * 0.56, cy - r * 0.84, r * 1.12, r * 1.68, r * 0.56)
             {
-                pixmap.stroke_path(&body, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&body, &stroke_paint, &stroke, transform, None);
             }
             let mut pb = PathBuilder::new();
             pb.move_to(cx, cy - r * 0.52);
             pb.line_to(cx, cy - r * 0.12);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '🔤' => {
@@ -1146,7 +1308,7 @@ fn draw_builtin_vector_icon(
             pb.move_to(cx + r * 0.72, cy - r * 0.66);
             pb.line_to(cx + r * 0.72, cy + r * 0.70);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '📥' => {
@@ -1161,12 +1323,12 @@ fn draw_builtin_vector_icon(
             pb.line_to(cx + r * 0.76, cy + r * 0.74);
             pb.line_to(cx + r * 0.76, cy + r * 0.24);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '🌐' => {
             if let Some(c) = PathBuilder::from_circle(cx, cy, r * 0.80) {
-                pixmap.stroke_path(&c, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&c, &stroke_paint, &stroke, transform, None);
             }
             let mut pb = PathBuilder::new();
             pb.move_to(cx - r * 0.78, cy);
@@ -1176,7 +1338,7 @@ fn draw_builtin_vector_icon(
             pb.move_to(cx, cy - r * 0.78);
             pb.quad_to(cx - r * 0.44, cy, cx, cy + r * 0.78);
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
             }
         }
         '🎛' => {
@@ -1191,17 +1353,17 @@ fn draw_builtin_vector_icon(
                 pb.line_to(x + r * 0.18, y);
             }
             if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&path, &stroke_paint, &stroke, transform, None);
             }
         }
         '🎨' => {
             if let Some(c) = PathBuilder::from_circle(cx, cy, r * 0.80) {
-                pixmap.stroke_path(&c, &stroke_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&c, &stroke_paint, &stroke, transform, None);
             }
             let dr = (sw * 0.59).max(0.85);
             for (dx, dy) in [(-0.40f32, -0.06f32), (0.0, -0.40), (0.40, -0.06)] {
                 if let Some(dot) = PathBuilder::from_circle(cx + r * dx, cy + r * dy, dr) {
-                    pixmap.fill_path(&dot, &stroke_paint, FillRule::Winding, Transform::identity(), None);
+                    pixmap.fill_path(&dot, &stroke_paint, FillRule::Winding, transform, None);
                 }
             }
         }
@@ -2237,6 +2399,101 @@ pub fn draw_context_pill_bar(
     );
 }
 
+/// 根据扇区中心角 `mid_a`（弧度，屏幕坐标系 0=右、-π/2=上、π/2=下）计算扇区文字旋转角（度）。
+/// 自动对左半圈/下半圈执行 180° 正向翻转，确保返回角度恒落在 `[-90°, +90°]`，任何象限文字均不会上下倒置。
+pub fn sector_text_rotation_deg(mid_a: f32, direction: RadialTextDirection) -> f32 {
+    let raw_rad = match direction {
+        RadialTextDirection::Horizontal => return 0.0,
+        RadialTextDirection::Radial => mid_a,
+        RadialTextDirection::Tangent => mid_a + FRAC_PI_2,
+    };
+    let mut norm = (raw_rad + PI).rem_euclid(TAU) - PI;
+    if norm > FRAC_PI_2 {
+        norm -= PI;
+    } else if norm < -FRAC_PI_2 {
+        norm += PI;
+    }
+    norm.to_degrees()
+}
+
+/// 统一计算圆盘扇区标签的径向半径 `label_r`、字号 `font_px`、最大可用宽度 `max_w` 与旋转角 `angle_deg`
+#[allow(clippy::too_many_arguments)]
+fn compute_sector_label_geometry(
+    idx: usize,
+    slice_span: f32,
+    mid_a: f32,
+    inner_r: f32,
+    outer_r: f32,
+    narrow_thresh: f32,
+    ratio_even: f32,
+    ratio_odd: f32,
+    ratio_normal: f32,
+    lit_font_boost: f32,
+    is_lit: bool,
+    unit_scale: f32,
+    direction: RadialTextDirection,
+) -> (f32, f32, f32, f32) {
+    let angle_deg = sector_text_rotation_deg(mid_a, direction);
+    match direction {
+        RadialTextDirection::Horizontal => {
+            let label_ratio = if slice_span < narrow_thresh {
+                if idx % 2 == 0 {
+                    ratio_even
+                } else {
+                    ratio_odd
+                }
+            } else {
+                ratio_normal
+            };
+            let label_r = inner_r + (outer_r - inner_r) * label_ratio;
+            let base_font = if slice_span < narrow_thresh {
+                12.0
+            } else {
+                13.5
+            };
+            let font_px = (base_font + if is_lit { lit_font_boost } else { 0.0 }) * unit_scale;
+            let chord_w = (2.0 * label_r * (slice_span * 0.46).sin()).abs();
+            let radial_band = (outer_r - inner_r) * 0.89;
+            let max_w = chord_w.max(radial_band * 0.72).min(radial_band * 1.18);
+            (label_r, font_px, max_w, angle_deg)
+        }
+        RadialTextDirection::Radial => {
+            // 沿扇区半径发散：居中于环带可视厚度，文字最大宽度直接取环带净厚度
+            let disc_in = inner_r + 3.6 * unit_scale;
+            let label_r = (disc_in + outer_r) * 0.5;
+            let chord_w = (2.0 * label_r * (slice_span * 0.46).sin()).abs();
+            let base_font = if slice_span < 0.28 { 12.0 } else { 13.5 };
+            let raw_font = (base_font + if is_lit { lit_font_boost } else { 0.0 }) * unit_scale;
+            let font_px = raw_font.min((chord_w * 0.80).max(9.5 * unit_scale));
+            let max_w = (outer_r - disc_in - 10.0 * unit_scale).max(24.0 * unit_scale);
+            (label_r, font_px, max_w, angle_deg)
+        }
+        RadialTextDirection::Tangent => {
+            // 顺圆弧切线倾斜：文字严格垂直于半径，按当前半径处扇区弦长约束宽度以防越过分割线
+            let label_ratio = if slice_span < 0.40 {
+                if idx % 2 == 0 {
+                    0.48
+                } else {
+                    0.66
+                }
+            } else {
+                0.56
+            };
+            let label_r = inner_r + (outer_r - inner_r) * label_ratio;
+            let base_font = if slice_span < narrow_thresh {
+                12.0
+            } else {
+                13.5
+            };
+            let font_px = (base_font + if is_lit { lit_font_boost } else { 0.0 }) * unit_scale;
+            let chord_w = (2.0 * label_r * (slice_span * 0.45).sin()).abs();
+            let radial_band = (outer_r - inner_r) * 0.90;
+            let max_w = chord_w.clamp(22.0 * unit_scale, radial_band * 1.18);
+            (label_r, font_px, max_w, angle_deg)
+        }
+    }
+}
+
 /// 渲染统一现代毛玻璃情境圆环（去多边形粗线框，一体式底盘 + 悬浮胶囊高亮扇区）
 #[allow(clippy::too_many_arguments)]
 pub fn draw_context_ring(
@@ -2248,6 +2505,7 @@ pub fn draw_context_ring(
     pressed_idx: Option<usize>,
     flashing_idx: Option<usize>,
     voice_active: bool,
+    text_direction: RadialTextDirection,
     palette: &ResolvedPalette,
     font: &FontRenderer,
 ) {
@@ -2319,12 +2577,21 @@ pub fn draw_context_ring(
 
         let slice_span = (a1 - a0).abs();
         let mid_a = (a0 + a1) * 0.5;
-        let label_ratio = if slice_span < 0.36 {
-            if idx % 2 == 0 { 0.48 } else { 0.67 }
-        } else {
-            0.55
-        };
-        let label_r = inner_r + (outer_r - inner_r) * label_ratio;
+        let (label_r, font_px, max_label_w, angle_deg) = compute_sector_label_geometry(
+            idx,
+            slice_span,
+            mid_a,
+            inner_r,
+            outer_r,
+            0.36,
+            0.48,
+            0.67,
+            0.55,
+            0.9,
+            is_lit,
+            s * out_scale,
+            text_direction,
+        );
         let lx = cx + label_r * mid_a.cos();
         let ly = cy + label_r * mid_a.sin();
         let text_col = if is_lit {
@@ -2338,23 +2605,15 @@ pub fn draw_context_ring(
                 _ => palette.fg,
             }
         };
-        let base_font = if slice_span < 0.36 { 12.0 } else { 13.5 };
-        let font_px = if is_lit {
-            (base_font + 0.9) * s * out_scale
-        } else {
-            base_font * s * out_scale
-        };
-        let chord_w = (2.0 * label_r * (slice_span * 0.46).sin()).abs();
-        let radial_band = (outer_r - inner_r) * 0.88;
-        let max_label_w = chord_w.max(radial_band * 0.72).min(radial_band * 1.18);
 
-        font.draw_text_fitted(
+        font.draw_text_fitted_rotated(
             &mut pixmap.as_mut(),
             &item.label,
             lx,
             ly,
             font_px,
             max_label_w,
+            angle_deg,
             text_col,
         );
     }
@@ -2561,6 +2820,7 @@ pub fn draw_radial_menu(
     active_sector: Option<usize>,
     checked_sector: Option<usize>,
     sticky_mode: bool,
+    text_direction: RadialTextDirection,
     palette: &ResolvedPalette,
     font: &FontRenderer,
 ) {
@@ -2600,12 +2860,21 @@ pub fn draw_radial_menu(
 
         let slice_span = (a1 - a0).abs();
         let mid_a = (a0 + a1) * 0.5;
-        let label_ratio = if slice_span < 0.34 {
-            if idx % 2 == 0 { 0.49 } else { 0.66 }
-        } else {
-            0.54
-        };
-        let label_r = inner_r + (outer_r - inner_r) * label_ratio;
+        let (label_r, font_px, max_sector_w, angle_deg) = compute_sector_label_geometry(
+            idx,
+            slice_span,
+            mid_a,
+            inner_r,
+            outer_r,
+            0.34,
+            0.49,
+            0.66,
+            0.54,
+            1.1,
+            is_active,
+            scale,
+            text_direction,
+        );
         let lx = cx + label_r * mid_a.cos();
         let ly = cy + label_r * mid_a.sin();
         let text_col = if is_active {
@@ -2615,27 +2884,19 @@ pub fn draw_radial_menu(
         } else {
             palette.fg
         };
-        let base_font = if slice_span < 0.34 { 12.0 } else { 13.5 };
-        let font_px = if is_active {
-            (base_font + 1.1) * scale
-        } else {
-            base_font * scale
-        };
         let display_label = if is_checked {
             format!("✓ {}", item.label)
         } else {
             item.label.clone()
         };
-        let chord_w = (2.0 * label_r * (slice_span * 0.46).sin()).abs();
-        let radial_band = (outer_r - inner_r) * 0.90;
-        let max_sector_w = chord_w.max(radial_band * 0.72).min(radial_band * 1.18);
-        font.draw_text_fitted(
+        font.draw_text_fitted_rotated(
             &mut pixmap.as_mut(),
             &display_label,
             lx,
             ly,
             font_px,
             max_sector_w,
+            angle_deg,
             text_col,
         );
     }
@@ -5191,6 +5452,7 @@ pub struct SettingsCenterViewState {
     pub panel_alpha: f32,
     pub ball_diameter: u32,
     pub global_radial_items: Vec<RadialItemConfig>,
+    pub radial_text_direction: RadialTextDirection,
     pub last_finder_scene_idx: usize,
     pub t9_default_en: bool,
     pub t9_flick_num: bool,
@@ -5223,6 +5485,7 @@ impl Default for SettingsCenterViewState {
             panel_alpha: 0.91,
             ball_diameter: 54,
             global_radial_items: crate::config::RadialConfig::default().items,
+            radial_text_direction: RadialTextDirection::Horizontal,
             last_finder_scene_idx: 0,
             t9_default_en: false,
             t9_flick_num: true,
@@ -5402,6 +5665,9 @@ pub enum SettingsHit {
     TriggerCalm,
     TriggerPill,
     TriggerAuto,
+    RadialTextHorizontal,
+    RadialTextRadial,
+    RadialTextTangent,
     SmartContextPosBall,
     SmartContextPosCursor,
     ContextScaleOut,
@@ -5525,6 +5791,9 @@ pub struct SettingsUiLayout {
     pub trigger_calm_btn: (f64, f64, f64, f64),
     pub trigger_pill_btn: (f64, f64, f64, f64),
     pub trigger_auto_btn: (f64, f64, f64, f64),
+    pub radial_text_horiz_btn: (f64, f64, f64, f64),
+    pub radial_text_radial_btn: (f64, f64, f64, f64),
+    pub radial_text_tangent_btn: (f64, f64, f64, f64),
     pub smart_ctx_pos_ball: (f64, f64, f64, f64),
     pub smart_ctx_pos_cursor: (f64, f64, f64, f64),
     pub ctx_scale_out: (f64, f64, f64, f64),
@@ -6048,32 +6317,54 @@ impl SettingsUiLayout {
             tc_row_h,
         );
 
-        let w_sc_step = (28.0 * s).max(17.0);
-        let w_sc_pct = (50.0 * s).max(31.0);
-        let w_pos = (58.0 * s).max(35.0);
+        let w_sc_step = (28.0 * s).max(16.0);
+        let w_sc_pct = (48.0 * s).max(29.0);
+        let w_pos = (54.0 * s).max(31.0);
+        let w_dir = (46.0 * s).max(26.0);
+        let step_gap = (3.5 * s).max(2.0);
+        let item_gap = (4.0 * s).max(2.2);
+        let grp_gap = (7.5 * s).max(4.0);
         let ctx_scale_in = (tc_right - w_sc_step, tc_r2_y, w_sc_step, tc_row_h);
         let ctx_scale_reset = (
-            ctx_scale_in.0 - (3.5 * s) - w_sc_pct,
+            ctx_scale_in.0 - step_gap - w_sc_pct,
             tc_r2_y,
             w_sc_pct,
             tc_row_h,
         );
         let ctx_scale_out = (
-            ctx_scale_reset.0 - (3.5 * s) - w_sc_step,
+            ctx_scale_reset.0 - step_gap - w_sc_step,
             tc_r2_y,
             w_sc_step,
             tc_row_h,
         );
         let smart_ctx_pos_cursor = (
-            ctx_scale_out.0 - (8.0 * s).max(4.5) - w_pos,
+            ctx_scale_out.0 - grp_gap - w_pos,
             tc_r2_y,
             w_pos,
             tc_row_h,
         );
         let smart_ctx_pos_ball = (
-            smart_ctx_pos_cursor.0 - (4.5 * s).max(2.5) - w_pos,
+            smart_ctx_pos_cursor.0 - item_gap - w_pos,
             tc_r2_y,
             w_pos,
+            tc_row_h,
+        );
+        let radial_text_tangent_btn = (
+            smart_ctx_pos_ball.0 - grp_gap - w_dir,
+            tc_r2_y,
+            w_dir,
+            tc_row_h,
+        );
+        let radial_text_radial_btn = (
+            radial_text_tangent_btn.0 - item_gap - w_dir,
+            tc_r2_y,
+            w_dir,
+            tc_row_h,
+        );
+        let radial_text_horiz_btn = (
+            radial_text_radial_btn.0 - item_gap - w_dir,
+            tc_r2_y,
+            w_dir,
             tc_row_h,
         );
 
@@ -6437,6 +6728,9 @@ impl SettingsUiLayout {
             trigger_calm_btn,
             trigger_pill_btn,
             trigger_auto_btn,
+            radial_text_horiz_btn,
+            radial_text_radial_btn,
+            radial_text_tangent_btn,
             smart_ctx_pos_ball,
             smart_ctx_pos_cursor,
             ctx_scale_out,
@@ -6775,6 +7069,15 @@ impl SettingsUiLayout {
                 }
                 if point_in_rect(lx, ly, self.trigger_auto_btn) {
                     return SettingsHit::TriggerAuto;
+                }
+                if point_in_rect(lx, ly, self.radial_text_horiz_btn) {
+                    return SettingsHit::RadialTextHorizontal;
+                }
+                if point_in_rect(lx, ly, self.radial_text_radial_btn) {
+                    return SettingsHit::RadialTextRadial;
+                }
+                if point_in_rect(lx, ly, self.radial_text_tangent_btn) {
+                    return SettingsHit::RadialTextTangent;
                 }
                 if point_in_rect(lx, ly, self.smart_ctx_pos_ball) {
                     return SettingsHit::SmartContextPosBall;
@@ -8253,25 +8556,50 @@ pub fn draw_settings(
 
             let r2_cy = (layout.smart_ctx_pos_ball.1 + layout.smart_ctx_pos_ball.3 * 0.52) as f32
                 * out_scale;
-            let r2_lbl_w = ((layout.smart_ctx_pos_ball.0 - layout.ctx_top_card_rect.0 - 16.0)
-                .max(60.0) as f32)
+            let r2_lbl_w = ((layout.radial_text_horiz_btn.0 - layout.ctx_top_card_rect.0 - 14.0)
+                .max(44.0) as f32)
                 * out_scale;
-            let mode_hint = match trig_mode {
-                "pill" => "在选区旁自动显示一排快捷操作",
-                "auto" => "识别情境后自动展开圆环",
-                #[cfg(target_os = "macos")]
-                _ => "单击打开情境圆环，长按打开全局圆环",
-                #[cfg(not(target_os = "macos"))]
-                _ => "浮球图标随情境变化，点按或长按滑选展开",
-            };
             font.draw_left_text_fitted(
                 &mut pixmap.as_mut(),
-                mode_hint,
+                "扇区文字与位置",
                 lbl_left,
                 r2_cy,
                 SETTINGS_CAPTION * hs * out_scale,
                 r2_lbl_w,
                 palette.fg_secondary,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.radial_text_horiz_btn,
+                "水平",
+                SETTINGS_DETAIL * hs * out_scale,
+                view.radial_text_direction == RadialTextDirection::Horizontal,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.radial_text_radial_btn,
+                "辐射",
+                SETTINGS_DETAIL * hs * out_scale,
+                view.radial_text_direction == RadialTextDirection::Radial,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.radial_text_tangent_btn,
+                "弧向",
+                SETTINGS_DETAIL * hs * out_scale,
+                view.radial_text_direction == RadialTextDirection::Tangent,
+                palette,
+                font,
             );
             let pos_cursor = smart_cfg.position_mode.eq_ignore_ascii_case("cursor");
             draw_header_chip(
@@ -10877,6 +11205,7 @@ mod tests {
             Some(4),
             None,
             false,
+            RadialTextDirection::Horizontal,
             &palette,
             &font,
         );
@@ -11158,5 +11487,143 @@ mod tests {
         let mut grab_px = Pixmap::new(HOME_BAR_GRAB_W * 2, HOME_BAR_GRAB_H * 2).unwrap();
         draw_home_bar_grab_pill(&mut grab_px, 2.0, true, false, false, 0.68);
         assert!(grab_px.data().chunks_exact(4).any(|p| p[3] > 0));
+    }
+
+    #[test]
+    fn radial_text_direction_angles_settings_hits_and_vector_rendering() {
+        use crate::config::AppConfig;
+        use crate::context::RingSectorItem;
+
+        // 1. 全象限角度防倒置校验：任何角度下旋转角均在 [-90°, +90°] 内，左半圈/下半圈自动翻转 180°
+        for step in 0..36 {
+            let angle_rad = -PI + (step as f32 / 36.0) * TAU;
+            assert_eq!(
+                sector_text_rotation_deg(angle_rad, RadialTextDirection::Horizontal),
+                0.0
+            );
+            for dir in [RadialTextDirection::Radial, RadialTextDirection::Tangent] {
+                let deg = sector_text_rotation_deg(angle_rad, dir);
+                assert!(
+                    (-90.001..=90.001).contains(&deg),
+                    "sector text inverted at angle_rad={} dir={:?} -> deg={}",
+                    angle_rad,
+                    dir,
+                    deg
+                );
+            }
+        }
+        // 典型方位抽检：3点钟(0°)、12点钟(-90°)、9点钟(180°)、6点钟(+90°)、左上(-135°)、右下(+45°)
+        assert!((sector_text_rotation_deg(0.0, RadialTextDirection::Radial) - 0.0).abs() < 0.01);
+        assert!((sector_text_rotation_deg(PI, RadialTextDirection::Radial) - 0.0).abs() < 0.01);
+        assert!(
+            (sector_text_rotation_deg(-0.75 * PI, RadialTextDirection::Radial) - 45.0).abs() < 0.01
+        );
+        assert!(
+            (sector_text_rotation_deg(-FRAC_PI_2, RadialTextDirection::Tangent) - 0.0).abs() < 0.01
+        );
+        assert!(
+            (sector_text_rotation_deg(FRAC_PI_2, RadialTextDirection::Tangent) - 0.0).abs() < 0.01
+        );
+        assert!(
+            (sector_text_rotation_deg(0.25 * PI, RadialTextDirection::Tangent) - (-45.0)).abs()
+                < 0.01
+        );
+
+        // 2. 设置中心「◎ 圆环与情境」顶栏三档按钮无重叠且精准命中（覆盖最小紧凑窗与全尺寸窗）
+        let cfg = AppConfig::default();
+        let upd = UpdateStatus::default();
+        for (w, h) in [(464, 352), (800, 600), (1696, 1200)] {
+            let view = SettingsCenterViewState {
+                nav: SettingsNavTarget::GlobalRing,
+                radial_text_direction: RadialTextDirection::Radial,
+                ..SettingsCenterViewState::default()
+            };
+            let l = SettingsUiLayout::compute(w, h, &cfg.smart_context, &view);
+            assert!(l.radial_text_horiz_btn.0 > l.ctx_top_card_rect.0 + 36.0);
+            assert!(l.radial_text_horiz_btn.0 + l.radial_text_horiz_btn.2 < l.radial_text_radial_btn.0);
+            assert!(l.radial_text_radial_btn.0 + l.radial_text_radial_btn.2 < l.radial_text_tangent_btn.0);
+            assert!(l.radial_text_tangent_btn.0 + l.radial_text_tangent_btn.2 < l.smart_ctx_pos_ball.0);
+
+            for (rect, expected) in [
+                (l.radial_text_horiz_btn, SettingsHit::RadialTextHorizontal),
+                (l.radial_text_radial_btn, SettingsHit::RadialTextRadial),
+                (l.radial_text_tangent_btn, SettingsHit::RadialTextTangent),
+            ] {
+                assert_eq!(
+                    l.hit_test(
+                        rect.0 + rect.2 * 0.5,
+                        rect.1 + rect.3 * 0.5,
+                        &view,
+                        true,
+                        &upd
+                    ),
+                    expected
+                );
+            }
+        }
+
+        // 3. 三档方向在智能情境圆环与全局快捷圆环上纯矢量渲染成功且旋转结果与水平态存在显著像素差异
+        let palette = cfg.resolve_palette();
+        let font = FontRenderer::load_system_cjk();
+        let model = ContextRingModel {
+            center_icon: '📄',
+            tag: "文件".into(),
+            tint: ContextThemeTint::Content,
+            items: vec![
+                RingSectorItem::new("👁 预览", "key:SPACE", CapsuleActionStyle::Primary),
+                RingSectorItem::new("📋 复制", "copy", CapsuleActionStyle::Normal),
+                RingSectorItem::new("✎ 改名", "key:ENTER", CapsuleActionStyle::Normal),
+                RingSectorItem::new("🗑 删除", "ctx:finder_delete", CapsuleActionStyle::Danger),
+                RingSectorItem::new("🪟 窗口", "ctx:flip_window", CapsuleActionStyle::Subtle),
+                RingSectorItem::new("⚙ 设置", "settings", CapsuleActionStyle::Normal),
+            ],
+            anchor_click: None,
+        };
+        let ctx_layout =
+            ContextRingLayout::compute(&model, 1.0, 1696, 1200, (800, 560, 54), "ball");
+        let rad_layout =
+            RadialLayout::compute(827.0, 587.0, 1696, 1200, 36.0, 136.0, cfg.radial.items.len());
+
+        let render_pair = |dir: RadialTextDirection| -> (Vec<u8>, Vec<u8>) {
+            let mut cpx =
+                Pixmap::new(ctx_layout.radial.surf_w * 2, ctx_layout.radial.surf_h * 2).unwrap();
+            draw_context_ring(
+                &mut cpx,
+                2.0,
+                &ctx_layout,
+                &model,
+                Some(1),
+                None,
+                None,
+                false,
+                dir,
+                &palette,
+                &font,
+            );
+            let mut rpx = Pixmap::new(rad_layout.surf_w * 2, rad_layout.surf_h * 2).unwrap();
+            draw_radial_menu(
+                &mut rpx,
+                2.0,
+                &rad_layout,
+                &cfg.radial.items,
+                Some(0),
+                Some(2),
+                true,
+                dir,
+                &palette,
+                &font,
+            );
+            (cpx.take(), rpx.take())
+        };
+
+        let (ctx_h, rad_h) = render_pair(RadialTextDirection::Horizontal);
+        let (ctx_r, rad_r) = render_pair(RadialTextDirection::Radial);
+        let (ctx_t, rad_t) = render_pair(RadialTextDirection::Tangent);
+        assert_ne!(ctx_h, ctx_r);
+        assert_ne!(ctx_h, ctx_t);
+        assert_ne!(ctx_r, ctx_t);
+        assert_ne!(rad_h, rad_r);
+        assert_ne!(rad_h, rad_t);
+        assert_ne!(rad_r, rad_t);
     }
 }
