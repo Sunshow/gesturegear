@@ -1,7 +1,8 @@
 use super::*;
 use crate::macos::{
     GgMacRawEvent, PlatformConn, PlatformQh, GG_DIRECT_TOUCH, GG_EV_KEYBOARD_BOUNDS,
-    GG_EV_MOUSE_DOWN, GG_EV_MOUSE_DRAGGED, GG_EV_MOUSE_UP, GG_EV_TOUCH_CANCEL,
+    GG_EV_MOUSE_DOWN, GG_EV_MOUSE_DRAGGED, GG_EV_MOUSE_UP, GG_EV_SCREEN_CHANGED,
+    GG_EV_TOUCH_CANCEL,
 };
 
 fn fixture() -> AppState {
@@ -36,6 +37,41 @@ fn finger(w: &LayerWindow, x: f64, y: f64) -> GgMacRawEvent {
         flags: GG_DIRECT_TOUCH | 1,
         ..Default::default()
     }
+}
+
+#[test]
+fn screen_change_forces_ball_frame_refresh_when_logical_position_is_unchanged() {
+    let mut app = fixture();
+    let qh = PlatformQh::new();
+    let original = app
+        .ball_win
+        .as_ref()
+        .map(|w| (w.pos.active_x, w.pos.active_y, w.pos.target_x, w.pos.target_y))
+        .unwrap();
+
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_SCREEN_CHANGED,
+            width: 1920,
+            height: 1200,
+            scale: 2,
+            ..Default::default()
+        },
+    );
+
+    let ball = app.ball_win.as_ref().unwrap();
+    assert_eq!(
+        (ball.pos.active_x, ball.pos.active_y, ball.pos.target_x, ball.pos.target_y),
+        original
+    );
+    assert!(
+        ball.force_position_sync,
+        "a screen rotation must force setFrame even when the logical ball position stays the same"
+    );
+
+    app.commit_mac_panel_positions(&qh);
+    assert!(!app.ball_win.as_ref().unwrap().force_position_sync);
 }
 
 #[test]

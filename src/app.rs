@@ -499,6 +499,10 @@ pub struct LayerWindow {
     pub configured: bool,
     pub configure_inflight: bool,
     pub needs_redraw: bool,
+    /// macOS keeps an NSPanel's Cocoa-space frame when the screen coordinate
+    /// system changes (for example after rotating a display). Force the next
+    /// commit to call setFrame even when the logical top-left is unchanged.
+    pub force_position_sync: bool,
     pixmap: Option<Pixmap>,
 }
 
@@ -540,6 +544,7 @@ impl LayerWindow {
             configured: true,
             configure_inflight: false,
             needs_redraw: true,
+            force_position_sync: false,
             pixmap: None,
         }
     }
@@ -591,11 +596,12 @@ impl LayerWindow {
 
     // The requested position stays available for layout persistence and restoration.
     fn commit_display_position(&mut self, x: i32, y: i32) {
-        if self.pos.active_x == x && self.pos.active_y == y {
+        if !self.force_position_sync && self.pos.active_x == x && self.pos.active_y == y {
             return;
         }
         self.pos.active_x = x;
         self.pos.active_y = y;
+        self.force_position_sync = false;
         if !self.handle.is_null() {
             unsafe {
                 crate::macos::gg_macos_window_set_rect(
@@ -607,6 +613,10 @@ impl LayerWindow {
                 );
             }
         }
+    }
+
+    fn mark_position_sync_required(&mut self) {
+        self.force_position_sync = true;
     }
 
     pub fn render_with<F>(
@@ -10206,6 +10216,51 @@ impl AppState {
         (x, top)
     }
 
+    /// Re-apply every visible NSPanel frame after the macOS screen coordinate
+    /// system changes. AppKit preserves Cocoa-space origins across a display
+    /// rotation, while our positions are stored in top-left screen coordinates,
+    /// so an unchanged logical position still needs a fresh setFrame call.
+    fn mark_macos_windows_for_reposition(&mut self) {
+        let mark = |window: &mut LayerWindow| window.mark_position_sync_required();
+        if let Some(window) = &mut self.ball_win {
+            mark(window);
+        }
+        if let Some(window) = &mut self.radial_state {
+            mark(&mut window.window);
+        }
+        if let Some(window) = &mut self.trackpad_state {
+            mark(&mut window.window);
+        }
+        if let Some(window) = &mut self.keyboard_state {
+            mark(&mut window.window);
+        }
+        if let Some(window) = &mut self.nine_grid_state {
+            mark(&mut window.window);
+        }
+        if let Some(window) = &mut self.agent_state {
+            mark(&mut window.window);
+        }
+        if let Some(window) = &mut self.settings_state {
+            mark(&mut window.window);
+        }
+        if let Some(window) = &mut self.context_bar_state {
+            mark(&mut window.window);
+        }
+        if let Some(handles) = &mut self.selection_handles_state {
+            mark(&mut handles.start_win);
+            mark(&mut handles.end_win);
+        }
+        for slot in &mut self.home_bar_grabs {
+            mark(&mut slot.window);
+        }
+        if let Some(window) = &mut self.home_bar_state {
+            mark(&mut window.window);
+        }
+        for window in &mut self.mac_deferred_destroy_windows {
+            mark(window);
+        }
+    }
+
     fn commit_mac_panel_positions(&mut self, qh: &QueueHandle<Self>) {
         if !self.has_active_pointer_gesture() {
             self.mac_keyboard = self.mac_pending_keyboard;
@@ -10217,7 +10272,7 @@ impl AppState {
         let Some(bw) = &self.ball_win else { return };
         let (x, y) = (bw.pos.target_x, bw.pos.target_y);
         let (left, top) = self.mac_ball_position(x, y);
-        if (left, top) == (bw.pos.active_x, bw.pos.active_y) {
+        if (left, top) == (bw.pos.active_x, bw.pos.active_y) && !bw.force_position_sync {
             return;
         }
         if let Some(bw) = &mut self.ball_win {
@@ -10653,6 +10708,7 @@ impl AppState {
                 self.output_phys_w = sw * (sc as u32);
                 self.output_phys_h = sh * (sc as u32);
                 self.refresh_theme_palette();
+                self.mark_macos_windows_for_reposition();
 
                 if let Some(bw) = &self.ball_win {
                     let (bx, by) = self.clamp_ball_pos(bw.pos.target_x, bw.pos.target_y);
@@ -12707,6 +12763,7 @@ mod tests {
                 configured: true,
                 configure_inflight: false,
                 needs_redraw: false,
+                force_position_sync: false,
                 pixmap: None,
             }
         }

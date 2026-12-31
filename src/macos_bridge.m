@@ -1293,6 +1293,7 @@ void gg_macos_init(void) {
                         ev.height = sh;
                         ev.scale = sc;
                         gg_rust_push_macos_event(ev);
+                        gg_post_wakeup_event();
                     }];
 
         static id s_appearance_observer = nil;
