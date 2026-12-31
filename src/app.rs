@@ -52,7 +52,7 @@ use crate::action::{
 use crate::agent_pad::{AgentHit, AgentPadLayout, ScrollStripMode, AGENT_MIN_SCALE};
 use crate::config::{
     AppConfig, ContextActionItemConfig, CustomAppSceneConfig, PanelPlacement, PersistentState,
-    RadialItemConfig, ResolvedPalette, SavedLayoutGeometry,
+    RadialItemConfig, RadialTextDirection, ResolvedPalette, SavedLayoutGeometry,
 };
 use crate::config_ui::{
     apply_config_hit, ConfigHit, ConfigUiLayout, ConfigUiState, TextOp, ZoneSel, SAVED_FLASH,
@@ -2035,6 +2035,7 @@ impl AppState {
                 let pressed_idx = cb.pressed_idx;
                 let flashing_idx = cb.flash.map(|(idx, _)| idx);
                 let voice_active = self.voice_tap_recording || cb.voice_touch_id.is_some();
+                let text_dir = self.config.radial.normalized_text_direction();
                 let palette = self.palette;
                 let font = &self.font;
                 cb.window.render_with(&shm, qh, scale, |pixmap, s| match &layout {
@@ -2048,6 +2049,7 @@ impl AppState {
                             pressed_idx,
                             flashing_idx,
                             voice_active,
+                            text_dir,
                             &palette,
                             font,
                         );
@@ -2077,11 +2079,13 @@ impl AppState {
                 let active = rs.active_sector;
                 let checked = rs.checked_sector;
                 let sticky = rs.sticky;
+                let text_dir = self.config.radial.normalized_text_direction();
                 let palette = self.palette;
                 let font = &self.font;
                 rs.window.render_with(&shm, qh, scale, |pixmap, s| {
                     draw_radial_menu(
-                        pixmap, s, &layout, &items, active, checked, sticky, &palette, font,
+                        pixmap, s, &layout, &items, active, checked, sticky, text_dir, &palette,
+                        font,
                     );
                 });
             }
@@ -5200,6 +5204,7 @@ impl AppState {
         let panel_alpha = self.config.theme.panel_alpha;
         let ball_diameter = self.config.ball_diameter;
         let global_radial = self.config.radial.items.clone();
+        let radial_text_dir = self.config.radial.normalized_text_direction();
         let t9_en = matches!(
             self.config
                 .nine_grid
@@ -5223,6 +5228,7 @@ impl AppState {
             st.view.panel_alpha = panel_alpha;
             st.view.ball_diameter = ball_diameter;
             st.view.global_radial_items = global_radial;
+            st.view.radial_text_direction = radial_text_dir;
             st.view.t9_default_en = t9_en;
             st.view.t9_flick_num = t9_flick;
             st.view.tp_sensitivity = tp_sens;
@@ -5858,6 +5864,7 @@ impl AppState {
             panel_alpha: self.config.theme.panel_alpha,
             ball_diameter: self.config.ball_diameter,
             global_radial_items: self.config.radial.items.clone(),
+            radial_text_direction: self.config.radial.normalized_text_direction(),
             t9_default_en: t9_en,
             t9_flick_num: self.config.nine_grid.flick_up_number,
             tp_sensitivity: self.config.trackpad.sensitivity,
@@ -6502,6 +6509,25 @@ impl AppState {
                         self.context_engine.manual_collapsed = false;
                         config_changed = true;
                         context_changed = true;
+                    }
+                }
+                SettingsHit::RadialTextHorizontal
+                | SettingsHit::RadialTextRadial
+                | SettingsHit::RadialTextTangent => {
+                    let desired = match hit {
+                        SettingsHit::RadialTextRadial => RadialTextDirection::Radial,
+                        SettingsHit::RadialTextTangent => RadialTextDirection::Tangent,
+                        _ => RadialTextDirection::Horizontal,
+                    };
+                    if self.config.radial.normalized_text_direction() != desired {
+                        self.config.radial.text_direction = desired.as_config_str().into();
+                        if let Some(cb) = &mut self.context_bar_state {
+                            cb.window.needs_redraw = true;
+                        }
+                        if let Some(rs) = &mut self.radial_state {
+                            rs.window.needs_redraw = true;
+                        }
+                        config_changed = true;
                     }
                 }
                 SettingsHit::T9LangZh => {
