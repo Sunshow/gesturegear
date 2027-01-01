@@ -901,6 +901,8 @@ impl TrackpadState {
 #[derive(Debug, Clone)]
 struct KeyboardTouchPoint {
     hit: KeyboardHit,
+    /// 按下时已解析的输出键码。fn 或系统偏好在抬手前可能改变。
+    output_key: Option<u32>,
     start_lx: f64,
     start_ly: f64,
     start_global_x: f64,
@@ -937,6 +939,16 @@ struct KeyboardState {
     /// 是否为 Agent 配置界面唤起的临时文本输入键盘（按键只改写配置，不注入到外部焦点窗口）
     aux_config_input: bool,
     last_resize_tap_at: Option<Instant>,
+}
+
+impl KeyboardState {
+    fn last_release(&self, point: &KeyboardTouchPoint) -> Option<(crate::input::VkModifiers, u32)> {
+        let code = point.output_key?;
+        if self.touches.values().any(|t| t.output_key == Some(code)) {
+            return None;
+        }
+        Some((self.modifiers.held_modifiers(), code))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -4213,7 +4225,7 @@ impl AppState {
             self.keyboard_state = Some(KeyboardState {
                 window: win,
                 layout,
-                modifiers: ModifierBank::default(),
+                modifiers: ModifierBank::with_system_settings(),
                 touches: HashMap::new(),
                 header_grab: None,
                 resize_grab: None,
@@ -5881,7 +5893,7 @@ impl AppState {
         self.keyboard_state = Some(KeyboardState {
             window: win,
             layout,
-            modifiers: ModifierBank::default(),
+            modifiers: ModifierBank::with_system_settings(),
             touches: HashMap::new(),
             header_grab: None,
             resize_grab: None,
@@ -8781,6 +8793,8 @@ impl AppState {
             return;
         }
 
+        #[cfg(target_os = "macos")]
+        let secure_input = self.is_external_secure_input();
         if let Some(kb) = &mut self.keyboard_state {
             let mut hit = kb.layout.hit_test(lx, ly);
             if (hit == KeyboardHit::HeaderDrag && kb.header_grab.is_some())
@@ -8860,6 +8874,8 @@ impl AppState {
                                     kb.modifiers.consume_after_normal_key();
                                 }
                                 KeyKind::Action => {
+                                    #[cfg(target_os = "macos")]
+                                    let spec = kb.modifiers.resolved_key(spec);
                                     let op = match spec.keycode {
                                         KEY_BACKSPACE => Some(TextOp::Backspace),
                                         KEY_ENTER => Some(TextOp::Finish),
@@ -8890,10 +8906,16 @@ impl AppState {
                                 | KeyKind::Dual
                                 | KeyKind::Function
                                 | KeyKind::Action => {
-                                    press_key =
-                                        Some((kb.modifiers.effective_modifiers(), spec.keycode));
+                                    let (mods, spec) = kb.modifiers.key_press(spec);
+                                    press_key = Some((mods, spec.keycode));
+                                    #[cfg(target_os = "macos")]
+                                    if secure_input
+                                        && spec.keycode == crate::input::mac_keys::KEY_DICTATE
+                                    {
+                                        press_key = None;
+                                    }
                                     kb.modifiers.consume_after_normal_key();
-                                    if spec.repeatable {
+                                    if spec.repeatable && press_key.is_some() {
                                         kb.repeat_state = Some(KeyRepeatState {
                                             touch_id: id,
                                             keycode: spec.keycode,
@@ -8921,6 +8943,7 @@ impl AppState {
                 id,
                 KeyboardTouchPoint {
                     hit,
+                    output_key: press_key.map(|(_, code)| code),
                     start_lx: lx,
                     start_ly: ly,
                     start_global_x: gx,
@@ -9210,22 +9233,7 @@ impl AppState {
                             | KeyKind::Function
                             | KeyKind::Action => {
                                 if !route_to_config_text {
-                                    let still_held = kb.touches.values().any(|other| {
-                                        if let KeyboardHit::Key(oi) = other.hit {
-                                            KEYS_87
-                                                .get(oi)
-                                                .map(|os| os.keycode == spec.keycode)
-                                                .unwrap_or(false)
-                                        } else {
-                                            false
-                                        }
-                                    });
-                                    if !still_held {
-                                        release_key = Some((
-                                            kb.modifiers.held_modifiers(),
-                                            spec.keycode,
-                                        ));
-                                    }
+                                    release_key = kb.last_release(&pt);
                                 }
                             }
                         }
@@ -11352,22 +11360,7 @@ impl AppState {
                                         | KeyKind::Function
                                         | KeyKind::Action => {
                                             if !route_to_config_text {
-                                                let still_held = kb.touches.values().any(|other| {
-                                                    if let KeyboardHit::Key(oi) = other.hit {
-                                                        KEYS_87
-                                                            .get(oi)
-                                                            .map(|os| os.keycode == spec.keycode)
-                                                            .unwrap_or(false)
-                                                    } else {
-                                                        false
-                                                    }
-                                                });
-                                                if !still_held {
-                                                    release_key = Some((
-                                                        kb.modifiers.held_modifiers(),
-                                                        spec.keycode,
-                                                    ));
-                                                }
+                                                release_key = kb.last_release(&pt);
                                             }
                                         }
                                     }
@@ -12140,10 +12133,10 @@ impl AppState {
             GG_DIRECT_TOUCH, GG_EDGE_ROLE_BOTTOM_HORIZ, GG_EDGE_ROLE_BOTTOM_UP,
             GG_EDGE_ROLE_FS_WAKE_HINT, GG_EV_CONTEXT_CHANGED, GG_EV_EDGE_GESTURE_BEGIN,
             GG_EV_EDGE_GESTURE_CANCEL, GG_EV_EDGE_GESTURE_END, GG_EV_EDGE_GESTURE_HOLD,
-            GG_EV_EDGE_GESTURE_UPDATE, GG_EV_EXTERNAL_MOUSE_DOWN, GG_EV_KEYBOARD_BOUNDS,
-            GG_EV_KEY_CAPTURED, GG_EV_MOUSE_DOWN, GG_EV_MOUSE_DRAGGED, GG_EV_MOUSE_MOVED,
-            GG_EV_MOUSE_UP, GG_EV_RIGHT_MOUSE_DOWN, GG_EV_SCREEN_CHANGED, GG_EV_SCROLL_WHEEL,
-            GG_EV_TOUCH_CANCEL, GG_EV_TOUCH_SELECT_FINISHED, GG_EV_TRAY_CHECK_UPDATE,
+            GG_EV_EDGE_GESTURE_UPDATE, GG_EV_EXTERNAL_MOUSE_DOWN, GG_EV_FUNCTION_KEYS_CHANGED,
+            GG_EV_KEYBOARD_BOUNDS, GG_EV_KEY_CAPTURED, GG_EV_MOUSE_DOWN, GG_EV_MOUSE_DRAGGED,
+            GG_EV_MOUSE_MOVED, GG_EV_MOUSE_UP, GG_EV_RIGHT_MOUSE_DOWN, GG_EV_SCREEN_CHANGED,
+            GG_EV_SCROLL_WHEEL, GG_EV_TOUCH_CANCEL, GG_EV_TOUCH_SELECT_FINISHED, GG_EV_TRAY_CHECK_UPDATE,
             GG_EV_TRAY_MISSION_CONTROL, GG_EV_TRAY_OPEN_AGENT_CONFIG,
             GG_EV_TRAY_OPEN_CONTEXT_CONFIG, GG_EV_TRAY_OPEN_EDGE_SETTINGS,
             GG_EV_TRAY_OPEN_SETTINGS, GG_EV_TRAY_RESET_POS, GG_EV_TRAY_TOGGLE_HIDE_BALL,
@@ -12184,6 +12177,12 @@ impl AppState {
             self.advance_ball_long_press(Instant::now(), qh);
         }
         match ev.kind {
+            GG_EV_FUNCTION_KEYS_CHANGED => {
+                if let Some(kb) = &mut self.keyboard_state {
+                    kb.modifiers.standard_function_keys = ev.flags & 1 != 0;
+                    kb.window.needs_redraw = true;
+                }
+            }
             GG_EV_KEYBOARD_BOUNDS => {
                 self.mac_pending_keyboard = MacKeyboardBounds {
                     x: ev.global_x as i32,

@@ -1,6 +1,7 @@
 // Exercise the real AppKit queue on the main thread, without posting mouse
 // events, displaying a window, or granting the test Accessibility permissions.
 #import "../src/macos_bridge.m"
+#import <IOKit/hidsystem/ev_keymap.h>
 
 #define MAX_RECORDED_EVENTS 64
 static GgMacRawEvent g_recorded[MAX_RECORDED_EVENTS];
@@ -150,6 +151,22 @@ int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+
+        // Verify the AppKit → CoreGraphics media event without posting it to the system.
+        for (int i = 0; i < 3; ++i) {
+            CGEventRef event = gg_media_key_event(NX_KEYTYPE_BRIGHTNESS_DOWN, i != 2, i == 1,
+                                                  NX_SHIFTMASK | NX_SECONDARYFNMASK);
+            NSEvent *roundtrip = event ? [NSEvent eventWithCGEvent:event] : nil;
+            NSInteger state = i == 2 ? 0x0b00 : (i == 1 ? 0x0a01 : 0x0a00);
+            if (roundtrip.type != NSEventTypeSystemDefined ||
+                roundtrip.subtype != NX_SUBTYPE_AUX_CONTROL_BUTTONS ||
+                roundtrip.data1 != ((NX_KEYTYPE_BRIGHTNESS_DOWN << 16) | state) ||
+                (roundtrip.modifierFlags & (NX_SHIFTMASK | NX_SECONDARYFNMASK)) != NX_SHIFTMASK) {
+                fprintf(stderr, "Incorrect media key state %ld (data1=%lx)\n",
+                        (long)state, (long)roundtrip.data1);
+                return 1;
+            }
+        }
 
         // 1. Verify Carbon SecureEventInput linkage and C-level pasteboard firewall under secure input.
         (void)gg_macos_is_secure_event_input_enabled();

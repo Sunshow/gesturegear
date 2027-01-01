@@ -115,6 +115,26 @@ pub const KEY_RIGHTMETA: u32 = 126;
 pub const KEY_COMPOSE: u32 = 127;
 pub const KEY_FN: u32 = 0x1d0;
 
+/// Mac 键盘系统功能层也沿用 evdev 键码，便于复用按下、连发和释放逻辑。
+#[cfg(target_os = "macos")]
+pub mod mac_keys {
+    pub const KEY_MUTE: u32 = 113;
+    pub const KEY_VOLUMEDOWN: u32 = 114;
+    pub const KEY_VOLUMEUP: u32 = 115;
+    pub const KEY_SCALE: u32 = 120; // Exposé / Mission Control
+    pub const KEY_NEXTSONG: u32 = 163;
+    pub const KEY_PLAYPAUSE: u32 = 164;
+    pub const KEY_PREVIOUSSONG: u32 = 165;
+    pub const KEY_SEARCH: u32 = 217;
+    pub const KEY_BRIGHTNESSDOWN: u32 = 224;
+    pub const KEY_BRIGHTNESSUP: u32 = 225;
+    pub const KEY_DICTATE: u32 = 0x24a;
+    pub const KEY_DO_NOT_DISTURB: u32 = 0x24f;
+}
+
+#[cfg(target_os = "macos")]
+use mac_keys::*;
+
 // XKB / 内部统一修饰键掩码
 pub const MOD_SHIFT: u32 = 1 << 0;
 pub const MOD_CAPS: u32 = 1 << 1;
@@ -1294,9 +1314,30 @@ pub fn evdev_to_macos_keycode(keycode: u32) -> Option<u16> {
         KEY_RIGHT => 0x7C,
         KEY_DOWN => 0x7D,
         KEY_UP => 0x7E,
+        // Apple 键盘系统功能层 F3–F6。与普通 F 键不同，使用独立的虚拟键码。
+        KEY_SCALE => 0xA0,
+        KEY_SEARCH => 0xB1,
+        KEY_DICTATE => 0xB0,
+        KEY_DO_NOT_DISTURB => 0xB2,
         _ => return None,
     };
     Some(cg)
+}
+
+/// IOKit/hidsystem/ev_keymap.h 的 NX_KEYTYPE_*，这些按键没有普通 CGKeyCode。
+#[cfg(target_os = "macos")]
+fn macos_media_key(keycode: u32) -> Option<u16> {
+    Some(match keycode {
+        KEY_BRIGHTNESSDOWN => 3,
+        KEY_BRIGHTNESSUP => 2,
+        KEY_PREVIOUSSONG => 18,
+        KEY_PLAYPAUSE => 16,
+        KEY_NEXTSONG => 17,
+        KEY_MUTE => 7,
+        KEY_VOLUMEDOWN => 1,
+        KEY_VOLUMEUP => 0,
+        _ => return None,
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -1327,6 +1368,8 @@ pub struct VirtualInputEngine {
     last_click: Option<(Instant, u32, f64, f64, i64)>,
     #[cfg(test)]
     pub(crate) key_events: Vec<(u16, bool, u64)>,
+    #[cfg(test)]
+    pub(crate) media_events: Vec<(u16, bool, bool, u64)>,
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) mouse_events: Vec<(u32, bool, (f64, f64), i64, u64)>,
@@ -1366,6 +1409,8 @@ impl VirtualInputEngine {
             last_click: None,
             #[cfg(test)]
             key_events: Vec::new(),
+            #[cfg(test)]
+            media_events: Vec::new(),
             #[cfg(test)]
             mouse_events: Vec::new(),
             #[cfg(test)]
@@ -1490,11 +1535,23 @@ impl VirtualInputEngine {
     }
 
     fn emit_key(&mut self, keycode: u32, down: bool, is_repeat: bool) {
+        let mut flags = self.compute_cg_flags();
+        if let Some(media) = macos_media_key(keycode) {
+            #[cfg(test)]
+            self.media_events.push((media, down, is_repeat, flags));
+            #[cfg(not(test))]
+            unsafe {
+                crate::macos::gg_macos_media_key_event(media, down, is_repeat, flags);
+            }
+            return;
+        }
         let Some(cg_kc) = evdev_to_macos_keycode(keycode) else {
             return;
         };
         let is_mod = macos_modifier_flags(keycode) != 0;
-        let flags = self.compute_cg_flags();
+        if matches!(keycode, KEY_SCALE | KEY_SEARCH | KEY_DICTATE | KEY_DO_NOT_DISTURB) {
+            flags |= CG_FLAG_SECONDARY_FN;
+        }
         // 单元测试在系统注入边界记录事件，避免按键发送到开发者的前台应用。
         #[cfg(test)]
         self.key_events.push((cg_kc, down, flags));
