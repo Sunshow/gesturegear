@@ -46,8 +46,9 @@ type RenderShm = wl_shm::WlShm;
 type RenderShm = ();
 
 use crate::action::{
-    commit_t9_text, evdev_to_voice_key_spec, execute_action, format_voice_key_short,
-    press_voice_key, release_voice_key, tap_voice_key,
+    commit_t9_text_with_policy, evdev_to_voice_key_spec, execute_action_with_policy,
+    format_voice_key_short, is_action_blocked_in_secure_input, press_voice_key, release_voice_key,
+    tap_voice_key,
 };
 use crate::agent_pad::{AgentHit, AgentPadLayout, ScrollStripMode, AGENT_MIN_SCALE};
 use crate::config::{
@@ -1069,6 +1070,8 @@ pub struct AppState {
     home_bar_state: Option<HomeBarState>,
     pub voice_tap_recording: bool,
     pub capturing_voice_key: bool,
+    pub secure_input_active: bool,
+    pub secure_auto_switched_from_nine_grid: bool,
     pending_context_refresh_at: Option<Instant>,
     ax_busy_consecutive_timeouts: u8,
     context_ui_dirty: bool,
@@ -1190,6 +1193,8 @@ impl AppState {
             home_bar_state: None,
             voice_tap_recording: false,
             capturing_voice_key: false,
+            secure_input_active: false,
+            secure_auto_switched_from_nine_grid: false,
             pending_context_refresh_at: None,
             ax_busy_consecutive_timeouts: 0,
             context_ui_dirty: false,
@@ -1404,6 +1409,57 @@ impl AppState {
             .as_ref()
             .and_then(|st| st.view.editing.as_ref())
             .is_some()
+    }
+
+    pub fn is_internal_text_editing(&self) -> bool {
+        self.is_settings_editing() || self.is_agent_config_editing()
+    }
+
+    /// 当前是否处于外部应用的密码框 / SecureEventInput 安全输入态（排除 GestureGear 内部设置与 Agent 配置输入框编辑）
+    pub fn is_external_secure_input(&self) -> bool {
+        if self.is_internal_text_editing() {
+            return false;
+        }
+        if self.context_engine.last_snapshot.is_secure_input {
+            return true;
+        }
+        #[cfg(all(target_os = "macos", not(test)))]
+        if unsafe { crate::macos::gg_macos_is_secure_event_input_enabled() } {
+            return true;
+        }
+        false
+    }
+
+    fn run_external_action(&mut self, action_spec: &str, conn: &Connection) {
+        let secure = self.is_external_secure_input();
+        let voice_key = self.config.agent.voice_key.clone();
+        execute_action_with_policy(
+            action_spec,
+            &mut self.input_engine,
+            conn,
+            &voice_key,
+            secure,
+        );
+    }
+
+    fn abort_active_voice_recording(&mut self, conn: Option<&Connection>) {
+        if self.voice_tap_recording {
+            #[cfg(target_os = "macos")]
+            let mac_conn = crate::macos::PlatformConn;
+            #[cfg(target_os = "macos")]
+            let eff_conn = conn.or(Some(&mac_conn));
+            #[cfg(not(target_os = "macos"))]
+            let eff_conn = conn;
+            self.cancel_voice_tap_recording_if_active(eff_conn);
+        }
+        self.release_trackpad_voice(conn);
+        self.release_agent_voice(conn);
+        if let Some(cb) = &mut self.context_bar_state {
+            if cb.voice_touch_id.take().is_some() {
+                cb.window.needs_redraw = true;
+            }
+        }
+        release_voice_key(&mut self.input_engine, conn);
     }
 
     pub fn is_panel_open(&self, mode: ModeId) -> bool {
@@ -1830,8 +1886,7 @@ impl AppState {
             }
         }
         if let Some(act) = fire_agent_action {
-            let voice_key = self.config.agent.voice_key.clone();
-            execute_action(&act, &mut self.input_engine, conn, &voice_key);
+            self.run_external_action(&act, conn);
         }
 
         // 4b. 检查九宫格长按滑选气泡弹出、退格连发与英文连按超时上屏
@@ -2614,8 +2669,7 @@ impl AppState {
             self.execute_context_action(act, conn, qh);
             return;
         }
-        let voice_key = self.config.agent.voice_key.clone();
-        execute_action(act, &mut self.input_engine, conn, &voice_key);
+        self.run_external_action(act, conn);
     }
 
     fn close_radial_menu(&mut self) {
@@ -3379,6 +3433,7 @@ impl AppState {
 
     /// 收起当前所有打开的面板回到悬浮球态（保留 persist.last_layout 以便再次单击悬浮球一键恢复整套平铺布局）
     pub fn collapse_all_panels(&mut self) {
+        self.secure_auto_switched_from_nine_grid = false;
         self.release_trackpad_voice(None);
         let had_mouse = self.trackpad_state.take().is_some();
         let had_kb = self.keyboard_state.take().is_some();
@@ -3434,12 +3489,17 @@ impl AppState {
         requested_panels: &[ModeId],
         qh: &QueueHandle<Self>,
     ) {
-        self.apply_layout_inner(layout_key, requested_panels, false, qh);
+        self.apply_layout_inner(layout_key, requested_panels, false, false, qh);
     }
 
     /// 开关或切换输入台时，复用仍在屏幕上的触控板。显式选择布局、重排仍走 apply_layout。
     fn apply_panel_change(&mut self, panels: &[ModeId], qh: &QueueHandle<Self>) {
-        self.apply_layout_inner("", panels, true, qh);
+        self.apply_layout_inner("", panels, true, false, qh);
+    }
+
+    /// 密码框 / SecureEventInput 临时自动切换（不覆盖用户持久化的 `last_layout` / `last_panels` / `last_input_deck_mode`）
+    fn apply_ephemeral_secure_panel_switch(&mut self, panels: &[ModeId], qh: &QueueHandle<Self>) {
+        self.apply_layout_inner("", panels, true, true, qh);
     }
 
     fn apply_layout_inner(
@@ -3447,11 +3507,18 @@ impl AppState {
         layout_key: &str,
         requested_panels: &[ModeId],
         keep_trackpad: bool,
+        ephemeral_secure_switch: bool,
         qh: &QueueHandle<Self>,
     ) {
+        if !ephemeral_secure_switch {
+            self.secure_auto_switched_from_nine_grid = false;
+        }
         let target_panels: Vec<ModeId> = canonical_panels(requested_panels)
             .into_iter()
-            .filter(|m| self.modes.contains(*m))
+            .filter(|m| {
+                self.modes.contains(*m)
+                    || (ephemeral_secure_switch && *m == ModeId::Keyboard)
+            })
             .collect();
 
         if target_panels.is_empty() {
@@ -3554,6 +3621,10 @@ impl AppState {
         }
 
         self.active_layout_key = Some(clean_key.clone());
+        if ephemeral_secure_switch {
+            self.mark_all_open_panels_dirty();
+            return;
+        }
         if want_agent {
             self.last_input_deck_mode = ModeId::Agent;
         } else if want_t9 {
@@ -3893,10 +3964,25 @@ impl AppState {
             self.collapse_all_panels();
             return;
         }
-        if let Some((key, panels)) = self.resolve_saved_last_layout() {
-            self.apply_layout(&key, &panels, qh);
-        } else if let Some(first) = self.modes.first_panel() {
-            self.apply_layout(first.config_key(), &[first], qh);
+        let resolved = self.resolve_saved_last_layout().or_else(|| {
+            self.modes
+                .first_panel()
+                .map(|first| (first.config_key().to_string(), vec![first]))
+        });
+        if let Some((key, panels)) = resolved {
+            if self.is_external_secure_input() && panels.contains(&ModeId::NineGrid) {
+                let mut secure_panels = panels;
+                secure_panels.retain(|&m| m != ModeId::NineGrid);
+                if !secure_panels.contains(&ModeId::Keyboard) {
+                    secure_panels.push(ModeId::Keyboard);
+                }
+                let secure_panels = canonical_panels(&secure_panels);
+                self.apply_ephemeral_secure_panel_switch(&secure_panels, qh);
+                self.secure_auto_switched_from_nine_grid = true;
+                self.reevaluate_cached_context(qh);
+            } else {
+                self.apply_layout(&key, &panels, qh);
+            }
         }
     }
 
@@ -4048,8 +4134,9 @@ impl AppState {
     // ====================== 手机式九宫格输入法（T9）窗口与微手势系统 ======================
 
     fn ensure_t9_engine(&mut self) -> &mut T9Engine {
+        let suppress = self.is_external_secure_input();
         let init_sub = self.config.nine_grid.default_sub_mode.trim().to_ascii_lowercase();
-        self.t9_engine.get_or_insert_with(|| {
+        let eng = self.t9_engine.get_or_insert_with(|| {
             // 预热解压内置词库（首次打开 ~8ms，平时纯悬浮球态 0 额外内存）
             let _ = crate::t9_dict::global_t9_dict();
             let mut eng = T9Engine::new();
@@ -4064,7 +4151,9 @@ impl AppState {
                 _ => {}
             }
             eng
-        })
+        });
+        eng.suppress_user_dict_learning = suppress;
+        eng
     }
 
     fn compute_nine_grid_layout_for(&mut self, scale: f32) -> NineGridLayout {
@@ -4195,7 +4284,8 @@ impl AppState {
                         self.save_config_file();
                     }
                 } else {
-                    commit_t9_text(&text, &mut self.input_engine, conn);
+                    let secure = self.is_external_secure_input();
+                    commit_t9_text_with_policy(&text, &mut self.input_engine, conn, secure);
                 }
             }
             T9Output::ForwardKey(keycode) => {
@@ -5236,6 +5326,10 @@ impl AppState {
     /// - `"tap"` 模式：点按一次语音键并切换持续录音高亮态，返回 `false`（松手时不释放）
     /// - `"hold"` 模式：按住语音键，返回 `true`（松手时释放）
     fn trigger_voice_down(&mut self, conn: &Connection, qh: &QueueHandle<Self>) -> bool {
+        if self.is_external_secure_input() {
+            self.abort_active_voice_recording(Some(conn));
+            return false;
+        }
         let voice_key = self.config.agent.voice_key.clone();
         if self.is_voice_tap_mode() {
             if tap_voice_key(&mut self.input_engine, conn, &voice_key) {
@@ -5586,6 +5680,7 @@ impl AppState {
         if changed {
             self.save_config_file();
         }
+        self.recheck_secure_input_after_internal_edit(None);
     }
 
     fn open_config_text_keyboard(&mut self, qh: &QueueHandle<Self>) {
@@ -5669,7 +5764,7 @@ impl AppState {
         if changed {
             self.save_config_file();
         }
-        let _ = qh;
+        self.recheck_secure_input_after_internal_edit(Some(qh));
     }
 
     fn handle_agent_config_hit(&mut self, hit: ConfigHit, qh: &QueueHandle<Self>) {
@@ -6059,6 +6154,7 @@ impl AppState {
         self.settings_state = None;
         if was_editing {
             self.close_config_text_keyboard();
+            self.recheck_secure_input_after_internal_edit(None);
         }
     }
 
@@ -6340,6 +6436,7 @@ impl AppState {
         }
         self.close_config_text_keyboard();
         self.recompute_settings_layout();
+        self.recheck_secure_input_after_internal_edit(None);
     }
 
     fn apply_settings_text_op(&mut self, op: TextOp, qh: &QueueHandle<Self>) {
@@ -6384,6 +6481,7 @@ impl AppState {
         }
         if finish {
             self.close_config_text_keyboard();
+            self.recheck_secure_input_after_internal_edit(Some(qh));
         }
         self.recompute_settings_layout();
     }
@@ -7831,6 +7929,7 @@ impl AppState {
         if self.radial_state.is_some() {
             self.close_radial_menu();
         }
+        let external_secure = self.is_external_secure_input();
         let mut voice_down = false;
         let Some(tp) = &mut self.trackpad_state else {
             return;
@@ -7850,10 +7949,12 @@ impl AppState {
                 tp.header_grab = Some((tp.window.pos.active_x, tp.window.pos.active_y, lx, ly));
             }
             TrackpadHit::VoiceBtn => {
-                tp.voice_flash_until = Some(now + Duration::from_millis(160));
-                tp.voice_touch_id = Some(id);
-                tp.window.needs_redraw = true;
-                voice_down = true;
+                if !external_secure {
+                    tp.voice_flash_until = Some(now + Duration::from_millis(160));
+                    tp.voice_touch_id = Some(id);
+                    tp.window.needs_redraw = true;
+                    voice_down = true;
+                }
             }
             TrackpadHit::BtnLeft => {
                 if self.input_engine.drag_locked {
@@ -8515,8 +8616,7 @@ impl AppState {
                 self.input_engine.vk_key_down(dep, locked, keycode);
             }
             if let Some(act) = shortcut_action {
-                let voice_key = self.config.agent.voice_key.clone();
-                execute_action(&act, &mut self.input_engine, conn, &voice_key);
+                self.run_external_action(&act, conn);
             }
         }
         if let Some(op) = text_op {
@@ -8887,6 +8987,7 @@ impl AppState {
             self.close_radial_menu();
         }
 
+        let external_secure = self.is_external_secure_input();
         let mut card_action: Option<String> = None;
         let mut inline_edit_card: Option<(usize, usize)> = None;
         let mut voice_down = false;
@@ -8937,34 +9038,43 @@ impl AppState {
                         ag.repeat_state = None;
                         ag.window.needs_redraw = true;
                     } else if let Some(card) = ag.layout.cards.get(c_idx) {
-                        ag.card_flash = Some((c_idx, now + Duration::from_millis(150)));
-                        ag.window.needs_redraw = true;
                         let act = card.action.clone();
-                        let is_voice = matches!(act.trim(), "voice" | "voice_input");
-                        if is_voice {
-                            // 语音卡片采用按住说话、松开停止，与物理按键行为一致
-                            ag.voice_touch_id = Some(id);
+                        let blocked_in_secure = (!ag.inline_edit_mode && ag.config_ui.is_none())
+                            && external_secure
+                            && is_action_blocked_in_secure_input(&act);
+                        if blocked_in_secure {
                             ag.repeat_state = None;
-                            voice_down = true;
                         } else {
-                            card_action = Some(act.clone());
-                            if card.repeatable && !act.is_empty() {
-                                ag.repeat_state = Some(AgentRepeatState {
-                                    touch_id: id,
-                                    action: act,
-                                    next_fire_at: now + repeat_delay,
-                                });
-                            } else {
+                            ag.card_flash = Some((c_idx, now + Duration::from_millis(150)));
+                            ag.window.needs_redraw = true;
+                            let is_voice = matches!(act.trim(), "voice" | "voice_input");
+                            if is_voice {
+                                // 语音卡片采用按住说话、松开停止，与物理按键行为一致
+                                ag.voice_touch_id = Some(id);
                                 ag.repeat_state = None;
+                                voice_down = true;
+                            } else {
+                                card_action = Some(act.clone());
+                                if card.repeatable && !act.is_empty() {
+                                    ag.repeat_state = Some(AgentRepeatState {
+                                        touch_id: id,
+                                        action: act,
+                                        next_fire_at: now + repeat_delay,
+                                    });
+                                } else {
+                                    ag.repeat_state = None;
+                                }
                             }
                         }
                     }
                 }
                 AgentHit::VoiceBtn => {
-                    ag.voice_flash = Some(now + Duration::from_millis(180));
-                    ag.window.needs_redraw = true;
-                    ag.voice_touch_id = Some(id);
-                    voice_down = true;
+                    if !(external_secure && ag.config_ui.is_none()) {
+                        ag.voice_flash = Some(now + Duration::from_millis(180));
+                        ag.window.needs_redraw = true;
+                        ag.voice_touch_id = Some(id);
+                        voice_down = true;
+                    }
                 }
                 AgentHit::ConfigBtn => {
                     toggle_config = true;
@@ -9027,8 +9137,7 @@ impl AppState {
         }
         if let Some(act) = card_action {
             if !act.trim().is_empty() {
-                let voice_key = self.config.agent.voice_key.clone();
-                execute_action(&act, &mut self.input_engine, conn, &voice_key);
+                self.run_external_action(&act, conn);
             }
         }
     }
@@ -9399,10 +9508,145 @@ impl AppState {
         false
     }
 
+    fn recheck_secure_input_after_internal_edit(&mut self, qh: Option<&QueueHandle<Self>>) {
+        let incoming = self.context_engine.last_snapshot.is_secure_input;
+        #[cfg(target_os = "macos")]
+        {
+            let fallback_qh = crate::macos::PlatformQh::new();
+            let qh_ref = qh.unwrap_or(&fallback_qh);
+            self.sync_secure_input_transition(incoming, None, Some(qh_ref));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.sync_secure_input_transition(incoming, None, qh);
+        }
+    }
+
+    fn sync_secure_input_transition(
+        &mut self,
+        incoming_secure: bool,
+        conn: Option<&Connection>,
+        qh: Option<&QueueHandle<Self>>,
+    ) {
+        if self.is_internal_text_editing() {
+            if let Some(eng) = &mut self.t9_engine {
+                eng.suppress_user_dict_learning = false;
+            }
+            if !incoming_secure {
+                self.secure_input_active = false;
+                self.secure_auto_switched_from_nine_grid = false;
+            }
+            return;
+        }
+
+        if let Some(eng) = &mut self.t9_engine {
+            eng.suppress_user_dict_learning = incoming_secure;
+        }
+
+        if !self.secure_input_active && incoming_secure {
+            self.secure_input_active = true;
+            if self.context_engine.last_snapshot.touch_select_armed {
+                self.disarm_touch_select();
+            }
+            self.abort_active_voice_recording(conn);
+            if let Some(ag) = &mut self.agent_state {
+                if ag
+                    .repeat_state
+                    .as_ref()
+                    .is_some_and(|r| is_action_blocked_in_secure_input(&r.action))
+                {
+                    ag.repeat_state = None;
+                }
+            }
+            if let Some(eng) = &mut self.t9_engine {
+                eng.suppress_user_dict_learning = true;
+                eng.clear_composition();
+            }
+            if let Some(ng) = &mut self.nine_grid_state {
+                ng.gesture.reset();
+                ng.touches.clear();
+                ng.window.needs_redraw = true;
+            }
+
+            if self.is_panel_open(ModeId::NineGrid) {
+                let mut next_panels = self.open_panels();
+                next_panels.retain(|&m| m != ModeId::NineGrid);
+                if !next_panels.contains(&ModeId::Keyboard) {
+                    next_panels.push(ModeId::Keyboard);
+                }
+                let next_panels = canonical_panels(&next_panels);
+
+                if let Some((nx, ny)) = self
+                    .nine_grid_state
+                    .as_ref()
+                    .map(|ng| (ng.window.pos.target_x, ng.window.pos.target_y))
+                {
+                    let kb_base_scale = self.configured_base_scale(ModeId::Keyboard);
+                    let entry = self
+                        .persist
+                        .layouts
+                        .entry(canonical_layout_key(&next_panels))
+                        .or_default();
+                    if entry.get(ModeId::Keyboard).is_none() {
+                        entry.set(
+                            ModeId::Keyboard,
+                            PanelPlacement {
+                                x: nx,
+                                y: ny,
+                                scale: kb_base_scale,
+                            },
+                        );
+                    }
+                }
+
+                if let Some(qh_ref) = qh {
+                    self.apply_ephemeral_secure_panel_switch(&next_panels, qh_ref);
+                    self.secure_auto_switched_from_nine_grid = true;
+                }
+            } else {
+                self.secure_auto_switched_from_nine_grid = false;
+            }
+        } else if self.secure_input_active && !incoming_secure {
+            self.secure_input_active = false;
+            if self.secure_auto_switched_from_nine_grid {
+                self.secure_auto_switched_from_nine_grid = false;
+                if self.is_panel_open(ModeId::Keyboard) && self.modes.contains(ModeId::NineGrid) {
+                    let mut next_panels = self.open_panels();
+                    next_panels.retain(|&m| m != ModeId::Keyboard);
+                    if !next_panels.contains(&ModeId::NineGrid) {
+                        next_panels.push(ModeId::NineGrid);
+                    }
+                    let next_panels = canonical_panels(&next_panels);
+                    if let Some(qh_ref) = qh {
+                        self.apply_ephemeral_secure_panel_switch(&next_panels, qh_ref);
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn ingest_context_snapshot(&mut self, snap: ContextSnapshot) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let qh = crate::macos::PlatformQh::new();
+            self.ingest_context_snapshot_with_qh(snap, Some(&qh))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.ingest_context_snapshot_with_qh(snap, None)
+        }
+    }
+
+    fn ingest_context_snapshot_with_qh(
+        &mut self,
+        snap: ContextSnapshot,
+        qh: Option<&QueueHandle<Self>>,
+    ) -> bool {
         // 当前台应用未切换但本次 AX 查询因目标主线程/渲染进程繁忙触发 60ms 超时（kAXErrorCannotComplete）时，
-        // 保持既有稳态圆环不闪烁销毁，并安排一次低频重试；连续 3 次仍超时则自动收敛落定，避免非标准 AX 应用死循环重试。
+        // 保持既有稳态圆环与密码框自动切换键盘不闪烁跳切，并安排一次低频重试；连续 3 次仍超时则自动收敛落定。
         if snap.ax_busy_timeout
+            && !snap.is_secure_input
             && snap.ax_trusted
             && snap.front_pid > 0
             && snap.front_pid == self.context_engine.last_snapshot.front_pid
@@ -9414,6 +9658,7 @@ impl AppState {
             return false;
         }
         self.ax_busy_consecutive_timeouts = 0;
+        self.sync_secure_input_transition(snap.is_secure_input, None, qh);
         let kb_open = self.is_panel_open(ModeId::Keyboard);
         self.context_engine
             .evaluate(snap, &self.config.smart_context, kb_open, Instant::now());
@@ -9433,7 +9678,7 @@ impl AppState {
             return;
         }
         let snap = poll_platform_context();
-        if self.ingest_context_snapshot(snap) {
+        if self.ingest_context_snapshot_with_qh(snap, Some(qh)) {
             self.sync_context_ui(qh);
         }
     }
@@ -9945,8 +10190,7 @@ impl AppState {
             }
             "ctx:undo_delete" => {
                 self.context_engine.clear_undo_delete_shield();
-                let voice_key = self.config.agent.voice_key.clone();
-                execute_action("undo", &mut self.input_engine, conn, &voice_key);
+                self.run_external_action("undo", conn);
                 self.pending_context_refresh_at =
                     Some(Instant::now() + Duration::from_millis(95));
                 self.reevaluate_cached_context(qh);
@@ -9965,8 +10209,7 @@ impl AppState {
             }
             "ctx:finder_eject" => {
                 self.disable_finder_multiselect_if_active();
-                let voice_key = self.config.agent.voice_key.clone();
-                execute_action("key:CMD+E", &mut self.input_engine, conn, &voice_key);
+                self.run_external_action("key:CMD+E", conn);
                 self.pending_context_refresh_at =
                     Some(Instant::now() + Duration::from_millis(260));
             }
@@ -9998,8 +10241,9 @@ impl AppState {
                 spawn_web_search_or_open(&txt);
             }
             "ctx:send_to_agent" => {
-                let voice_key = self.config.agent.voice_key.clone();
-                execute_action("copy", &mut self.input_engine, conn, &voice_key);
+                if !self.is_external_secure_input() {
+                    self.run_external_action("copy", conn);
+                }
                 if !self.is_panel_open(ModeId::Agent) {
                     self.toggle_panel_in_layout(ModeId::Agent, qh);
                 }
@@ -10063,8 +10307,7 @@ impl AppState {
                 if matches!(other, "key:CMD+O" | "key:CTRL+CMD+N") {
                     self.disable_finder_multiselect_if_active();
                 }
-                let voice_key = self.config.agent.voice_key.clone();
-                execute_action(other, &mut self.input_engine, conn, &voice_key);
+                self.run_external_action(other, conn);
                 if matches!(other, "copy" | "cut") {
                     #[cfg(target_os = "macos")]
                     unsafe {
@@ -10405,8 +10648,7 @@ impl AppState {
             "app_expose" => self.trigger_app_expose(),
             "show_desktop" => self.trigger_show_desktop(),
             "launchpad" => {
-                let voice_key = self.config.agent.voice_key.clone();
-                execute_action("launchpad", &mut self.input_engine, conn, &voice_key);
+                self.run_external_action("launchpad", conn);
             }
             "quick_ring" => {
                 self.close_radial_menu();
@@ -10434,15 +10676,13 @@ impl AppState {
                 } else {
                     "switch_space_right"
                 };
-                let voice_key = self.config.agent.voice_key.clone();
-                execute_action(dir_act, &mut self.input_engine, conn, &voice_key);
+                self.run_external_action(dir_act, conn);
             }
             "switch_app" => {
                 self.input_engine.send_key_chord(conn, MOD_SUPER, KEY_TAB);
             }
             _ => {
-                let voice_key = self.config.agent.voice_key.clone();
-                execute_action(spec, &mut self.input_engine, conn, &voice_key);
+                self.run_external_action(spec, conn);
             }
         }
     }
@@ -13379,5 +13619,81 @@ mod tests {
         .expect("legacy config without trigger_mode or theme.preset must deserialize cleanly");
         assert_eq!(legacy.smart_context.normalized_trigger_mode(), "calm");
         assert_eq!(legacy.theme.preset, "auto");
+    }
+
+    #[test]
+    fn secure_input_clears_t9_buffer_stops_voice_recording_and_classifies_blocked_actions() {
+        let mut app = AppState::new(
+            AppConfig::default(),
+            false,
+            std::path::PathBuf::from("/tmp/gesturegear-test-secure-cross.toml"),
+        );
+
+        // 1. 验证动作级安全拦截策略（覆盖 Agent submit:/draft:/text:、语音及复合 seq:）
+        for blocked in [
+            "voice",
+            "VOICE_INPUT",
+            "submit:git push --force",
+            "draft:sudo password leak",
+            "text:hello world",
+            "seq:key:TAB;submit:secret",
+            "seq:draft:prompt;key:ENTER",
+            "seq:voice",
+        ] {
+            assert!(
+                is_action_blocked_in_secure_input(blocked),
+                "{blocked} must be blocked in secure input"
+            );
+        }
+        for allowed in [
+            "paste",
+            "select_all",
+            "clear_input",
+            "key:ENTER",
+            "key:CTRL+C",
+            "key:ESC",
+            "seq:select_all;key:BACKSPACE",
+        ] {
+            assert!(
+                !is_action_blocked_in_secure_input(allowed),
+                "{allowed} should remain allowed in secure input"
+            );
+        }
+
+        // 2. 进入外部安全态前若存在 T9 未上屏拼音缓冲与语音录音态，进入瞬间立即清空且不写词库
+        let t0 = Instant::now();
+        app.ensure_t9_engine().on_digit_key(6, t0);
+        app.ensure_t9_engine().on_digit_key(4, t0);
+        assert!(app.ensure_t9_engine().is_composing());
+        app.voice_tap_recording = true;
+        app.context_engine.voice_recording_active = true;
+
+        let secure_snap = ContextSnapshot {
+            front_pid: 930,
+            window_hash: 0xABCD,
+            click_seq: 1,
+            ax_trusted: true,
+            bundle_id: "com.apple.Terminal".into(),
+            app_name: "Terminal".into(),
+            has_window: true,
+            is_terminal: true,
+            is_secure_input: true,
+            display_count: 1,
+            ..ContextSnapshot::default()
+        };
+        assert!(app.ingest_context_snapshot(secure_snap));
+        assert!(app.secure_input_active);
+        assert!(app.is_external_secure_input());
+        assert!(!app.voice_tap_recording);
+        assert!(!app.context_engine.voice_recording_active);
+        assert!(!app.ensure_t9_engine().is_composing());
+        assert!(app.ensure_t9_engine().suppress_user_dict_learning);
+        assert!(app.input_engine.test_committed_texts.is_empty());
+        assert_eq!(app.context_engine.orb_visual.center_icon, Some('🔒'));
+        assert_eq!(
+            app.context_engine.orb_visual.tint,
+            Some(ContextThemeTint::UndoShield)
+        );
+        let _ = app.input_engine.is_holding_chord();
     }
 }

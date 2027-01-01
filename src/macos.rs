@@ -78,6 +78,7 @@ pub struct GgMacContextRaw {
     pub is_desktop_surface: u8,
     pub is_terminal: u8,
     pub is_editable_input: u8,
+    pub is_secure_input: u8,
     pub has_selected_text: u8,
     pub clipboard_has_files: u8,
     pub clipboard_has_text: u8,
@@ -130,6 +131,7 @@ pub fn pingfang_path() -> Option<std::path::PathBuf> {
     (len > 0).then(|| std::ffi::OsStr::from_bytes(&buf[..len]).into())
 }
 
+#[allow(dead_code)]
 extern "C" {
     fn gg_macos_pingfang_path(buffer: *mut u8, capacity: usize) -> usize;
     pub fn gg_macos_init();
@@ -211,6 +213,7 @@ extern "C" {
     );
     pub fn gg_macos_clipboard_free_snapshot(snapshot_handle: *mut c_void);
 
+    pub fn gg_macos_is_secure_event_input_enabled() -> bool;
     pub fn gg_macos_query_context(
         out_raw: *mut GgMacContextRaw,
         utf8_buf: *mut u8,

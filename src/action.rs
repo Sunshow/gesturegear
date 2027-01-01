@@ -1,7 +1,9 @@
 #[cfg(target_os = "linux")]
+#[allow(unused_imports)]
 use std::io::Write;
 use std::process::Command;
 #[cfg(target_os = "linux")]
+#[allow(unused_imports)]
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -126,14 +128,66 @@ pub fn format_voice_key_short(spec: &str) -> String {
     }
 }
 
+fn is_live_macos_secure_event_input() -> bool {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        unsafe { crate::macos::gg_macos_is_secure_event_input_enabled() }
+    }
+    #[cfg(not(all(target_os = "macos", not(test))))]
+    {
+        false
+    }
+}
+
+/// 判定动作在外部密码框 / SecureEventInput 安全态下是否必须被拦截（防语音唤醒与防 Agent 提示词灌入）
+pub fn is_action_blocked_in_secure_input(action_spec: &str) -> bool {
+    let trimmed = action_spec.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "voice" | "voice_input") {
+        return true;
+    }
+    if lower.starts_with("submit:") || lower.starts_with("draft:") || lower.starts_with("text:") {
+        return true;
+    }
+    if let Some(seq_body) = trimmed
+        .strip_prefix("seq:")
+        .or_else(|| lower.starts_with("seq:").then(|| &trimmed[4..]))
+    {
+        return seq_body
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(is_action_blocked_in_secure_input);
+    }
+    false
+}
+
 /// 执行环形轮盘菜单或虚拟键盘快捷键栏配置的动作
 /// `voice_key` 为 Agent 配置中自定义的语音输入触发键（例如 RIGHTALT / RIGHTSUPER / FN）
+#[allow(dead_code)]
 pub fn execute_action(
     action_spec: &str,
     engine: &mut VirtualInputEngine,
     conn: &PlatformConn,
     voice_key: &str,
 ) {
+    execute_action_with_policy(action_spec, engine, conn, voice_key, false);
+}
+
+pub fn execute_action_with_policy(
+    action_spec: &str,
+    engine: &mut VirtualInputEngine,
+    conn: &PlatformConn,
+    voice_key: &str,
+    secure_input: bool,
+) {
+    let effective_secure = secure_input || is_live_macos_secure_event_input();
+    if effective_secure && is_action_blocked_in_secure_input(action_spec) {
+        return;
+    }
     let spec = action_spec.trim();
     match spec {
         "copy" => {
@@ -335,7 +389,15 @@ pub fn execute_action(
             }
         }
         other => {
-            if let Some(seq_body) = other.strip_prefix("seq:") {
+            if let Some(seq_body) = other
+                .strip_prefix("seq:")
+                .or_else(|| {
+                    other
+                        .to_ascii_lowercase()
+                        .starts_with("seq:")
+                        .then(|| &other[4..])
+                })
+            {
                 for (i, step) in seq_body
                     .split(';')
                     .map(str::trim)
@@ -345,15 +407,19 @@ pub fn execute_action(
                     if i > 0 {
                         std::thread::sleep(Duration::from_millis(16));
                     }
-                    execute_action(step, engine, conn, voice_key);
+                    execute_action_with_policy(step, engine, conn, voice_key, effective_secure);
                 }
             } else if let Some(txt) = other.strip_prefix("submit:") {
-                inject_text(txt, true, engine, conn);
+                if !effective_secure {
+                    inject_text(txt, true, engine, conn);
+                }
             } else if let Some(txt) = other
                 .strip_prefix("draft:")
                 .or_else(|| other.strip_prefix("text:"))
             {
-                inject_text(txt, false, engine, conn);
+                if !effective_secure {
+                    inject_text(txt, false, engine, conn);
+                }
             } else if let Some(chord) = other.strip_prefix("key:") {
                 if let Some((mods, key)) = parse_key_chord(chord) {
                     engine.send_key_chord(conn, mods, key);
@@ -376,12 +442,28 @@ pub fn execute_action(
 /// - 绝不向系统发送 `KEY_A..KEY_Z` 普通字母键码，避免唤醒或被系统中文输入法拦截；
 /// - macOS：统一通过单次快照防竞态 + `TransientType` 隐身剪贴板 + `⌘V` 直注，100% 免疫任何输入法拦截并兼容全部桌面/Electron/终端应用；
 /// - Linux Wayland：在中文输入法激活或输入含非 ASCII 汉字时优先走防竞态剪贴板粘贴（`wl-copy` 不可用时自动回退动态高键码 XKB `Uxxxx` 注入）。
+#[allow(dead_code)]
 pub fn commit_t9_text(text: &str, engine: &mut VirtualInputEngine, conn: &PlatformConn) {
-    if text.is_empty() {
+    commit_t9_text_with_policy(text, engine, conn, false);
+}
+
+pub fn commit_t9_text_with_policy(
+    text: &str,
+    engine: &mut VirtualInputEngine,
+    conn: &PlatformConn,
+    secure_input: bool,
+) {
+    if text.is_empty() || secure_input || is_live_macos_secure_event_input() {
+        return;
+    }
+    #[cfg(test)]
+    {
+        let _ = conn;
+        engine.test_committed_texts.push(text.to_string());
         return;
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(test)))]
     {
         let _ = conn;
         // 先释放可能由同屏 87 键软键盘残留粘滞的修饰键，确保 Cmd+V 纯净触发
@@ -393,7 +475,7 @@ pub fn commit_t9_text(text: &str, engine: &mut VirtualInputEngine, conn: &Platfo
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(test)))]
     {
         let has_non_ascii = !text.is_ascii();
         let has_ime_sensitive_ascii = text.bytes().any(|b| (0x21..=0x7E).contains(&b));
@@ -409,6 +491,7 @@ pub fn commit_t9_text(text: &str, engine: &mut VirtualInputEngine, conn: &Platfo
 }
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 fn linux_ime_is_active_cjk() -> bool {
     if let Ok(out) = Command::new("fcitx5-remote").output() {
         if out.status.success() {
@@ -419,6 +502,7 @@ fn linux_ime_is_active_cjk() -> bool {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 fn linux_debounced_paste(text: &str, engine: &mut VirtualInputEngine, conn: &PlatformConn) -> bool {
     use std::sync::{Mutex, OnceLock};
 
@@ -467,6 +551,19 @@ fn linux_debounced_paste(text: &str, engine: &mut VirtualInputEngine, conn: &Pla
 /// - 纯短无空格 ASCII 字符串（如 `/plan`、`@`）：直接走虚拟键盘键入，不碰剪贴板，100% 触发 TUI 自动补全；
 /// - 含空格、中文或长文本（如 `commit and push`）：自动暂存当前剪贴板 -> 写入文本 -> 智能粘贴 -> 可选回车提交 -> 无感还原原剪贴板。
 fn inject_text(text: &str, submit_enter: bool, engine: &mut VirtualInputEngine, conn: &PlatformConn) {
+    if is_live_macos_secure_event_input() {
+        return;
+    }
+    #[cfg(test)]
+    {
+        let _ = conn;
+        engine
+            .test_injected_texts
+            .push((text.to_string(), submit_enter));
+        return;
+    }
+    #[cfg(not(test))]
+    {
     if text.is_empty() {
         if submit_enter {
             engine.send_key_chord(conn, 0, KEY_ENTER);
@@ -539,9 +636,11 @@ fn inject_text(text: &str, submit_enter: bool, engine: &mut VirtualInputEngine, 
             }
         }
     }
+    }
 }
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 fn snapshot_wayland_clipboard() -> Option<(String, Vec<u8>)> {
     let types_out = Command::new("wl-paste").arg("--list-types").output().ok()?;
     if !types_out.status.success() {
@@ -567,6 +666,7 @@ fn snapshot_wayland_clipboard() -> Option<(String, Vec<u8>)> {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 fn set_wayland_clipboard(mime: &str, bytes: &[u8]) -> bool {
     let Ok(mut child) = Command::new("wl-copy")
         .args(["--type", mime])

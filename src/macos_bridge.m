@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <IOKit/hidsystem/IOLLEvent.h>
@@ -88,6 +89,7 @@ typedef struct {
     uint8_t is_desktop_surface;
     uint8_t is_terminal;
     uint8_t is_editable_input;
+    uint8_t is_secure_input;
     uint8_t has_selected_text;
     uint8_t clipboard_has_files;
     uint8_t clipboard_has_text;
@@ -1900,7 +1902,11 @@ void gg_macos_key_event(uint16_t cg_keycode, bool down, bool is_repeat, bool is_
     CFRelease(ev);
     if (!down && !is_modifier) {
         g_last_click_valid = false;
-        gg_schedule_context_notify(48);
+        if (cg_keycode == 0x24 || cg_keycode == 0x4C) {
+            gg_schedule_context_notify_with_settle(45, 180);
+        } else {
+            gg_schedule_context_notify(48);
+        }
     }
 }
 
@@ -2119,6 +2125,11 @@ bool gg_macos_clipboard_set_plain_utf8(const uint8_t *utf8_ptr, size_t utf8_len)
 static NSArray<NSDictionary<NSString *, NSData *> *> *g_t9_saved_clipboard = nil;
 static uint64_t g_t9_clipboard_gen = 0;
 static int64_t g_t9_last_change_count = -1;
+static bool g_last_queried_secure_input = false;
+
+bool gg_macos_is_secure_event_input_enabled(void) {
+    return IsSecureEventInputEnabled() ? true : false;
+}
 
 static bool gg_macos_transient_paste(NSString *str) {
     NSPasteboard *pb = [NSPasteboard generalPasteboard];
@@ -2201,6 +2212,9 @@ static bool gg_macos_transient_paste(NSString *str) {
 
 bool gg_macos_commit_text_utf8(const uint8_t *utf8_ptr, size_t utf8_len) {
     if (!utf8_ptr || utf8_len == 0) return true;
+    if (g_last_queried_secure_input || IsSecureEventInputEnabled()) {
+        return false;
+    }
     @autoreleasepool {
         NSString *str = [[NSString alloc] initWithBytes:utf8_ptr
                                                  length:utf8_len
@@ -2892,6 +2906,76 @@ static void gg_ax_extract_selection_on_element(AXUIElementRef startEl, NSString 
     }
 }
 
+static bool gg_ax_is_secure_text_field_hierarchy(AXUIElementRef focusedEl, NSString *focusedRole,
+                                                 NSString *focusedSubrole, AXError *outBusyErr) {
+    if ([focusedRole isEqualToString:@"AXSecureTextField"] ||
+        [focusedSubrole isEqualToString:@"AXSecureTextField"]) {
+        return true;
+    }
+    if (focusedEl == NULL) {
+        return false;
+    }
+    // 向上最多回溯 2 层父包装节点，兼容 WebKit / Chromium / Electron 密码框外层包装节点
+    AXUIElementRef cur = (AXUIElementRef)CFRetain(focusedEl);
+    bool foundSecure = false;
+    for (int up = 0; up < 2 && cur != NULL; up++) {
+        CFTypeRef pVal = NULL;
+        AXError pErr = AXUIElementCopyAttributeValue(cur, kAXParentAttribute, &pVal);
+        CFRelease(cur);
+        cur = NULL;
+        if (pErr == kAXErrorCannotComplete && outBusyErr != NULL) {
+            *outBusyErr = pErr;
+        }
+        if (pErr != kAXErrorSuccess || pVal == NULL) {
+            break;
+        }
+        cur = (AXUIElementRef)pVal;
+
+        CFTypeRef rVal = NULL;
+        AXError rErr = AXUIElementCopyAttributeValue(cur, kAXRoleAttribute, &rVal);
+        if (rErr == kAXErrorCannotComplete && outBusyErr != NULL) {
+            *outBusyErr = rErr;
+        }
+        NSString *pRole = @"";
+        if (rErr == kAXErrorSuccess && rVal != NULL) {
+            if (CFGetTypeID(rVal) == CFStringGetTypeID()) {
+                pRole = [(__bridge NSString *)rVal copy];
+            }
+            CFRelease(rVal);
+        } else if (rVal != NULL) {
+            CFRelease(rVal);
+        }
+        if ([pRole isEqualToString:@"AXWindow"] || [pRole isEqualToString:@"AXApplication"]) {
+            break;
+        }
+
+        CFTypeRef srVal = NULL;
+        AXError srErr = AXUIElementCopyAttributeValue(cur, kAXSubroleAttribute, &srVal);
+        if (srErr == kAXErrorCannotComplete && outBusyErr != NULL) {
+            *outBusyErr = srErr;
+        }
+        NSString *pSub = @"";
+        if (srErr == kAXErrorSuccess && srVal != NULL) {
+            if (CFGetTypeID(srVal) == CFStringGetTypeID()) {
+                pSub = [(__bridge NSString *)srVal copy];
+            }
+            CFRelease(srVal);
+        } else if (srVal != NULL) {
+            CFRelease(srVal);
+        }
+
+        if ([pRole isEqualToString:@"AXSecureTextField"] ||
+            [pSub isEqualToString:@"AXSecureTextField"]) {
+            foundSecure = true;
+            break;
+        }
+    }
+    if (cur != NULL) {
+        CFRelease(cur);
+    }
+    return foundSecure;
+}
+
 size_t gg_macos_query_context(GgMacContextRaw *out_raw, uint8_t *utf8_buf, size_t utf8_cap) {
     if (!out_raw) return 0;
     memset(out_raw, 0, sizeof(GgMacContextRaw));
@@ -2905,6 +2989,11 @@ size_t gg_macos_query_context(GgMacContextRaw *out_raw, uint8_t *utf8_buf, size_
         out_raw->last_click_is_touch = g_last_ext_click_is_touch;
         out_raw->multiselect_active = g_finder_multiselect_enabled ? 1 : 0;
         out_raw->touch_select_armed = g_touch_select_armed ? 1 : 0;
+        bool trusted = AXIsProcessTrusted();
+        out_raw->ax_trusted = trusted ? 1 : 0;
+        if (IsSecureEventInputEnabled()) {
+            out_raw->is_secure_input = 1;
+        }
 
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         if (pb != nil) {
@@ -2917,6 +3006,7 @@ size_t gg_macos_query_context(GgMacContextRaw *out_raw, uint8_t *utf8_buf, size_
 
         NSRunningApplication *app = [[NSWorkspace sharedWorkspace] frontmostApplication];
         if (app == nil) {
+            g_last_queried_secure_input = (out_raw->is_secure_input != 0);
             return 0;
         }
         pid_t pid = app.processIdentifier;
@@ -2935,8 +3025,6 @@ size_t gg_macos_query_context(GgMacContextRaw *out_raw, uint8_t *utf8_buf, size_
         NSString *currentDir = @"";
         NSString *selectedText = @"";
         NSMutableArray<NSString *> *selectedPaths = [NSMutableArray array];
-        bool trusted = AXIsProcessTrusted();
-        out_raw->ax_trusted = trusted ? 1 : 0;
         bool foundFullscreen = false;
 
         if (trusted && pid > 0) {
@@ -2993,12 +3081,14 @@ size_t gg_macos_query_context(GgMacContextRaw *out_raw, uint8_t *utf8_buf, size_
                     out_raw->is_desktop_surface = 1;
                 }
 
-                // 2. 检查聚焦 UI 元素（输入框聚焦、选中文本）
+                // 2. 检查聚焦 UI 元素（输入框聚焦、密码框探测、选中文本）
                 CFTypeRef focVal = NULL;
                 AXUIElementRef axFocused = NULL;
                 AXError focErr =
                     AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute, &focVal);
                 AXError focRoleErr = kAXErrorSuccess;
+                AXError focSubroleErr = kAXErrorSuccess;
+                AXError secureParentErr = kAXErrorSuccess;
                 if (focErr == kAXErrorSuccess && focVal != NULL) {
                     axFocused = (AXUIElementRef)focVal;
                     CFTypeRef fRoleVal = NULL;
@@ -3013,7 +3103,24 @@ size_t gg_macos_query_context(GgMacContextRaw *out_raw, uint8_t *utf8_buf, size_
                     } else if (fRoleVal != NULL) {
                         CFRelease(fRoleVal);
                     }
-                    NSString *fSub = gg_ax_copy_string_attr(axFocused, kAXSubroleAttribute) ?: @"";
+                    CFTypeRef fSubVal = NULL;
+                    focSubroleErr =
+                        AXUIElementCopyAttributeValue(axFocused, kAXSubroleAttribute, &fSubVal);
+                    NSString *fSub = @"";
+                    if (focSubroleErr == kAXErrorSuccess && fSubVal != NULL) {
+                        if (CFGetTypeID(fSubVal) == CFStringGetTypeID()) {
+                            fSub = [(__bridge NSString *)fSubVal copy];
+                        }
+                        CFRelease(fSubVal);
+                    } else if (fSubVal != NULL) {
+                        CFRelease(fSubVal);
+                    }
+
+                    if (gg_ax_is_secure_text_field_hierarchy(axFocused, fRole, fSub,
+                                                             &secureParentErr)) {
+                        out_raw->is_secure_input = 1;
+                        out_raw->is_editable_input = 1;
+                    }
                     if (isFinder) {
                         bool hitDesktopAnc = [fSub isEqualToString:@"AXDesktop"];
                         if (!hitDesktopAnc) {
@@ -3077,41 +3184,44 @@ size_t gg_macos_query_context(GgMacContextRaw *out_raw, uint8_t *utf8_buf, size_
                         }
                     }
 
-                    NSString *foundSelTxt = nil;
-                    bool gotAxSelBounds = false;
-                    CGRect axStartRect = CGRectZero;
-                    CGRect axEndRect = CGRectZero;
-                    gg_ax_extract_selection_on_element(axFocused, &foundSelTxt, &gotAxSelBounds,
-                                                       &axStartRect, &axEndRect);
-                    if (foundSelTxt != nil && foundSelTxt.length > 0) {
-                        out_raw->has_selected_text = 1;
-                        selectedText = foundSelTxt;
-                    }
-                    if (gotAxSelBounds) {
-                        out_raw->sel_bounds_valid = 1;
-                        out_raw->sel_start_x = CGRectGetMinX(axStartRect);
-                        out_raw->sel_start_y = CGRectGetMaxY(axStartRect);
-                        out_raw->sel_start_mid_y = CGRectGetMidY(axStartRect);
-                        out_raw->sel_end_x = CGRectGetMaxX(axEndRect);
-                        out_raw->sel_end_y = CGRectGetMaxY(axEndRect);
-                        out_raw->sel_end_mid_y = CGRectGetMidY(axEndRect);
-                        g_sel_anchors_valid = true;
-                        g_sel_anchors_pid = pid;
-                        g_sel_anchor_start =
-                            CGPointMake(out_raw->sel_start_x + 2.0, out_raw->sel_start_mid_y);
-                        g_sel_anchor_end =
-                            CGPointMake(fmax(out_raw->sel_end_x - 2.0, out_raw->sel_start_x),
-                                        out_raw->sel_end_mid_y);
+                    // 隐私短路：一旦判定为密码框或系统级安全输入态，绝不向聚焦元素读取 kAXSelectedTextAttribute 或选区坐标
+                    if (out_raw->is_secure_input == 0) {
+                        NSString *foundSelTxt = nil;
+                        bool gotAxSelBounds = false;
+                        CGRect axStartRect = CGRectZero;
+                        CGRect axEndRect = CGRectZero;
+                        gg_ax_extract_selection_on_element(axFocused, &foundSelTxt, &gotAxSelBounds,
+                                                           &axStartRect, &axEndRect);
+                        if (foundSelTxt != nil && foundSelTxt.length > 0) {
+                            out_raw->has_selected_text = 1;
+                            selectedText = foundSelTxt;
+                        }
+                        if (gotAxSelBounds) {
+                            out_raw->sel_bounds_valid = 1;
+                            out_raw->sel_start_x = CGRectGetMinX(axStartRect);
+                            out_raw->sel_start_y = CGRectGetMaxY(axStartRect);
+                            out_raw->sel_start_mid_y = CGRectGetMidY(axStartRect);
+                            out_raw->sel_end_x = CGRectGetMaxX(axEndRect);
+                            out_raw->sel_end_y = CGRectGetMaxY(axEndRect);
+                            out_raw->sel_end_mid_y = CGRectGetMidY(axEndRect);
+                            g_sel_anchors_valid = true;
+                            g_sel_anchors_pid = pid;
+                            g_sel_anchor_start =
+                                CGPointMake(out_raw->sel_start_x + 2.0, out_raw->sel_start_mid_y);
+                            g_sel_anchor_end =
+                                CGPointMake(fmax(out_raw->sel_end_x - 2.0, out_raw->sel_start_x),
+                                            out_raw->sel_end_mid_y);
+                        }
                     }
                 }
 
                 // 若刚刚通过「触屏划词」选中了终端/画布文字，或该应用未暴露 AXBoundsForRange，则回退使用划词起止坐标
-                if (g_touch_select_has_active_range && g_sel_anchors_valid &&
-                    g_sel_anchors_pid == pid) {
+                if (out_raw->is_secure_input == 0 && g_touch_select_has_active_range &&
+                    g_sel_anchors_valid && g_sel_anchors_pid == pid) {
                     out_raw->has_selected_text = 1;
                 }
-                if (out_raw->has_selected_text && !out_raw->sel_bounds_valid &&
-                    g_sel_anchors_valid && g_sel_anchors_pid == pid) {
+                if (out_raw->is_secure_input == 0 && out_raw->has_selected_text &&
+                    !out_raw->sel_bounds_valid && g_sel_anchors_valid && g_sel_anchors_pid == pid) {
                     double dx = g_sel_anchor_end.x - g_sel_anchor_start.x;
                     double dy = g_sel_anchor_end.y - g_sel_anchor_start.y;
                     if ((dx * dx + dy * dy) >= 16.0 || g_touch_select_has_active_range) {
@@ -3201,7 +3311,9 @@ size_t gg_macos_query_context(GgMacContextRaw *out_raw, uint8_t *utf8_buf, size_
                 }
 
                 if ((winErr == kAXErrorCannotComplete || focErr == kAXErrorCannotComplete ||
-                     focRoleErr == kAXErrorCannotComplete) &&
+                     focRoleErr == kAXErrorCannotComplete ||
+                     focSubroleErr == kAXErrorCannotComplete ||
+                     secureParentErr == kAXErrorCannotComplete) &&
                     !app.terminated) {
                     out_raw->ax_busy_timeout = 1;
                 }
@@ -3212,6 +3324,7 @@ size_t gg_macos_query_context(GgMacContextRaw *out_raw, uint8_t *utf8_buf, size_
             }
         }
         g_front_window_is_fullscreen = foundFullscreen;
+        g_last_queried_secure_input = (out_raw->is_secure_input != 0);
 
         // 组装 NUL 分隔的 UTF-8 缓冲区:
         // [0] bundleId \0 [1] appName \0 [2] currentDir \0 [3] selectedText \0 [4..] selectedPaths...

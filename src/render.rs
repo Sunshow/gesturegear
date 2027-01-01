@@ -712,6 +712,7 @@ fn prefer_builtin_vector_icon(ch: char) -> bool {
             | '🌐'
             | '🎨'
             | '🎛'
+            | '🔒'
     )
 }
 
@@ -1368,6 +1369,31 @@ fn draw_builtin_vector_icon_transformed(
                 }
             }
         }
+        '🔒' => {
+            if let Some(body) =
+                build_rounded_rect_path(cx - r * 0.64, cy - r * 0.12, r * 1.28, r * 0.98, r * 0.22)
+            {
+                pixmap.stroke_path(&body, &stroke_paint, &stroke, transform, None);
+            }
+            let mut shackle = PathBuilder::new();
+            shackle.move_to(cx - r * 0.38, cy - r * 0.12);
+            shackle.line_to(cx - r * 0.38, cy - r * 0.44);
+            shackle.quad_to(cx - r * 0.38, cy - r * 0.84, cx, cy - r * 0.84);
+            shackle.quad_to(cx + r * 0.38, cy - r * 0.84, cx + r * 0.38, cy - r * 0.44);
+            shackle.line_to(cx + r * 0.38, cy - r * 0.12);
+            if let Some(p) = shackle.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
+            }
+            if let Some(kh) = PathBuilder::from_circle(cx, cy + r * 0.28, (sw * 0.82).max(1.1)) {
+                pixmap.fill_path(&kh, &stroke_paint, FillRule::Winding, transform, None);
+            }
+            let mut slot = PathBuilder::new();
+            slot.move_to(cx, cy + r * 0.32);
+            slot.line_to(cx, cy + r * 0.56);
+            if let Some(p) = slot.finish() {
+                pixmap.stroke_path(&p, &stroke_paint, &stroke, transform, None);
+            }
+        }
         _ => {}
     }
 }
@@ -2015,7 +2041,14 @@ impl ContextPillBarLayout {
 
         let inner_pad = (6.0 * s).round().max(4.0);
         let gap = (3.5 * s).round().max(2.5);
-        let tag_w = (30.0 * s).round().max(22.0);
+        let show_tag_label = model.center_icon == '🔒' && !model.tag.trim().is_empty();
+        let tag_w = if show_tag_label {
+            let full_tag = format!("{} {}", model.center_icon, model.tag.trim());
+            let tw = font.measure_text_width(&full_tag, (12.4 * s) as f32) as f64;
+            (tw + 14.0 * s).round().max(54.0 * s)
+        } else {
+            (30.0 * s).round().max(22.0)
+        };
         let close_w = (26.0 * s).round().max(20.0);
 
         let max_avail_w = (screen_w.saturating_sub(16) as f64).max(220.0);
@@ -2330,15 +2363,30 @@ pub fn draw_context_pill_bar(
 
     // 左侧情境微标 + 极细竖向分隔线
     let (tx, ty, tw, th) = scale_rect(layout.tag_rect, out_scale);
-    let ico_s = model.center_icon.to_string();
-    font.draw_centered_text(
-        &mut pixmap.as_mut(),
-        &ico_s,
-        tx + tw * 0.48,
-        ty + th * 0.50,
-        14.0 * s,
-        tint_col,
-    );
+    if model.center_icon == '🔒' && !model.tag.trim().is_empty() {
+        let tag_r = (7.0 * layout.scale).clamp(5.5, 10.0) * out_scale;
+        fill_rounded_rect(pixmap, tx, ty, tw, th, tag_r, tint_col.with_alpha(30));
+        let full_tag = format!("{} {}", model.center_icon, model.tag.trim());
+        font.draw_text_fitted(
+            &mut pixmap.as_mut(),
+            &full_tag,
+            tx + tw * 0.50,
+            ty + th * 0.51,
+            12.4 * s,
+            tw - 6.0 * out_scale,
+            tint_col,
+        );
+    } else {
+        let ico_s = model.center_icon.to_string();
+        font.draw_centered_text(
+            &mut pixmap.as_mut(),
+            &ico_s,
+            tx + tw * 0.48,
+            ty + th * 0.50,
+            14.0 * s,
+            tint_col,
+        );
+    }
     draw_line(
         pixmap,
         tx + tw + 0.5 * out_scale,
@@ -11701,6 +11749,59 @@ mod tests {
             );
             assert!(px.data().chunks_exact(4).any(|p| p[3] > 0));
         }
+
+        // 验证「🔒 密码」安全护盾胶囊条自动扩展左侧标签区并渲染矢量锁图标
+        let secure_model = ContextRingModel {
+            center_icon: '🔒',
+            tag: "密码".into(),
+            tint: ContextThemeTint::UndoShield,
+            items: vec![
+                RingSectorItem::new("📋 粘贴", "paste", CapsuleActionStyle::Primary),
+                RingSectorItem::new("⌨ 87键", "ctx:toggle_keyboard", CapsuleActionStyle::Normal),
+            ],
+            anchor_click: Some((420.0, 260.0)),
+        };
+        let secure_pill = ContextPillBarLayout::compute(
+            &secure_model,
+            1.0,
+            1696,
+            1200,
+            (1580, 500, 68),
+            None,
+            &font,
+        );
+        assert!(
+            secure_pill.tag_rect.2 > pill.tag_rect.2,
+            "password pill tag_rect should widen to display '🔒 密码'"
+        );
+        let palette = AppConfig::default().resolve_palette();
+        let mut lock_px = Pixmap::new(48, 48).unwrap();
+        font.draw_centered_text(
+            &mut lock_px.as_mut(),
+            "🔒",
+            24.0,
+            24.0,
+            22.0,
+            RgbaColor::new(251, 191, 36, 255),
+        );
+        assert!(
+            lock_px.data().chunks_exact(4).any(|p| p[3] > 0),
+            "vector padlock icon '🔒' must render visible pixels"
+        );
+        let mut sec_px = Pixmap::new(secure_pill.surf_w * 2, secure_pill.surf_h * 2).unwrap();
+        draw_context_pill_bar(
+            &mut sec_px,
+            2.0,
+            &secure_pill,
+            &secure_model,
+            None,
+            None,
+            None,
+            false,
+            &palette,
+            &font,
+        );
+        assert!(sec_px.data().chunks_exact(4).any(|p| p[3] > 0));
     }
 
     #[test]

@@ -388,6 +388,15 @@ pub struct VirtualInputEngine {
     vk_locked_mods: u32,
     /// 当前按住未抬起的长按语音组合键 (mods, keycode)
     held_chord: Option<(u32, u32)>,
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub test_committed_texts: Vec<String>,
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub test_injected_texts: Vec<(String, bool)>,
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub test_key_chords: Vec<(u32, u32)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -405,6 +414,12 @@ impl VirtualInputEngine {
             vk_depressed_mods: 0,
             vk_locked_mods: 0,
             held_chord: None,
+            #[cfg(test)]
+            test_committed_texts: Vec::new(),
+            #[cfg(test)]
+            test_injected_texts: Vec::new(),
+            #[cfg(test)]
+            test_key_chords: Vec::new(),
         }
     }
 
@@ -654,6 +669,11 @@ impl VirtualInputEngine {
         self.release_all_vk_keys();
     }
 
+    #[allow(dead_code)]
+    pub fn is_holding_chord(&self) -> bool {
+        self.held_chord.is_some()
+    }
+
     pub fn hold_chord_down(&mut self, conn: &PlatformConn, mods: u32, keycode: u32) {
         self.ensure_keymap();
         if self.held_chord.is_some() {
@@ -662,6 +682,10 @@ impl VirtualInputEngine {
         let saved_locked = self.vk_locked_mods;
         self.release_all_vk_keys();
         let Some(vk) = &self.vkeyboard else {
+            #[cfg(test)]
+            {
+                self.held_chord = Some((mods, keycode));
+            }
             return;
         };
         let t = self.now_ms();
@@ -733,6 +757,8 @@ impl VirtualInputEngine {
     }
 
     pub fn send_key_chord(&mut self, conn: &PlatformConn, mods: u32, keycode: u32) {
+        #[cfg(test)]
+        self.test_key_chords.push((mods, keycode));
         self.ensure_keymap();
         let saved_locked = self.vk_locked_mods;
         self.release_all_vk_keys();
@@ -783,6 +809,7 @@ impl VirtualInputEngine {
         let _ = conn.flush();
     }
 
+    #[allow(dead_code)]
     pub fn type_ascii_sequence(&mut self, conn: &PlatformConn, text: &str) -> bool {
         let mut seq = Vec::with_capacity(text.len());
         for ch in text.chars() {
@@ -832,6 +859,7 @@ impl VirtualInputEngine {
     }
 
     /// Wayland 零剪贴板 Unicode Keysym 动态注入（借鉴 `wtype`，直接上传临时 `Uxxxx` XKB Keymap 敲击）
+    #[allow(dead_code)]
     pub fn type_unicode_via_xkb(&mut self, conn: &PlatformConn, text: &str) -> bool {
         if text.is_empty() {
             return true;
@@ -1230,6 +1258,15 @@ pub struct VirtualInputEngine {
     vk_depressed_mods: u32,
     vk_locked_mods: u32,
     held_chord: Option<(u32, u32)>,
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub test_committed_texts: Vec<String>,
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub test_injected_texts: Vec<(String, bool)>,
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub test_key_chords: Vec<(u32, u32)>,
 }
 
 #[cfg(target_os = "macos")]
@@ -1255,6 +1292,12 @@ impl VirtualInputEngine {
             vk_depressed_mods: 0,
             vk_locked_mods: 0,
             held_chord: None,
+            #[cfg(test)]
+            test_committed_texts: Vec::new(),
+            #[cfg(test)]
+            test_injected_texts: Vec::new(),
+            #[cfg(test)]
+            test_key_chords: Vec::new(),
         }
     }
 
@@ -1594,6 +1637,11 @@ impl VirtualInputEngine {
         self.release_all_vk_keys();
     }
 
+    #[allow(dead_code)]
+    pub fn is_holding_chord(&self) -> bool {
+        self.held_chord.is_some()
+    }
+
     pub fn hold_chord_down(&mut self, _conn: &PlatformConn, mods: u32, keycode: u32) {
         if self.held_chord.is_some() {
             self.hold_chord_up(None);
@@ -1644,6 +1692,8 @@ impl VirtualInputEngine {
     }
 
     pub fn send_key_chord(&mut self, _conn: &PlatformConn, mods: u32, keycode: u32) {
+        #[cfg(test)]
+        self.test_key_chords.push((mods, keycode));
         let saved_locked = self.vk_locked_mods;
         self.release_all_vk_keys();
         self.vk_locked_mods = saved_locked;
@@ -1681,6 +1731,7 @@ impl VirtualInputEngine {
         }
     }
 
+    #[allow(dead_code)]
     pub fn type_ascii_sequence(&mut self, _conn: &PlatformConn, text: &str) -> bool {
         let mut seq = Vec::with_capacity(text.len());
         for ch in text.chars() {

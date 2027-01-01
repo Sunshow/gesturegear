@@ -367,6 +367,8 @@ pub struct T9Engine {
     pub filters: Vec<PinyinFilter>,
     pub preedit_display: String,
     pub user_dict: UserT9Dict,
+    /// 外部处于密码框 / SecureEventInput 安全态时禁止写入个人词库 `t9_user.tsv` 与记忆上屏词
+    pub suppress_user_dict_learning: bool,
 }
 
 impl T9Engine {
@@ -396,6 +398,7 @@ impl T9Engine {
             filters: Vec::new(),
             preedit_display: String::new(),
             user_dict,
+            suppress_user_dict_learning: false,
         }
     }
 
@@ -904,13 +907,15 @@ impl T9Engine {
             full_syls.extend_from_slice(&cand.syllable_ids);
 
             if self.sub_mode == T9SubMode::ZhT9 {
-                if !cand.syllable_ids.is_empty() && !cand.is_full_sentence {
-                    self.user_dict.record_commit(&cand.text, &cand.syllable_ids);
+                if !self.suppress_user_dict_learning {
+                    if !cand.syllable_ids.is_empty() && !cand.is_full_sentence {
+                        self.user_dict.record_commit(&cand.text, &cand.syllable_ids);
+                    }
+                    if !full_syls.is_empty() && full_text.chars().count() <= 6 {
+                        self.user_dict.record_commit(&full_text, &full_syls);
+                    }
+                    self.last_committed_word = cand.text;
                 }
-                if !full_syls.is_empty() && full_text.chars().count() <= 6 {
-                    self.user_dict.record_commit(&full_text, &full_syls);
-                }
-                self.last_committed_word = cand.text;
             } else if self.sub_mode == T9SubMode::EnT9 {
                 self.consume_oneshot_shift();
             }
@@ -1887,5 +1892,50 @@ mod tests {
             T9Output::None
         );
         assert_eq!(eng.on_space(), T9Output::CommitText("b".into()));
+    }
+
+    #[test]
+    fn secure_mode_suppresses_user_dict_disk_writes_and_clears_residual_composition() {
+        let tmp_tsv = std::env::temp_dir().join(format!(
+            "gesturegear-test-t9-secure-{}.tsv",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp_tsv);
+
+        let mut dict = UserT9Dict {
+            path: Some(tmp_tsv.clone()),
+            ..UserT9Dict::default()
+        };
+        dict.record_commit("测试", &[10, 20]);
+        let initial_disk = fs::read_to_string(&tmp_tsv).expect("initial user dict persisted");
+        assert!(initial_disk.contains("测试\t"));
+
+        let mut eng = T9Engine::with_user_dict(dict);
+        eng.suppress_user_dict_learning = true;
+        let t0 = Instant::now();
+        for d in [6, 4, 4, 2, 6] {
+            eng.on_digit_key(d, t0);
+        }
+        assert!(eng.is_composing());
+        let out = eng.commit_candidate(0);
+        assert!(matches!(out, T9Output::CommitText(ref s) if !s.is_empty()));
+
+        let after_secure_disk = fs::read_to_string(&tmp_tsv).expect("tsv still readable");
+        assert_eq!(
+            after_secure_disk, initial_disk,
+            "secure mode must never append committed words to t9_user.tsv"
+        );
+        assert!(eng.last_committed_word.is_empty());
+
+        for d in [6, 4] {
+            eng.on_digit_key(d, t0);
+        }
+        assert!(eng.is_composing());
+        eng.clear_composition();
+        assert!(!eng.is_composing());
+        assert!(eng.candidates.is_empty());
+        assert!(eng.preedit_display.is_empty());
+
+        let _ = fs::remove_file(&tmp_tsv);
     }
 }
