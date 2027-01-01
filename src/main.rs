@@ -7,6 +7,7 @@ mod config_ui;
 mod context;
 mod input;
 mod keyboard;
+mod linux_tray;
 #[cfg(target_os = "macos")]
 mod macos;
 mod modes;
@@ -283,11 +284,19 @@ fn run_linux(cfg: AppConfig, reset_pos: bool, config_path: std::path::PathBuf) {
         }
     }
     state.updater.start();
+    let _linux_tray = linux_tray::spawn_linux_tray(
+        state.is_ball_hidden(),
+        autostart::query_state().is_enabled(),
+        state.updater.status().tray_menu_label(),
+    );
 
     while state.running && !STOP_REQUESTED.load(Ordering::Relaxed) {
         if let Err(e) = event_queue.dispatch_pending(&mut state) {
             eprintln!("[gesturegear] 事件派发错误: {}", e);
             break;
+        }
+        while let Some(tray_ev) = linux_tray::pop_event() {
+            state.handle_tray_event(tray_ev, &conn, &qh);
         }
         state.tick_timers_and_render(&conn, &qh);
         if !state.running || STOP_REQUESTED.load(Ordering::Relaxed) {

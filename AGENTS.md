@@ -6,7 +6,7 @@
 
 - **核心渲染与逻辑**：纯 Rust 2021（`tiny-skia` + `ab_glyph` 2x/3x HiDPI 矢量直绘，`serde` + `toml` 配置与布局持久化）。
 - **macOS 原生层**（`src/macos.rs` + `src/macos_bridge.m`）：Cocoa 非激活 `NSPanel`（`GGPanel`）、菜单栏 `NSStatusItem`、Accessibility 无障碍实时感知（`AXObserver` + `AXUIElement`）与 CoreGraphics `CGEvent` 键鼠/手势事件。
-- **Linux 原生层**（`src/app.rs` + `src/input.rs`）：Wayland 原生协议（`zwlr_layer_shell_v1`、`zwlr_virtual_pointer_v1`、`zwp_virtual_keyboard_v1`，免 root / 免 `/dev/uinput`）。
+- **Linux 原生层**（`src/app.rs` + `src/input.rs` + `src/linux_tray.rs`）：Wayland 原生协议（`zwlr_layer_shell_v1`、`zwlr_virtual_pointer_v1`、`zwp_virtual_keyboard_v1`，免 root / 免 `/dev/uinput`）与纯 Rust D-Bus `StatusNotifierItem`（SNI）+ `dbusmenu` 顶栏系统托盘。
 
 ---
 
@@ -64,6 +64,7 @@
 - `src/main.rs` — CLI 参数解析、单实例文件锁、信号处理与跨平台事件循环入口
 - `src/app.rs` — 多浮层窗口生命周期、触控/鼠标手势状态机、多面板组合布局记忆与主渲染调度
 - `src/macos.rs` / `src/macos_bridge.m` — macOS 原生桥接（`GGPanel` 非激活浮层、菜单栏托盘、`AXObserver`/`AXUIElement` 上下文感知、底部小白条边缘手势与 `CGEvent` 注入）
+- `src/linux_tray.rs` — Linux 顶栏系统托盘（纯 Rust D-Bus `StatusNotifierItem` + `dbusmenu`、多尺寸高清矢量图标 ARGB32 直绘与事件唤醒）
 - `src/input.rs` / `src/action.rs` — 跨平台虚拟键鼠引擎、动作指令解析与防冲突文本上屏
 - `src/context.rs` — 智能情境感应引擎（Finder 七大细分场景、选中文本、输入框聚焦、窗口分屏控制与按 App 自定义专属场景）
 - `src/nine_grid.rs` / `src/nine_grid_render.rs` / `src/t9_engine.rs` / `src/t9_dict.rs` — 内置中英双语 T9 九宫格输入法词库、DAG + Viterbi 整句组词引擎、滑行微手势与界面渲染
