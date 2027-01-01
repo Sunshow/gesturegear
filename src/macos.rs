@@ -66,6 +66,15 @@ pub const GG_WIN_ACT_NEXT_DISPLAY: u32 = 9;
 pub const GG_WIN_ACT_CLOSE: u32 = 10;
 
 #[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct GgMacScreenshotStatus {
+    pub change_count: i64,
+    pub escape_seq: u64,
+    pub picker_running: bool,
+    pub new_image: bool,
+}
+
+#[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GgMacContextRaw {
     pub front_pid: i32,
@@ -204,6 +213,7 @@ extern "C" {
     pub fn gg_macos_get_frontmost_window_center(out_x: *mut f64, out_y: *mut f64) -> bool;
     pub fn gg_macos_close_frontmost_window() -> bool;
 
+    pub fn gg_macos_screenshot_status(previous_count: i64) -> GgMacScreenshotStatus;
     pub fn gg_macos_clipboard_snapshot() -> *mut c_void;
     pub fn gg_macos_clipboard_set_utf8(utf8_ptr: *const u8, utf8_len: usize) -> i64;
     pub fn gg_macos_clipboard_schedule_restore(

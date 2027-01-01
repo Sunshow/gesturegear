@@ -93,7 +93,8 @@ use crate::render::{
     selection_handle_window_origin, settings_active_items_for_view, settings_library_for_nav,
     ContextOverlayLayout, ContextPillBarLayout, ContextRingLayout, FontRenderer,
     HomeBarVisualState, RadialHit, RadialLayout, SettingsCenterViewState, SettingsEditField,
-    SettingsHit, SettingsNavTarget, SettingsRightTab, SettingsUiLayout, TrackpadHit, TrackpadZones,
+    SettingsHit, SettingsNavTarget, SettingsRightTab, SettingsUiLayout, TrackpadHit,
+    TrackpadShortcutFeedback, TrackpadZones,
     HOME_BAR_GRAB_H, HOME_BAR_GRAB_W, HOME_BAR_WIN_H, HOME_BAR_WIN_W, SEL_HANDLE_H, SEL_HANDLE_W,
     SETTINGS_ITEM_STYLES, THEME_PRESETS, TRACKPAD_MIN_SCALE,
 };
@@ -816,6 +817,9 @@ struct TrackpadTouchPoint {
     max_move: f64,
 }
 
+#[cfg(target_os = "macos")]
+mod screenshot;
+
 struct TrackpadState {
     window: LayerWindow,
     zones: TrackpadZones,
@@ -830,6 +834,8 @@ struct TrackpadState {
     double_tap_dragging: bool,
     btn_left_finger_held: bool,
     right_flash_until: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    screenshot: Option<screenshot::Screenshot>,
     voice_touch_id: Option<i32>,
     voice_flash_until: Option<Instant>,
     touch_indicator: Option<(f32, f32)>,
@@ -1611,8 +1617,13 @@ impl AppState {
             min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
         }
 
-        // 2. 虚拟触控板右键与语音高亮恢复定时器
+        // 2. 虚拟触控板截图提示、右键与语音高亮定时器
         if let Some(tp) = &self.trackpad_state {
+            #[cfg(target_os = "macos")]
+            if let Some(shot) = tp.screenshot {
+                let rem = shot.next_check.saturating_duration_since(now);
+                min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
+            }
             if let Some(until) = tp.right_flash_until {
                 let rem = until.saturating_duration_since(now);
                 min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
@@ -1816,8 +1827,10 @@ impl AppState {
         let now = Instant::now();
         self.advance_ball_long_press(now, qh);
 
-        // 2. 检查虚拟触控板右键与语音闪烁复位
+        // 2. 检查虚拟触控板截图提示、右键与语音闪烁复位
         if let Some(tp) = &mut self.trackpad_state {
+            #[cfg(target_os = "macos")]
+            tp.tick_screenshot(now);
             if let Some(until) = tp.right_flash_until {
                 if now >= until {
                     tp.right_flash_until = None;
@@ -2193,11 +2206,17 @@ impl AppState {
             if tp.window.needs_redraw && tp.window.configured && !tp.window.configure_inflight {
                 let zones = tp.zones;
                 let shortcuts = &self.config.trackpad.shortcuts;
-                let pressed = tp
-                    .touches
-                    .values()
-                    .map(|p| p.zone)
-                    .find(|hit| hit.is_shortcut());
+                let feedback = TrackpadShortcutFeedback {
+                    pressed: tp
+                        .touches
+                        .values()
+                        .map(|p| p.zone)
+                        .find(|hit| hit.is_shortcut()),
+                    #[cfg(target_os = "macos")]
+                    screenshot: tp.screenshot.map(|s| s.hint),
+                    #[cfg(target_os = "linux")]
+                    screenshot: None,
+                };
                 let left_held = self.input_engine.left_pressed;
                 let drag_locked = self.input_engine.drag_locked;
                 let right_flash = tp.right_flash_until.is_some();
@@ -2217,7 +2236,7 @@ impl AppState {
                         s,
                         &zones,
                         shortcuts,
-                        pressed,
+                        feedback,
                         left_held,
                         drag_locked,
                         right_flash,
@@ -5896,6 +5915,8 @@ impl AppState {
                 double_tap_dragging: false,
                 btn_left_finger_held: false,
                 right_flash_until: None,
+                #[cfg(target_os = "macos")]
+                screenshot: None,
                 voice_touch_id: None,
                 voice_flash_until: None,
                 touch_indicator: None,
@@ -8383,6 +8404,12 @@ impl AppState {
         }
 
         if let Some(action) = shortcut {
+            #[cfg(target_os = "macos")]
+            if let Some(tp) = &mut self.trackpad_state {
+                if !tp.prepare_screenshot_action(&action) {
+                    return;
+                }
+            }
             self.dispatch_radial_action(&action, conn, qh);
         }
         if let Some(sc) = scale_request {

@@ -455,6 +455,7 @@ static void gg_queue_direct_touch(GgMacRawEvent ev) {
 
 static id g_global_mouse_monitor = nil;
 static id g_global_key_monitor = nil;
+static uint64_t g_escape_seq = 0;
 static id g_screen_observer = nil;
 static id g_workspace_activate_observer = nil;
 static id g_workspace_space_observer = nil;
@@ -1238,7 +1239,7 @@ void gg_macos_init(void) {
         g_global_key_monitor = [NSEvent
             addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyUp
                                           handler:^(NSEvent *event) {
-                                              (void)event;
+                                              if (event.keyCode == 0x35) g_escape_seq++;
                                               // 键盘操作意味着焦点回到窗口内容，自动退出纯标题栏命中态
                                               g_last_click_valid = false;
                                               gg_schedule_context_notify_with_settle(32, 130);
@@ -2014,6 +2015,30 @@ bool gg_macos_close_frontmost_window(void) {
         AXError pressErr = AXUIElementPerformAction((AXUIElementRef)closeBtn, kAXPressAction);
         CFRelease(closeBtn);
         return pressErr == kAXErrorSuccess;
+    }
+}
+
+typedef struct {
+    int64_t change_count;
+    uint64_t escape_seq;
+    bool picker_running;
+    bool new_image;
+} GgMacScreenshotStatus;
+
+// 只检查剪贴板的版本与类型，不读取截图，也不需要屏幕录制权限。
+static GgMacScreenshotStatus gg_screenshot_status(NSPasteboard *pb, int64_t previous_count) {
+    GgMacScreenshotStatus status = {.change_count = pb.changeCount, .escape_seq = g_escape_seq};
+    if (previous_count < 0) return status;
+    status.picker_running = [NSRunningApplication
+        runningApplicationsWithBundleIdentifier:@"com.apple.screencaptureui"].count > 0;
+    status.new_image = status.change_count != previous_count &&
+                       [pb canReadItemWithDataConformingToTypes:@[@"public.image"]];
+    return status;
+}
+
+GgMacScreenshotStatus gg_macos_screenshot_status(int64_t previous_count) {
+    @autoreleasepool {
+        return gg_screenshot_status(NSPasteboard.generalPasteboard, previous_count);
     }
 }
 

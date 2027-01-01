@@ -139,6 +139,7 @@ GestureGear 在 **100% 保留原有悬浮球与多面板功能** 的基础上，
 </p>
 
 - **悬浮快捷栏** 位于标题栏上方，随触控板一起移动和缩放。默认提供 `Esc`、`复制`、`粘贴`、`截图` 和 `回车`。在原按键上松手即可执行，滑出按键取消。点触控板的 **⚙ → 快捷栏**，或从 **偏好设置 → 触控与小白条 → 快捷栏** 进入编辑器，可增删、排序、修改名称、动作和配色。超过六个按键时，点最右侧的页码循环翻页。关闭快捷栏会保留按键配置。
+- **macOS 选区截图** 点「截图」后，按键保持高亮，触控区显示框选提示。按住左键拖动框选，松开后选区会复制到剪贴板，可直接点「粘贴」或按 `⌘V`。按 `Esc` 取消截图。
 - **三种无痛跨行文本框选方式**：
   1. **一键 `[拖选锁定]`（最适合平板长文本）**：点击底部 `[拖选锁定]` 即可持续锁住鼠标左键按下状态，手指可抬起分多笔从容滑过长段代码或跨屏终端输出，再点一次 `[拖选中]` 或轻触触控板即可释放完成框选；
   2. **双指实体按键配合**：一指按住底部 `[左键]` 不放，另一指在主触控区滑动框选；
@@ -622,7 +623,7 @@ action = "settings"         # 打开统一设置面板
 | `clear_input` / `clear_line` | 一次清空当前整行文字或整个输入区（终端内发送 `Ctrl+U` + `Ctrl+K`，macOS GUI 应用内自动发送 `⌘A` + `Backspace`） |
 | `seq:<动作1>;<动作2>` | 按顺序组合执行多个动作（如 `seq:key:CTRL+U;submit:/compact`） |
 | `copy` / `paste` | 跨平台智能复制粘贴（macOS 发送 `⌘C/V`；Linux 终端发 `Ctrl+Shift+C/V`，普通应用发 `Ctrl+C/V`） |
-| `screenshot` | macOS 发送 `⇧⌘4` 启动区域截图。Linux 发送 `Print`，需在桌面环境或 Hyprland 中绑定截图工具 |
+| `screenshot` | macOS 发送 `⌃⇧⌘4`，把选区复制到剪贴板。如需保存文件可将动作改为 `key:SHIFT+CMD+4`。Linux 发送 `Print`，截图去向由桌面环境决定，Hyprland 可绑定 `hyprshot -m region --clipboard-only` |
 | `cut` / `select_all` / `save` / `find` | macOS 发送 `⌘X / ⌘A / ⌘S / ⌘F`；Linux 发送 `Ctrl+X / A / S / F` |
 | `new_tab` / `close_tab` | macOS 发送 `⌘T / ⌘W`；Linux 终端发 `Ctrl+Shift+T/W`，普通应用发 `Ctrl+T/W` |
 | `undo` / `redo` | macOS 发送 `⌘Z / ⇧⌘Z`；Linux 发送 `Ctrl+Z` / 重做（普通窗口 `Ctrl+Shift+Z`，终端 `Ctrl+Y`） |

@@ -40,6 +40,24 @@ int main(void) {
             return 1;
         }
 
+        // A private pasteboard keeps the user's clipboard untouched.
+        NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName];
+        [pb clearContents];
+        [pb setData:[NSData data] forType:NSPasteboardTypePNG];
+        GgMacScreenshotStatus baseline = gg_screenshot_status(pb, -1);
+        bool oldImage = gg_screenshot_status(pb, baseline.change_count).new_image;
+        [pb clearContents];
+        [pb setString:@"plain text" forType:NSPasteboardTypeString];
+        bool text = gg_screenshot_status(pb, baseline.change_count).new_image;
+        [pb clearContents];
+        [pb setData:[NSData data] forType:NSPasteboardTypeTIFF];
+        bool newImage = gg_screenshot_status(pb, baseline.change_count).new_image;
+        [pb releaseGlobally];
+        if (oldImage || text || !newImage) {
+            fprintf(stderr, "Incorrect screenshot pasteboard change detection\n");
+            return 1;
+        }
+
         GGView *view = [[GGView alloc] initWithFrame:NSMakeRect(0, 0, 68, 68)];
         GGDirectTouch *recognizer = [[GGDirectTouch alloc] initWithTarget:nil action:nil];
         recognizer.allowedTouchTypes = NSTouchTypeMaskDirect;

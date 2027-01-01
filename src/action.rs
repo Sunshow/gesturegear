@@ -220,7 +220,7 @@ pub fn execute_action_with_policy(
         }
         "screenshot" => {
             #[cfg(target_os = "macos")]
-            engine.send_key_chord(conn, MOD_SHIFT | MOD_SUPER, KEY_4);
+            engine.send_key_chord(conn, MOD_CTRL | MOD_SHIFT | MOD_SUPER, KEY_4);
             #[cfg(target_os = "linux")]
             engine.send_key_chord(conn, 0, KEY_SYSRQ);
         }
