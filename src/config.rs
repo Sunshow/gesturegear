@@ -434,7 +434,7 @@ pub struct TrackpadConfig {
     pub show_voice_button: bool,
     /// 关闭时保留已配置的按键和顺序。
     pub show_shortcut_bar: bool,
-    /// 触控板顶栏下方的独立快捷键，留空时不占空间。
+    /// 触控板标题栏上方的悬浮快捷键，留空时不占空间。
     pub shortcuts: Vec<ContextActionItemConfig>,
     /// 右侧单指滚轮条宽度（逻辑像素）
     pub scroll_strip_width: f64,

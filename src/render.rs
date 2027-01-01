@@ -1418,13 +1418,33 @@ pub fn draw_glass_panel_frame(
     highlight_active: bool,
     palette: &ResolvedPalette,
 ) {
+    draw_glass_frame_in(
+        pixmap,
+        (0.0, 0.0, w, h),
+        radius,
+        out_scale,
+        highlight_active,
+        palette,
+    );
+}
+
+fn draw_glass_frame_in(
+    pixmap: &mut Pixmap,
+    (x, y, w, h): (f32, f32, f32, f32),
+    radius: f32,
+    out_scale: f32,
+    highlight_active: bool,
+    palette: &ResolvedPalette,
+) {
     let inset = 1.0 * out_scale;
+    let left = x + inset;
+    let top = y + inset;
     let fw = (w - inset * 2.0).max(4.0);
     let fh = (h - inset * 2.0).max(4.0);
     fill_vertical_gradient_rrect(
         pixmap,
-        inset,
-        inset,
+        left,
+        top,
         fw,
         fh,
         radius,
@@ -1433,15 +1453,15 @@ pub fn draw_glass_panel_frame(
     );
 
     // 顶边 1px 半透明镜面高光细线
-    let sheen_x0 = inset + radius * 0.72;
-    let sheen_x1 = inset + fw - radius * 0.72;
+    let sheen_x0 = left + radius * 0.72;
+    let sheen_x1 = left + fw - radius * 0.72;
     if sheen_x1 > sheen_x0 {
         draw_line(
             pixmap,
             sheen_x0,
-            inset + 1.0 * out_scale,
+            top + 1.0 * out_scale,
             sheen_x1,
-            inset + 1.0 * out_scale,
+            top + 1.0 * out_scale,
             1.0 * out_scale,
             palette.hairline_top,
         );
@@ -1452,7 +1472,7 @@ pub fn draw_glass_panel_frame(
     } else {
         (palette.outer_border, 1.0 * out_scale)
     };
-    stroke_rounded_rect(pixmap, inset, inset, fw, fh, radius, border_w, border_col);
+    stroke_rounded_rect(pixmap, left, top, fw, fh, radius, border_w, border_col);
 }
 
 /// 绘制现代无粗框微立体键帽 / 卡片底面（带 1.2px 柔和底沉降阴影与极淡边缘）
@@ -2975,6 +2995,8 @@ pub struct TrackpadZones {
     pub scale: f64,
     pub width: f64,
     pub height: f64,
+    /// 主面板在透明窗口中的起点。悬浮快捷栏和间隙均位于此坐标上方。
+    pub header_y: f64,
     pub header_h: f64,
     pub close_btn: (f64, f64, f64, f64),  // x, y, w, h
     pub zoom_out_btn: (f64, f64, f64, f64),
@@ -3064,13 +3086,13 @@ impl TrackpadZones {
         } else {
             0
         };
-        let shortcut_h = (34.0 * s).round().max(24.0);
-        let extra_h = if shortcut_count == 0 {
-            0.0
+        let (shortcut_h, shortcut_gap) = if shortcut_count == 0 {
+            (0.0, 0.0)
         } else {
-            shortcut_h + (8.0 * s).round()
+            ((36.0 * s).round().max(24.0), (6.0 * s).round().max(4.0))
         };
-        let body_h = (cfg.height as f64 * s).round().max(130.0) + extra_h;
+        let header_y = shortcut_h + shortcut_gap;
+        let body_h = (cfg.height as f64 * s).round().max(130.0) + header_y;
         let footer_h = (16.0 * s).max(12.0);
         let h = body_h + footer_h;
 
@@ -3078,8 +3100,7 @@ impl TrackpadZones {
         let pad_margin = (10.0 * s).round().max(5.0);
         let btn_h = (42.0 * s).round().max(26.0);
         let btn_y = body_h - pad_margin - btn_h;
-        let shortcut_y = header_h + (4.0 * s).max(2.0);
-        let pad_y = shortcut_y + extra_h;
+        let pad_y = header_y + header_h + (4.0 * s).max(2.0);
         let pad_h = (btn_y - (8.0 * s).max(4.0) - pad_y).max(48.0);
 
         let scroll_w = cfg.scroll_strip_width.clamp(26.0, 64.0) * s;
@@ -3092,8 +3113,9 @@ impl TrackpadZones {
 
         // 极简触控板顶栏：左侧拖拽条与标题，右侧保留可选 [🎤 语音] 胶囊 + [⌨ 输入工作台] [⚙] [✕]
         let hb_gap = (3.5 * s).max(2.0);
-        let hb_y = (4.0 * s.min(1.0)).max(2.5);
-        let hb_h = (header_h - hb_y * 2.0).max(15.0);
+        let hb_inset = (4.0 * s.min(1.0)).max(2.5);
+        let hb_y = header_y + hb_inset;
+        let hb_h = (header_h - hb_inset * 2.0).max(15.0);
         let right = w - pad_margin;
 
         let close_w = (27.0 * s).round().max(18.0);
@@ -3139,6 +3161,7 @@ impl TrackpadZones {
             scale: s,
             width: w,
             height: h,
+            header_y,
             header_h,
             close_btn,
             zoom_out_btn,
@@ -3146,7 +3169,7 @@ impl TrackpadZones {
             zoom_in_btn,
             voice_btn,
             voice_btn_compact,
-            shortcut_row: (pad_margin, shortcut_y, total_btn_w, shortcut_h),
+            shortcut_row: (pad_margin, 0.0, total_btn_w, shortcut_h),
             shortcut_count,
             shortcut_page: 0,
             switch_keyboard_btn,
@@ -3198,6 +3221,16 @@ impl TrackpadZones {
         Self::clamp_scale_for_screen(cfg, raw, screen_w, screen_h)
     }
 
+    fn shortcut_inset(&self) -> f64 {
+        (4.0 * self.scale).max(2.5)
+    }
+
+    fn shortcut_frame(&self) -> (f64, f64, f64, f64) {
+        let (x, y, w, h) = self.shortcut_row;
+        let inset = self.shortcut_inset();
+        (x - inset, y, w + 2.0 * inset, h)
+    }
+
     fn shortcut_pages(&self) -> usize {
         if self.shortcut_count <= SHORTCUTS_PER_PAGE + 1 {
             1
@@ -3240,6 +3273,19 @@ impl TrackpadZones {
     }
 
     pub fn hit_test(&self, lx: f64, ly: f64) -> TrackpadHit {
+        if ly < self.header_y {
+            // 两端的透明圆角和悬浮条下方的空隙均不响应按键。
+            let (x, y, w, h) = self.shortcut_frame();
+            let r = h * 0.5;
+            let cx = lx.clamp(x + r, x + w - r);
+            if (lx - cx).hypot(ly - y - r) > r - 0.5 {
+                return TrackpadHit::Background;
+            }
+            return self
+                .shortcut_buttons()
+                .find(|&(_, rect)| point_in_rect(lx, ly, rect))
+                .map_or(TrackpadHit::Background, |(hit, _)| hit);
+        }
         if point_in_rect(lx, ly, self.close_btn) {
             return TrackpadHit::CloseBtn;
         }
@@ -3275,14 +3321,8 @@ impl TrackpadZones {
         if point_in_rect(lx, ly, self.settings_btn) {
             return TrackpadHit::SettingsBtn;
         }
-        if ly <= self.header_h {
+        if ly <= self.header_y + self.header_h {
             return TrackpadHit::HeaderDrag;
-        }
-        if self.shortcut_count > 0 && ly < self.pad_rect.1 {
-            return self
-                .shortcut_buttons()
-                .find(|&(_, rect)| point_in_rect(lx, ly, rect))
-                .map_or(TrackpadHit::Background, |(hit, _)| hit);
         }
         if point_in_rect_expanded_tp(lx, ly, self.resize_handle, 4.0, 3.0)
             || (lx >= self.width - 14.0 && ly >= self.height - 22.0)
@@ -3667,16 +3707,24 @@ pub fn draw_trackpad(
     let ts = zones.scale as f32;
     let hs = ts.clamp(0.62, 1.26) * out_scale;
 
-    // 现代毛玻璃微渐变外框
+    // 同一个非激活窗口内分别绘制两块浮层，保留中间的透明间隙。
+    let header_y = zones.header_y as f32 * out_scale;
     let card_r = (16.0 * ts.clamp(0.78, 1.20)) * out_scale;
-    draw_glass_panel_frame(pixmap, w, h, card_r, out_scale, drag_locked || resizing, palette);
+    draw_glass_frame_in(
+        pixmap,
+        (0.0, header_y, w, h - header_y),
+        card_r,
+        out_scale,
+        drag_locked || resizing,
+        palette,
+    );
     if voice_active {
         stroke_rounded_rect(
             pixmap,
             0.6 * out_scale,
-            0.6 * out_scale,
+            header_y + 0.6 * out_scale,
             (w - 1.2 * out_scale).max(4.0),
-            (h - 1.2 * out_scale).max(4.0),
+            (h - header_y - 1.2 * out_scale).max(4.0),
             card_r,
             1.35 * out_scale,
             palette.danger.with_alpha(168),
@@ -3690,7 +3738,7 @@ pub fn draw_trackpad(
     fill_rounded_rect(
         pixmap,
         grip_x,
-        header_h * 0.5 - 1.8 * out_scale,
+        header_y + header_h * 0.5 - 1.8 * out_scale,
         grip_w,
         3.6 * out_scale,
         1.8 * out_scale,
@@ -3716,7 +3764,7 @@ pub fn draw_trackpad(
         &mut pixmap.as_mut(),
         title,
         title_left,
-        header_h * 0.51,
+        header_y + header_h * 0.51,
         14.0 * hs,
         title_max_w,
         title_col,
@@ -3772,40 +3820,15 @@ pub fn draw_trackpad(
         font,
     );
 
-    for (hit, rect) in zones.shortcut_buttons() {
-        let (x, y, w, h) = scale_rect(rect, out_scale);
-        let page_label;
-        let (label, style) = match hit {
-            TrackpadHit::Shortcut(idx) => {
-                let Some(item) = shortcuts.get(idx) else {
-                    continue;
-                };
-                (item.label.as_str(), AgentCardStyle::parse(&item.style))
-            }
-            TrackpadHit::NextShortcutPage => {
-                page_label = format!("{}/{} ›", zones.shortcut_page + 1, zones.shortcut_pages());
-                (page_label.as_str(), AgentCardStyle::Accent)
-            }
-            _ => continue,
-        };
-        let (bg, border, fg, _) =
-            resolve_agent_card_colors(style, pressed_shortcut == Some(hit), false, palette);
-        let radius = 8.0 * hs;
-        fill_rounded_rect(pixmap, x, y, w, h, radius, bg);
-        stroke_rounded_rect(pixmap, x, y, w, h, radius, 0.85 * out_scale, border);
-        let (label, size, _) = font.fit_label(
-            label,
-            14.0 * ts.clamp(0.75, 1.35) * out_scale,
-            w - 6.0 * out_scale,
-            false,
-        );
-        font.draw_centered_text(
-            &mut pixmap.as_mut(),
-            &label,
-            x + w * 0.5,
-            y + h * 0.51,
-            size,
-            fg,
+    if zones.shortcut_count > 0 {
+        draw_trackpad_shortcut_bar(
+            pixmap,
+            out_scale,
+            zones,
+            shortcuts,
+            pressed_shortcut,
+            palette,
+            font,
         );
     }
 
@@ -3894,6 +3917,87 @@ pub fn draw_trackpad(
     );
 
     draw_corner_resize_arc(pixmap, w, h, out_scale, resizing, palette);
+}
+
+fn draw_trackpad_shortcut_bar(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    zones: &TrackpadZones,
+    shortcuts: &[ContextActionItemConfig],
+    pressed_shortcut: Option<TrackpadHit>,
+    palette: &ResolvedPalette,
+    font: &FontRenderer,
+) {
+    let ts = zones.scale as f32;
+    let frame @ (sx, sy, sw, sh) = scale_rect(zones.shortcut_frame(), out_scale);
+    let inset = zones.shortcut_inset() as f32 * out_scale;
+    let radius = sh * 0.5;
+    fill_rounded_rect(
+        pixmap,
+        sx + out_scale,
+        sy + 2.5 * out_scale,
+        sw - 2.0 * out_scale,
+        sh - 0.5 * out_scale,
+        radius,
+        palette.key_shadow,
+    );
+    draw_glass_frame_in(pixmap, frame, radius, out_scale, false, palette);
+
+    let mut prev_plain_right = None;
+    for (hit, rect) in zones.shortcut_buttons() {
+        let (x, y, w, h) = scale_rect(rect, out_scale);
+        let page_label;
+        let (label, style) = match hit {
+            TrackpadHit::Shortcut(idx) => {
+                let Some(item) = shortcuts.get(idx) else {
+                    continue;
+                };
+                (item.label.as_str(), AgentCardStyle::parse(&item.style))
+            }
+            TrackpadHit::NextShortcutPage => {
+                page_label = format!("{}/{} ›", zones.shortcut_page + 1, zones.shortcut_pages());
+                (page_label.as_str(), AgentCardStyle::Accent)
+            }
+            _ => continue,
+        };
+        let pressed = pressed_shortcut == Some(hit);
+        let (bg, border, fg, _) = resolve_agent_card_colors(style, pressed, false, palette);
+        if pressed || style != AgentCardStyle::Normal {
+            prev_plain_right = None;
+            let key_h = h - 2.0 * inset;
+            let key_y = y + inset;
+            fill_rounded_rect(pixmap, x, key_y, w, key_h, key_h * 0.5, bg);
+            stroke_rounded_rect(pixmap, x, key_y, w, key_h, key_h * 0.5, 0.85 * out_scale, border);
+        } else {
+            if let Some(right) = prev_plain_right {
+                let divider = (right + x) * 0.5;
+                draw_line(
+                    pixmap,
+                    divider,
+                    y + h * 0.28,
+                    divider,
+                    y + h * 0.72,
+                    out_scale,
+                    palette.fg_muted.with_alpha(80),
+                );
+            }
+            prev_plain_right = Some(x + w);
+        }
+        let (label, size, _) = font.fit_label(
+            label,
+            14.0 * ts.clamp(0.75, 1.35) * out_scale,
+            w - 6.0 * out_scale,
+            false,
+        );
+        font.draw_centered_text(
+            &mut pixmap.as_mut(),
+            &label,
+            x + w * 0.5,
+            y + h * 0.51,
+            size,
+            fg,
+        );
+    }
 }
 
 fn draw_button(
@@ -10998,7 +11102,8 @@ mod tests {
     fn trackpad_zones_hit_test_distinct_regions() {
         let cfg = TrackpadConfig::default();
         let z = TrackpadZones::compute(&cfg, cfg.scale);
-        assert_eq!(z.hit_test(60.0, 15.0), TrackpadHit::HeaderDrag);
+        assert_eq!(z.hit_test(60.0, 15.0), TrackpadHit::Shortcut(0));
+        assert_eq!(z.hit_test(60.0, z.header_y + 15.0), TrackpadHit::HeaderDrag);
         assert_eq!(
             z.hit_test(z.close_btn.0 + 10.0, z.close_btn.1 + 10.0),
             TrackpadHit::CloseBtn
@@ -11035,19 +11140,38 @@ mod tests {
             for (i, (hit, (x, y, w, h))) in buttons.iter().copied().enumerate() {
                 assert_eq!(hit, TrackpadHit::Shortcut(i));
                 assert!(x >= 0.0 && x + w <= pad.width && w >= 30.0);
-                assert!(y > pad.header_h && y + h < pad.pad_rect.1);
+                assert!(y >= 0.0 && y + h < pad.header_y);
                 assert_eq!(pad.hit_test(x + w * 0.5, y + h * 0.5), hit);
                 assert_eq!(pad.hit_test(x - 1.0, y + h * 0.5), TrackpadHit::Background);
                 assert_eq!(pad.hit_test(x + 1.0, y + h + 1.0), TrackpadHit::Background);
             }
+            let (x, y, w, h) = pad.shortcut_row;
+            assert_eq!(pad.hit_test(x, y + 1.0), TrackpadHit::Background);
+            assert_eq!(pad.hit_test(x + w, y + 1.0), TrackpadHit::Background);
+            let gap_y = (y + h + pad.header_y) * 0.5;
+            for lx in 0..pad.width as u32 {
+                assert_eq!(pad.hit_test(lx as f64, gap_y), TrackpadHit::Background);
+            }
+            assert_eq!(
+                pad.hit_test(x + 10.0, pad.header_y + pad.header_h * 0.5),
+                TrackpadHit::HeaderDrag
+            );
             cfg.show_shortcut_bar = false;
             let hidden = TrackpadZones::compute(&cfg, scale);
             assert_eq!(hidden.shortcut_buttons().count(), 0);
             assert_eq!(pad.width, hidden.width);
-            assert_eq!(pad.voice_btn, hidden.voice_btn);
             let dy = pad.height - hidden.height;
-            assert!(dy > 0.0);
+            assert_eq!(hidden.header_y, 0.0);
+            assert!((pad.header_y - dy).abs() < 0.001);
+            assert_eq!(pad.header_h, hidden.header_h);
             for (on, off) in [
+                (pad.voice_btn.unwrap(), hidden.voice_btn.unwrap()),
+                (
+                    pad.switch_agent_btn.unwrap(),
+                    hidden.switch_agent_btn.unwrap(),
+                ),
+                (pad.settings_btn, hidden.settings_btn),
+                (pad.close_btn, hidden.close_btn),
                 (pad.pad_rect, hidden.pad_rect),
                 (pad.scroll_rect, hidden.scroll_rect),
                 (pad.btn_left, hidden.btn_left),
@@ -11060,6 +11184,7 @@ mod tests {
             cfg.show_shortcut_bar = true;
             cfg.shortcuts.clear();
             let empty = TrackpadZones::compute(&cfg, scale);
+            assert_eq!(empty.header_y, 0.0);
             assert_eq!(empty.height, hidden.height);
             assert_eq!(empty.pad_rect, hidden.pad_rect);
             assert_eq!(empty.shortcut_buttons().count(), 0);
@@ -11182,7 +11307,14 @@ mod tests {
                     &pal,
                     &font,
                 );
-                assert!(px.data().chunks_exact(4).any(|p| p[3] > 0));
+                // 快捷栏和主面板各有独立背景，录音边框也不能连通两块区域。
+                let center = px.width() / 2;
+                let gap_y = (zones.header_y as u32 - 1) * 2;
+                let bar_y = zones.shortcut_row.3 as u32;
+                let title_y = (zones.header_y * 2.0 + zones.header_h) as u32;
+                assert!(px.pixel(center, bar_y).unwrap().alpha() > 0);
+                assert!(px.pixel(center, title_y).unwrap().alpha() > 0);
+                assert!((0..px.width()).all(|x| px.pixel(x, gap_y).unwrap().alpha() == 0));
             }
         }
     }

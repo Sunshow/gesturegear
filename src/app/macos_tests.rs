@@ -397,6 +397,36 @@ fn tap_control(app: &mut AppState, mut ev: GgMacRawEvent) {
 }
 
 #[test]
+fn floating_shortcuts_leave_the_gap_inert_and_the_title_draggable() {
+    let mut app = shortcut_fixture();
+    let tp = app.trackpad_state.as_ref().unwrap();
+    let (x, y) = (tp.window.pos.active_x, tp.window.pos.active_y);
+    let header_y = y as f64 + tp.zones.header_y;
+    let gap = finger(&tp.window, x as f64 + 45.0, header_y - 2.0);
+    let title = finger(&tp.window, gap.global_x, header_y + tp.zones.header_h * 0.5);
+    for (mut ev, draggable) in [(gap, false), (title, true)] {
+        send(&mut app, ev);
+        ev.kind = GG_EV_MOUSE_DRAGGED;
+        ev.global_x += 28.0;
+        ev.global_y += 20.0;
+        send(&mut app, ev);
+        let tp = app.trackpad_state.as_ref().unwrap();
+        assert_eq!(tp.header_grab.is_some(), draggable);
+        let expected = if draggable { (x + 28, y + 20) } else { (x, y) };
+        assert_eq!((tp.window.pos.target_x, tp.window.pos.target_y), expected);
+        assert!(tp.touch_indicator.is_none());
+        ev.kind = if draggable {
+            GG_EV_TOUCH_CANCEL
+        } else {
+            GG_EV_MOUSE_UP
+        };
+        send(&mut app, ev);
+    }
+    assert!(app.input_engine.key_events.is_empty());
+    assert_eq!(app.input_engine.target_cursor, (700.0, 400.0));
+}
+
+#[test]
 fn trackpad_shortcuts_send_one_chord_on_release_and_cancel_outside() {
     let mut app = shortcut_fixture();
     let tp = app.trackpad_state.as_ref().unwrap();
