@@ -3078,6 +3078,8 @@ pub enum TrackpadHit {
     VoiceBtn,
     Shortcut(usize),
     NextShortcutPage,
+    /// 胶囊内的按键间隙，轻点无动作，长按或右键可打开设置。
+    ShortcutGap,
     SwitchKeyboardBtn,
     SwitchNineGridBtn,
     SwitchAgentBtn,
@@ -3093,7 +3095,10 @@ pub enum TrackpadHit {
 
 impl TrackpadHit {
     pub fn is_shortcut(self) -> bool {
-        matches!(self, Self::Shortcut(_) | Self::NextShortcutPage)
+        matches!(
+            self,
+            Self::Shortcut(_) | Self::NextShortcutPage | Self::ShortcutGap
+        )
     }
 }
 
@@ -3332,7 +3337,7 @@ impl TrackpadZones {
             return self
                 .shortcut_buttons()
                 .find(|&(_, rect)| point_in_rect(lx, ly, rect))
-                .map_or(TrackpadHit::Background, |(hit, _)| hit);
+                .map_or(TrackpadHit::ShortcutGap, |(hit, _)| hit);
         }
         if point_in_rect(lx, ly, self.close_btn) {
             return TrackpadHit::CloseBtn;
@@ -11190,7 +11195,7 @@ mod tests {
                 assert!(x >= 0.0 && x + w <= pad.width && w >= 30.0);
                 assert!(y >= 0.0 && y + h < pad.header_y);
                 assert_eq!(pad.hit_test(x + w * 0.5, y + h * 0.5), hit);
-                assert_eq!(pad.hit_test(x - 1.0, y + h * 0.5), TrackpadHit::Background);
+                assert_eq!(pad.hit_test(x - 1.0, y + h * 0.5), TrackpadHit::ShortcutGap);
                 assert_eq!(pad.hit_test(x + 1.0, y + h + 1.0), TrackpadHit::Background);
             }
             let (x, y, w, h) = pad.shortcut_row;

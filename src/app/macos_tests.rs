@@ -1,8 +1,8 @@
 use super::*;
 use crate::macos::{
     GgMacRawEvent, PlatformConn, PlatformQh, GG_DIRECT_TOUCH, GG_EV_KEYBOARD_BOUNDS,
-    GG_EV_MOUSE_DOWN, GG_EV_MOUSE_DRAGGED, GG_EV_MOUSE_UP, GG_EV_SCREEN_CHANGED,
-    GG_EV_TOUCH_CANCEL,
+    GG_EV_MOUSE_DOWN, GG_EV_MOUSE_DRAGGED, GG_EV_MOUSE_UP, GG_EV_RIGHT_MOUSE_DOWN,
+    GG_EV_SCREEN_CHANGED, GG_EV_TOUCH_CANCEL,
 };
 
 fn fixture() -> AppState {
@@ -673,6 +673,173 @@ fn trackpad_shortcut_paging_cancels_old_touches_and_survives_resize() {
         pad.shortcut_buttons().next().unwrap().0,
         TrackpadHit::Shortcut(0)
     );
+}
+
+#[test]
+fn trackpad_shortcut_hold_opens_the_editor_before_release_without_sending_keys() {
+    let mut app = shortcut_fixture();
+    let qh = PlatformQh::new();
+    app.config.long_press_ms = 480;
+    let tp = app.trackpad_state.as_ref().unwrap();
+    let shot = finger_on(&tp.window, tp.zones.shortcut_buttons().nth(3).unwrap().1);
+    send(&mut app, shot);
+    let (id, deadline) = app.next_shortcut_hold().unwrap();
+    let down = app.trackpad_state.as_ref().unwrap().touches[&id].down_at;
+    assert_eq!(deadline - down, Duration::from_millis(480));
+    assert!((1..=480).contains(&app.next_timeout_ms()));
+    app.advance_shortcut_hold(deadline - Duration::from_millis(1), &qh);
+    assert!(app.settings_state.is_none());
+    app.advance_shortcut_hold(deadline, &qh);
+    let st = app.settings_state.as_ref().unwrap();
+    assert_eq!(st.view.nav, SettingsNavTarget::TrackpadShortcuts);
+    assert_eq!(st.view.right_tab, SettingsRightTab::Editor);
+    assert_eq!(st.view.selected_item_idx, 3);
+    assert!(app.next_shortcut_hold().is_none());
+    // Even closing the settings before lifting the finger cannot fire the shortcut.
+    app.close_settings_window();
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            ..shot
+        },
+    );
+    assert!(app.settings_state.is_none());
+    assert!(app.input_engine.key_events.is_empty());
+    tap_control(&mut app, shot);
+    assert!(!app.input_engine.key_events.is_empty());
+}
+
+#[test]
+fn trackpad_shortcut_right_click_selects_the_paged_item_and_reuses_settings() {
+    let mut app = shortcut_fixture();
+    let qh = PlatformQh::new();
+    app.config
+        .trackpad
+        .shortcuts
+        .resize(10, ContextActionItemConfig::new("Tab", "key:TAB", "normal"));
+    app.refresh_trackpad_zones(&qh);
+    app.apply_trackpad_scale(0.75, false);
+    let tp = app.trackpad_state.as_mut().unwrap();
+    tp.zones.next_shortcut_page();
+    let (_, key) = tp
+        .zones
+        .shortcut_buttons()
+        .find(|(hit, _)| *hit == TrackpadHit::Shortcut(9))
+        .unwrap();
+    let right = |rect| GgMacRawEvent {
+        kind: GG_EV_RIGHT_MOUSE_DOWN,
+        flags: 0,
+        ..finger_on(&tp.window, rect)
+    };
+    let button = right(key);
+    let pager = right(tp.zones.shortcut_buttons().last().unwrap().1);
+    let outside = [
+        right(tp.zones.pad_rect),
+        right(tp.zones.settings_btn),
+        right((1.0, 0.0, 1.0, 1.0)),
+        right((50.0, tp.zones.header_y - 2.0, 1.0, 1.0)),
+        GgMacRawEvent {
+            win_id: button.win_id + 1,
+            ..button
+        },
+    ];
+    for ev in outside {
+        send(&mut app, ev);
+        assert!(app.settings_state.is_none());
+    }
+    app.open_settings_at_nav(&qh, SettingsNavTarget::General, true);
+    let settings_id = app.settings_state.as_ref().unwrap().window.win_id;
+    send(&mut app, button);
+    let st = app.settings_state.as_ref().unwrap();
+    assert_eq!(st.window.win_id, settings_id);
+    assert_eq!(st.view.nav, SettingsNavTarget::TrackpadShortcuts);
+    assert_eq!(st.view.right_tab, SettingsRightTab::Editor);
+    assert_eq!(st.view.selected_item_idx, 9);
+    assert!(st.layout.active_slots.iter().any(|slot| slot.item_idx == 9));
+    send(&mut app, pager);
+    assert_eq!(
+        app.settings_state.as_ref().unwrap().view.right_tab,
+        SettingsRightTab::Library
+    );
+    let tp = app.trackpad_state.as_ref().unwrap();
+    assert_eq!(
+        tp.zones.shortcut_buttons().next().unwrap().0,
+        TrackpadHit::Shortcut(5)
+    );
+    assert!(app.input_engine.key_events.is_empty());
+}
+
+#[test]
+fn trackpad_shortcut_hold_cancels_on_motion_and_handles_a_delayed_release() {
+    let mut app = shortcut_fixture();
+    let qh = PlatformQh::new();
+    let tp = app.trackpad_state.as_ref().unwrap();
+    let (_, rect) = tp.zones.shortcut_buttons().last().unwrap();
+    let mut enter = finger_on(&tp.window, rect);
+    let mut gap = finger_on(&tp.window, (rect.0 - 4.0, rect.1, 2.0, rect.3));
+    for offset in [18.0, -rect.2] {
+        send(&mut app, enter);
+        send(
+            &mut app,
+            GgMacRawEvent {
+                kind: GG_EV_MOUSE_DRAGGED,
+                global_x: enter.global_x + offset,
+                ..enter
+            },
+        );
+        app.advance_shortcut_hold(Instant::now() + Duration::from_secs(1), &qh);
+        send(
+            &mut app,
+            GgMacRawEvent {
+                kind: GG_EV_MOUSE_UP,
+                ..enter
+            },
+        );
+    }
+    send(&mut app, enter);
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_TOUCH_CANCEL,
+            ..enter
+        },
+    );
+    assert!(app.next_shortcut_hold().is_none());
+    tap_control(&mut app, gap);
+    assert!(app.settings_state.is_none());
+    send(&mut app, gap);
+    app.advance_shortcut_hold(Instant::now() + Duration::from_secs(1), &qh);
+    gap.kind = GG_EV_MOUSE_UP;
+    send(&mut app, gap);
+    assert_eq!(
+        app.settings_state.as_ref().unwrap().view.right_tab,
+        SettingsRightTab::Library
+    );
+    app.close_settings_window();
+    // A mouse release can be delivered before the next timer tick.
+    enter.flags = 0;
+    send(&mut app, enter);
+    let (id, _) = app.next_shortcut_hold().unwrap();
+    app.trackpad_state
+        .as_mut()
+        .unwrap()
+        .touches
+        .get_mut(&id)
+        .unwrap()
+        .down_at -= Duration::from_secs(1);
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            ..enter
+        },
+    );
+    assert_eq!(
+        app.settings_state.as_ref().unwrap().view.selected_item_idx,
+        4
+    );
+    assert!(app.input_engine.key_events.is_empty());
 }
 
 #[test]

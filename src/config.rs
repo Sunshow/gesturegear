@@ -14,7 +14,7 @@ pub struct AppConfig {
     pub idle_opacity: f32,
     /// 进入闲置半透明状态的等待毫秒数
     pub idle_timeout_ms: u64,
-    /// 长按展开环形轮盘菜单的触发时间（毫秒）
+    /// 长按展开环形轮盘或打开触控板快捷栏设置的触发时间（毫秒）
     pub long_press_ms: u64,
     /// 判定拖动悬浮球的位移阈值（逻辑像素）
     pub drag_threshold_px: f64,
