@@ -275,6 +275,7 @@ pub struct LayerWindow {
     pub configure_inflight: bool,
     pub pending_resize: Option<(u32, u32)>,
     pub needs_redraw: bool,
+    transparency_percent: u8,
     slots: [Option<ShmSlot>; 2],
     pixmap: Option<Pixmap>,
 }
@@ -322,6 +323,7 @@ impl LayerWindow {
             configure_inflight: false,
             pending_resize: None,
             needs_redraw: true,
+            transparency_percent: 0,
             slots: [None, None],
             pixmap: None,
         }
@@ -457,7 +459,7 @@ impl LayerWindow {
         };
 
         draw_fn(pixmap, scale_u as f32);
-        copy_pixmap_to_argb8888(pixmap, slot.slice_mut());
+        copy_pixmap_to_argb8888(pixmap, slot.slice_mut(), self.transparency_percent);
 
         slot.busy = true;
         self.wl_surface.set_buffer_scale(scale.max(1));
@@ -507,6 +509,7 @@ pub struct LayerWindow {
     /// system changes (for example after rotating a display). Force the next
     /// commit to call setFrame even when the logical top-left is unchanged.
     pub force_position_sync: bool,
+    transparency_percent: u8,
     pixmap: Option<Pixmap>,
 }
 
@@ -549,6 +552,7 @@ impl LayerWindow {
             configure_inflight: false,
             needs_redraw: true,
             force_position_sync: false,
+            transparency_percent: 0,
             pixmap: None,
         }
     }
@@ -686,6 +690,31 @@ impl LayerWindow {
             unsafe {
                 crate::macos::gg_macos_window_set_ignores_mouse(self.handle, false);
             }
+        }
+    }
+}
+
+impl LayerWindow {
+    fn set_transparency(&mut self, percent: u8) {
+        if self.transparency_percent == percent {
+            return;
+        }
+        self.transparency_percent = percent;
+        // AppKit 合成整个窗口（含独立的触控指示层），无需重绘内容。
+        #[cfg(target_os = "macos")]
+        {
+            if !self.handle.is_null() {
+                let opacity = f64::from(100 - percent) / 100.0;
+                unsafe { crate::macos::gg_macos_window_set_opacity(self.handle, opacity) };
+            }
+            if self.role == SurfaceRole::HomeBar {
+                // 小白条的抓取热区需要抵消窗口透明度。
+                self.needs_redraw = true;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.needs_redraw = true;
         }
     }
 }
@@ -983,6 +1012,15 @@ struct SettingsState {
     scroll_acc: f64,
     touches: HashMap<i32, SettingsTouchPoint>,
     header_grab: Option<(i32, i32, f64, f64)>,
+}
+
+impl SettingsState {
+    fn transparency_preview(&self) -> Option<u8> {
+        self.touches.values().find_map(|point| match point.hit {
+            SettingsHit::TransparencySlider(percent) => Some(percent),
+            _ => None,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2091,6 +2129,47 @@ impl AppState {
         let _ = conn.flush();
     }
 
+    fn for_each_window_mut(&mut self, mut visit: impl FnMut(&mut LayerWindow)) {
+        if let Some(window) = &mut self.ball_win {
+            visit(window);
+        }
+        if let Some(window) = &mut self.radial_state {
+            visit(&mut window.window);
+        }
+        if let Some(window) = &mut self.trackpad_state {
+            visit(&mut window.window);
+        }
+        if let Some(window) = &mut self.keyboard_state {
+            visit(&mut window.window);
+        }
+        if let Some(window) = &mut self.nine_grid_state {
+            visit(&mut window.window);
+        }
+        if let Some(window) = &mut self.agent_state {
+            visit(&mut window.window);
+        }
+        if let Some(window) = &mut self.settings_state {
+            visit(&mut window.window);
+        }
+        if let Some(window) = &mut self.context_bar_state {
+            visit(&mut window.window);
+        }
+        if let Some(handles) = &mut self.selection_handles_state {
+            visit(&mut handles.start_win);
+            visit(&mut handles.end_win);
+        }
+        for slot in &mut self.home_bar_grabs {
+            visit(&mut slot.window);
+        }
+        if let Some(window) = &mut self.home_bar_state {
+            visit(&mut window.window);
+        }
+        #[cfg(target_os = "macos")]
+        for window in &mut self.mac_deferred_destroy_windows {
+            visit(window);
+        }
+    }
+
     pub fn render_dirty_surfaces(&mut self, qh: &QueueHandle<Self>) {
         #[cfg(target_os = "linux")]
         let Some(shm) = self.shm.clone() else {
@@ -2098,6 +2177,14 @@ impl AppState {
         };
         #[cfg(target_os = "macos")]
         let shm: RenderShm = ();
+        // 每批输入只同步一次。新浮层在首帧继承设置，取消拖动时自动回到已保存值。
+        let transparency = self
+            .settings_state
+            .as_ref()
+            .and_then(SettingsState::transparency_preview)
+            .unwrap_or(self.config.theme.global_transparency_percent);
+        self.for_each_window_mut(|window| window.set_transparency(transparency));
+
         let scale = self.output_scale.max(1);
         let mouse_open = self.is_panel_open(ModeId::Mouse);
         let kb_open = self.is_panel_open(ModeId::Keyboard);
@@ -2409,6 +2496,7 @@ impl AppState {
         if let Some(st) = &mut self.settings_state {
             if st.window.needs_redraw && st.window.configured {
                 let layout = st.layout.clone();
+                st.view.global_transparency_percent = transparency;
                 let view = st.view.clone();
                 let smart_cfg = self.config.smart_context.clone();
                 let restore_last = self.config.restore_last_mode;
@@ -2478,6 +2566,7 @@ impl AppState {
                         hidden_drag,
                         dimmed,
                         idle_op,
+                        transparency,
                     );
                 });
             }
@@ -6610,6 +6699,11 @@ impl AppState {
             let mut hit = st
                 .layout
                 .hit_test(lx, ly, &st.view, has_active_item, &upd_status);
+            if matches!(hit, SettingsHit::TransparencySlider(_) | SettingsHit::ResetTransparency)
+                && st.transparency_preview().is_some()
+            {
+                return;
+            }
             if hit == SettingsHit::HeaderDrag {
                 if st.header_grab.is_some() {
                     hit = SettingsHit::Background;
@@ -6644,6 +6738,14 @@ impl AppState {
         let Some(pt) = st.touches.get_mut(&id) else {
             return;
         };
+        if let SettingsHit::TransparencySlider(percent) = &mut pt.hit {
+            let next = st.layout.transparency_at(lx);
+            if *percent != next {
+                *percent = next;
+                st.window.needs_redraw = true;
+            }
+            return;
+        }
         let dist = ((lx - pt.start_lx).powi(2) + (ly - pt.start_ly).powi(2)).sqrt();
         if dist > pt.max_move {
             pt.max_move = dist;
@@ -6673,6 +6775,7 @@ impl AppState {
     fn on_settings_touch_up(
         &mut self,
         id: i32,
+        release_gx: Option<f64>,
         conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
@@ -6689,6 +6792,12 @@ impl AppState {
             if pt.hit == SettingsHit::HeaderDrag {
                 st.header_grab = None;
                 save_pos = Some((st.window.pos.target_x, st.window.pos.target_y));
+            } else if let SettingsHit::TransparencySlider(preview) = pt.hit {
+                // AppKit 可能合并最后一次移动。Wayland 的松手事件没有坐标，沿用预览值。
+                let percent = release_gx.map_or(preview, |gx| {
+                    st.layout.transparency_at(gx - f64::from(st.window.pos.active_x))
+                });
+                hit_to_apply = Some(SettingsHit::TransparencySlider(percent));
             } else if pt.max_move < 20.0 {
                 match pt.hit {
                     SettingsHit::CloseBtn => close = true,
@@ -6786,6 +6895,14 @@ impl AppState {
                             config_changed = true;
                         }
                     }
+                }
+                SettingsHit::TransparencySlider(percent) => {
+                    config_changed = self.config.theme.global_transparency_percent != percent;
+                    self.config.theme.global_transparency_percent = percent;
+                }
+                SettingsHit::ResetTransparency => {
+                    config_changed = self.config.theme.global_transparency_percent != 0;
+                    self.config.theme.global_transparency_percent = 0;
                 }
                 SettingsHit::PanelAlphaOut => {
                     let next = (self.config.theme.panel_alpha - 0.05).clamp(0.55, 1.0);
@@ -10960,51 +11077,6 @@ impl AppState {
         (x, top)
     }
 
-    /// Re-apply every visible NSPanel frame after the macOS screen coordinate
-    /// system changes. AppKit preserves Cocoa-space origins across a display
-    /// rotation, while our positions are stored in top-left screen coordinates,
-    /// so an unchanged logical position still needs a fresh setFrame call.
-    fn mark_macos_windows_for_reposition(&mut self) {
-        let mark = |window: &mut LayerWindow| window.mark_position_sync_required();
-        if let Some(window) = &mut self.ball_win {
-            mark(window);
-        }
-        if let Some(window) = &mut self.radial_state {
-            mark(&mut window.window);
-        }
-        if let Some(window) = &mut self.trackpad_state {
-            mark(&mut window.window);
-        }
-        if let Some(window) = &mut self.keyboard_state {
-            mark(&mut window.window);
-        }
-        if let Some(window) = &mut self.nine_grid_state {
-            mark(&mut window.window);
-        }
-        if let Some(window) = &mut self.agent_state {
-            mark(&mut window.window);
-        }
-        if let Some(window) = &mut self.settings_state {
-            mark(&mut window.window);
-        }
-        if let Some(window) = &mut self.context_bar_state {
-            mark(&mut window.window);
-        }
-        if let Some(handles) = &mut self.selection_handles_state {
-            mark(&mut handles.start_win);
-            mark(&mut handles.end_win);
-        }
-        for slot in &mut self.home_bar_grabs {
-            mark(&mut slot.window);
-        }
-        if let Some(window) = &mut self.home_bar_state {
-            mark(&mut window.window);
-        }
-        for window in &mut self.mac_deferred_destroy_windows {
-            mark(window);
-        }
-    }
-
     fn commit_mac_panel_positions(&mut self, qh: &QueueHandle<Self>) {
         if !self.has_active_pointer_gesture() {
             self.mac_keyboard = self.mac_pending_keyboard;
@@ -12023,7 +12095,9 @@ impl AppState {
                         SurfaceRole::Keyboard => self.on_keyboard_touch_up(tid, qh),
                         SurfaceRole::NineGrid => self.on_nine_grid_touch_up(tid, conn, qh),
                         SurfaceRole::Agent => self.on_agent_touch_up(tid, conn, qh),
-                        SurfaceRole::Settings => self.on_settings_touch_up(tid, conn, qh),
+                        SurfaceRole::Settings => {
+                            self.on_settings_touch_up(tid, Some(ev.global_x), conn, qh)
+                        }
                         SurfaceRole::ContextBar => self.on_context_bar_touch_up(tid, conn, qh),
                         SurfaceRole::Radial
                         | SurfaceRole::SelHandleStart
@@ -12441,7 +12515,8 @@ impl AppState {
                 self.output_phys_w = sw * (sc as u32);
                 self.output_phys_h = sh * (sc as u32);
                 self.refresh_theme_palette();
-                self.mark_macos_windows_for_reposition();
+                // 屏幕旋转后即使逻辑坐标不变，Cocoa 的坐标原点也可能已改变。
+                self.for_each_window_mut(LayerWindow::mark_position_sync_required);
 
                 if let Some(bw) = &self.ball_win {
                     let (bx, by) = self.clamp_ball_pos(bw.pos.target_x, bw.pos.target_y);
@@ -13155,7 +13230,9 @@ impl AppState {
                         SurfaceRole::Keyboard => self.on_keyboard_touch_up(-100, qh),
                         SurfaceRole::NineGrid => self.on_nine_grid_touch_up(-100, conn, qh),
                         SurfaceRole::Agent => self.on_agent_touch_up(-100, conn, qh),
-                        SurfaceRole::Settings => self.on_settings_touch_up(-100, conn, qh),
+                        SurfaceRole::Settings => {
+                            self.on_settings_touch_up(-100, Some(ev.global_x), conn, qh)
+                        }
                         SurfaceRole::ContextBar => self.on_context_bar_touch_up(-100, conn, qh),
                         SurfaceRole::Radial
                         | SurfaceRole::SelHandleStart
@@ -13927,7 +14004,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     .map(|s| s.touches.contains_key(&id))
                     .unwrap_or(false)
                 {
-                    state.on_settings_touch_up(id, conn, qh);
+                    state.on_settings_touch_up(id, None, conn, qh);
                 } else if state
                     .context_bar_state
                     .as_ref()
@@ -14093,7 +14170,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                                     state.on_agent_touch_up(-100, conn, qh);
                                 }
                                 Some(SurfaceRole::Settings) => {
-                                    state.on_settings_touch_up(-100, conn, qh);
+                                    state.on_settings_touch_up(-100, None, conn, qh);
                                 }
                                 Some(SurfaceRole::ContextBar) => {
                                     state.on_context_bar_touch_up(-100, conn, qh);
@@ -14528,6 +14605,7 @@ mod tests {
                 configure_inflight: false,
                 needs_redraw: false,
                 force_position_sync: false,
+                transparency_percent: 0,
                 pixmap: None,
             }
         }

@@ -161,6 +161,7 @@ extern "C" {
         ignores_mouse: bool,
     ) -> *mut c_void;
     pub fn gg_macos_window_set_rect(handle: *mut c_void, x: i32, y: i32, w: u32, h: u32);
+    pub fn gg_macos_window_set_opacity(handle: *mut c_void, opacity: f64);
     pub fn gg_macos_window_set_ignores_mouse(handle: *mut c_void, ignores: bool);
     pub fn gg_macos_window_clear_contents(handle: *mut c_void);
     pub fn gg_macos_window_set_visible(handle: *mut c_void, visible: bool);

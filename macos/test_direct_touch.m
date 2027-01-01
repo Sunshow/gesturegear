@@ -461,6 +461,17 @@ int main(void) {
             return 1;
         }
 
+        // Changing opacity must preserve both fingers and the panel's input behavior.
+        for (NSNumber *value in @[@0.6, @0.2, @1.0]) {
+            gg_macos_window_set_opacity((__bridge void *)kbPanel, value.doubleValue);
+            if (fabs(kbPanel.alphaValue - value.doubleValue) > 0.001 ||
+                kbPanel.ignoresMouseEvents || kbPanel.canBecomeKeyWindow || kbPanel.visible ||
+                [kbRec activeContactCount] != 2 || [tpRec activeContactCount] != 1) {
+                fprintf(stderr, "Unexpected panel opacity or input behavior\n");
+                return 1;
+            }
+        }
+
         // Synthetic mouseDown/mouseDragged/mouseUp during active direct touch must be dropped.
         clear_recorded_events();
         NSEvent *synthDown = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown

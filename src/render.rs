@@ -20,7 +20,7 @@ use crate::config_ui::{
 use crate::config::{
     ContextActionItemConfig, EdgeGestureConfig, RadialItemConfig, RadialTextDirection,
     ResolvedPalette, RgbaColor, ShortcutItemConfig, SmartContextConfig, TrackpadConfig,
-    DEFAULT_TRACKPAD_SHORTCUTS,
+    DEFAULT_TRACKPAD_SHORTCUTS, MAX_TRANSPARENCY_PERCENT,
 };
 use crate::context::{
     is_builtin_scene_enabled, library_candidates_for_app_scene,
@@ -1576,15 +1576,16 @@ fn to_skia_color(c: RgbaColor) -> Color {
 }
 
 /// 将 tiny-skia 的预乘 RGBA8888 拷贝为 Wayland Argb8888 (小端内存序 BGRA8888)
-#[allow(dead_code)]
-pub fn copy_pixmap_to_argb8888(pixmap: &Pixmap, dst_bgra: &mut [u8]) {
-    let src = pixmap.data();
-    let len = src.len().min(dst_bgra.len());
-    for (s, d) in src[..len].chunks_exact(4).zip(dst_bgra[..len].chunks_exact_mut(4)) {
-        d[0] = s[2]; // B
-        d[1] = s[1]; // G
-        d[2] = s[0]; // R
-        d[3] = s[3]; // A
+#[cfg(any(target_os = "linux", test))]
+pub fn copy_pixmap_to_argb8888(pixmap: &Pixmap, dst_bgra: &mut [u8], transparency: u8) {
+    let opacity = u16::from(100 - transparency);
+    for (s, d) in pixmap.data().chunks_exact(4).zip(dst_bgra.chunks_exact_mut(4)) {
+        let mut bgra = [s[2], s[1], s[0], s[3]];
+        if transparency != 0 {
+            // 预乘像素的颜色与 alpha 必须同比缩放。保留原图，避免连续提交时重复变淡。
+            bgra = bgra.map(|v| ((u16::from(v) * opacity + 50) / 100) as u8);
+        }
+        d.copy_from_slice(&bgra);
     }
 }
 
@@ -5971,6 +5972,7 @@ pub struct SettingsCenterViewState {
     pub edge_cfg: EdgeGestureConfig,
     // GestureGear 2.0 新增扁平化视图绑定状态
     pub theme_preset: String,
+    pub global_transparency_percent: u8,
     pub panel_alpha: f32,
     pub ball_diameter: u32,
     pub global_radial_items: Vec<RadialItemConfig>,
@@ -6003,6 +6005,7 @@ impl Default for SettingsCenterViewState {
             nine_grid_open: false,
             edge_cfg: EdgeGestureConfig::default(),
             theme_preset: "auto".into(),
+            global_transparency_percent: 0,
             panel_alpha: 0.91,
             ball_diameter: 54,
             global_radial_items: crate::config::RadialConfig::default().items,
@@ -6190,6 +6193,8 @@ pub enum SettingsHit {
     AddAppScene,
     // 1. 外观与浮球页（General）
     SelectThemePreset(usize),
+    TransparencySlider(u8),
+    ResetTransparency,
     PanelAlphaOut,
     PanelAlphaIn,
     BallSizeOut,
@@ -6314,6 +6319,9 @@ pub struct SettingsUiLayout {
     pub gen_note_y: f64,
     // 1. 外观与浮球页控件（General）
     pub theme_preset_btns: [(f64, f64, f64, f64); 5],
+    pub transparency_slider: (f64, f64, f64, f64),
+    pub transparency_val_rect: (f64, f64, f64, f64),
+    pub transparency_reset_btn: (f64, f64, f64, f64),
     pub alpha_out_btn: (f64, f64, f64, f64),
     pub alpha_val_rect: (f64, f64, f64, f64),
     pub alpha_in_btn: (f64, f64, f64, f64),
@@ -6505,9 +6513,10 @@ impl SettingsUiLayout {
         let gen_right = right_edge - (13.0 * s).max(5.0);
         let gen_label_x = right_pane_x + (16.0 * s).max(6.0);
 
-        // 外观与输入页各六行，底部预留一行提示。触控页用满八行。
+        // 外观与输入页底部预留一行提示。触控页用满八行。
         let (row_count, footer_h) = match view.nav {
-            SettingsNavTarget::General | SettingsNavTarget::InputDeck => (6.0, 40.0 * s),
+            SettingsNavTarget::General => (7.0, 40.0 * s),
+            SettingsNavTarget::InputDeck => (6.0, 40.0 * s),
             _ => (8.0, 0.0),
         };
         let gen_btn_h = 35.0 * s;
@@ -6528,83 +6537,98 @@ impl SettingsUiLayout {
 
         let w_mini = 34.0 * s;
         let w_val = (56.0 * s).max(34.0);
-        let ball_size_in_btn = (gen_right - w_mini, gen_rows_y[1], w_mini, gen_btn_h);
+        let transparency_reset_btn = (gen_right - w_theme, gen_rows_y[1], w_theme, gen_btn_h);
+        let transparency_val_rect = (
+            transparency_reset_btn.0 - gap - w_val,
+            gen_rows_y[1],
+            w_val,
+            gen_btn_h,
+        );
+        let slider_x = theme_preset_btns[0].0;
+        let transparency_slider = (
+            slider_x,
+            gen_rows_y[1],
+            transparency_val_rect.0 - gap_std - slider_x,
+            gen_btn_h,
+        );
+
+        let ball_size_in_btn = (gen_right - w_mini, gen_rows_y[2], w_mini, gen_btn_h);
         let ball_size_val_rect = (
             ball_size_in_btn.0 - (3.5 * s) - w_val,
-            gen_rows_y[1],
+            gen_rows_y[2],
             w_val,
             gen_btn_h,
         );
         let ball_size_out_btn = (
             ball_size_val_rect.0 - (3.5 * s) - w_mini,
-            gen_rows_y[1],
+            gen_rows_y[2],
             w_mini,
             gen_btn_h,
         );
         let alpha_in_btn = (
             ball_size_out_btn.0 - (12.0 * s).max(6.0) - w_mini,
-            gen_rows_y[1],
+            gen_rows_y[2],
             w_mini,
             gen_btn_h,
         );
         let alpha_val_rect = (
             alpha_in_btn.0 - (3.5 * s) - w_val,
-            gen_rows_y[1],
+            gen_rows_y[2],
             w_val,
             gen_btn_h,
         );
         let alpha_out_btn = (
             alpha_val_rect.0 - (3.5 * s) - w_mini,
-            gen_rows_y[1],
+            gen_rows_y[2],
             w_mini,
             gen_btn_h,
         );
 
         let w_retile = (50.0 * s).max(30.0);
         let w_panel = 62.0 * s;
-        let retile_btn = (gen_right - w_retile, gen_rows_y[2], w_retile, gen_btn_h);
+        let retile_btn = (gen_right - w_retile, gen_rows_y[3], w_retile, gen_btn_h);
         let toggle_agent = (
             retile_btn.0 - gap - w_panel,
-            gen_rows_y[2],
+            gen_rows_y[3],
             w_panel,
             gen_btn_h,
         );
         let toggle_kb = (
             toggle_agent.0 - gap - w_panel,
-            gen_rows_y[2],
+            gen_rows_y[3],
             w_panel,
             gen_btn_h,
         );
         let toggle_nine_grid = (
             toggle_kb.0 - gap - w_panel,
-            gen_rows_y[2],
+            gen_rows_y[3],
             w_panel,
             gen_btn_h,
         );
         let toggle_mouse = (
             toggle_nine_grid.0 - gap - w_panel,
-            gen_rows_y[2],
+            gen_rows_y[3],
             w_panel,
             gen_btn_h,
         );
 
         let w74 = (74.0 * s).max(44.0);
-        let restore_off = (gen_right - w74, gen_rows_y[3], w74, gen_btn_h);
+        let restore_off = (gen_right - w74, gen_rows_y[4], w74, gen_btn_h);
         let restore_on = (
             restore_off.0 - gap_std - w74,
-            gen_rows_y[3],
+            gen_rows_y[4],
             w74,
             gen_btn_h,
         );
 
-        let tap_cycle = (gen_right - w74, gen_rows_y[4], w74, gen_btn_h);
-        let tap_last = (tap_cycle.0 - gap - w74, gen_rows_y[4], w74, gen_btn_h);
-        let tap_ring = (tap_last.0 - gap - w74, gen_rows_y[4], w74, gen_btn_h);
+        let tap_cycle = (gen_right - w74, gen_rows_y[5], w74, gen_btn_h);
+        let tap_last = (tap_cycle.0 - gap - w74, gen_rows_y[5], w74, gen_btn_h);
+        let tap_ring = (tap_last.0 - gap - w74, gen_rows_y[5], w74, gen_btn_h);
 
         let w92 = (92.0 * s).max(54.0);
-        let quit_btn = (gen_right - w92, gen_rows_y[5], w92, gen_btn_h);
-        let reset_pos_btn = (quit_btn.0 - gap - w92, gen_rows_y[5], w92, gen_btn_h);
-        let hide_ball_btn = (reset_pos_btn.0 - gap - w92, gen_rows_y[5], w92, gen_btn_h);
+        let quit_btn = (gen_right - w92, gen_rows_y[6], w92, gen_btn_h);
+        let reset_pos_btn = (quit_btn.0 - gap - w92, gen_rows_y[6], w92, gen_btn_h);
+        let hide_ball_btn = (reset_pos_btn.0 - gap - w92, gen_rows_y[6], w92, gen_btn_h);
 
         // 2B. 输入与 Agent 页（InputDeck）
         let w84 = (84.0 * s).max(50.0);
@@ -7287,6 +7311,9 @@ impl SettingsUiLayout {
             gen_row_h,
             gen_note_y,
             theme_preset_btns,
+            transparency_slider,
+            transparency_val_rect,
+            transparency_reset_btn,
             alpha_out_btn,
             alpha_val_rect,
             alpha_in_btn,
@@ -7404,6 +7431,18 @@ impl SettingsUiLayout {
         }
     }
 
+    // 滑块圆心的移动范围。两端留出半径，整行控件高度都能接受触摸。
+    fn transparency_track(&self) -> (f64, f64) {
+        let (x, _, w, _) = self.transparency_slider;
+        let inset = 11.0 * self.scale;
+        (x + inset, w - 2.0 * inset)
+    }
+
+    pub fn transparency_at(&self, lx: f64) -> u8 {
+        let (x, width) = self.transparency_track();
+        (((lx - x) / width).clamp(0.0, 1.0) * f64::from(MAX_TRANSPARENCY_PERCENT)).round() as u8
+    }
+
     pub fn hit_test(
         &self,
         lx: f64,
@@ -7444,6 +7483,12 @@ impl SettingsUiLayout {
                     if point_in_rect(lx, ly, rect) {
                         return SettingsHit::SelectThemePreset(i);
                     }
+                }
+                if point_in_rect(lx, ly, self.transparency_slider) {
+                    return SettingsHit::TransparencySlider(self.transparency_at(lx));
+                }
+                if point_in_rect(lx, ly, self.transparency_reset_btn) {
+                    return SettingsHit::ResetTransparency;
                 }
                 if point_in_rect(lx, ly, self.alpha_out_btn) {
                     return SettingsHit::PanelAlphaOut;
@@ -8220,9 +8265,46 @@ pub fn draw_settings(
                 pixmap,
                 out_scale,
                 layout,
+                layout.transparency_slider,
+                "全局透明度",
+                "向右拖动，看清浮层下方的内容",
+                font,
+                palette,
+            );
+            let percent = view.global_transparency_percent;
+            let (start, width) = layout.transparency_track();
+            let x = start as f32 * out_scale;
+            let w = width as f32 * out_scale;
+            let (_, top, _, height) = scale_rect(layout.transparency_slider, out_scale);
+            let y = top + height * 0.5;
+            let thumb = x + w * f32::from(percent) / f32::from(MAX_TRANSPARENCY_PERCENT);
+            let unit = s * out_scale;
+            draw_line(pixmap, x, y, x + w, y, 5.0 * unit, palette.fg.with_alpha(55));
+            if percent > 0 {
+                draw_line(pixmap, x, y, thumb, y, 5.0 * unit, palette.accent);
+            }
+            fill_circle(pixmap, thumb, y, 10.0 * unit, palette.accent);
+            fill_circle(pixmap, thumb, y, 7.0 * unit, RgbaColor::new(255, 255, 255, 255));
+            draw_value_badge(pixmap, layout.transparency_val_rect, &format!("{percent}%"));
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.transparency_reset_btn,
+                "恢复默认",
+                SETTINGS_CONTROL * hs * out_scale,
+                percent > 0,
+                palette,
+                font,
+            );
+
+            draw_settings_row(
+                pixmap,
+                out_scale,
+                layout,
                 layout.alpha_out_btn,
-                "面板不透明度与浮球直径",
-                "不透明度 55%–100%　直径 38–84 pt",
+                "面板背景与浮球直径",
+                "背景不透明度 55%–100%　直径 38–84 pt",
                 font,
                 palette,
             );
@@ -10882,13 +10964,16 @@ pub fn draw_home_bar_grab_pill(
     hidden_during_drag: bool,
     dimmed: bool,
     idle_opacity: f32,
+    transparency: u8,
 ) {
     pixmap.fill(Color::TRANSPARENT);
     let s = out_scale.max(1.0);
     let w = (HOME_BAR_GRAB_W as f32) * s;
     let h = (HOME_BAR_GRAB_H as f32) * s;
 
-    // 铺设肉眼近乎透明但高于 macOS WindowServer 5% Alpha 命中阈值的抓取缓冲垫（252×20pt）
+    // 仅补偿抓取垫，使其合成后仍为 15/255，保留 WindowServer 的命中区域。
+    // 可见的小白条与其他浮层一样跟随全局透明度。
+    let pad_alpha = (15.0 * 100.0 / f32::from(100 - transparency)).round() as u8;
     let pad_w = 252.0 * s;
     let pad_h = 20.0 * s;
     fill_rounded_rect(
@@ -10898,7 +10983,7 @@ pub fn draw_home_bar_grab_pill(
         pad_w,
         pad_h,
         pad_h * 0.5,
-        RgbaColor::new(15, 23, 42, 15),
+        RgbaColor::new(15, 23, 42, pad_alpha),
     );
 
     if !show_pill || hidden_during_drag {
@@ -11095,6 +11180,48 @@ pub fn draw_home_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wayland_global_transparency_scales_premultiplied_bgra_once() {
+        let mut pixmap = Pixmap::new(3, 1).unwrap();
+        let rgba = [100, 200, 255, 255, 10, 40, 70, 80, 0, 0, 0, 0];
+        pixmap.data_mut().copy_from_slice(&rgba);
+        let mut dst = [0; 12];
+        for percent in [0, 50, 80, 50, 0] {
+            copy_pixmap_to_argb8888(&pixmap, &mut dst, percent);
+            let expected = match percent {
+                0 => [255, 200, 100, 255, 70, 40, 10, 80, 0, 0, 0, 0],
+                50 => [128, 100, 50, 128, 35, 20, 5, 40, 0, 0, 0, 0],
+                _ => [51, 40, 20, 51, 14, 8, 2, 16, 0, 0, 0, 0],
+            };
+            assert_eq!(dst, expected);
+            assert_eq!(pixmap.data(), rgba);
+        }
+    }
+
+    #[test]
+    fn global_transparency_slider_and_reset_fit_small_and_full_settings() {
+        let cfg = SmartContextConfig::default();
+        let view = SettingsCenterViewState::default();
+        let upd = UpdateStatus::default();
+        for (w, h) in [(464, 352), (640, 480), (1696, 1200)] {
+            let layout = SettingsUiLayout::compute(w, h, &cfg, &view);
+            let (x, y, width, height) = layout.transparency_slider;
+            let hit = |x| layout.hit_test(x, y + height / 2.0, &view, false, &upd);
+            let (start, length) = layout.transparency_track();
+            assert!(layout.theme_preset_btns[0].1 + height < y);
+            assert!(y + height < layout.alpha_out_btn.1);
+            assert!(x + width < layout.transparency_val_rect.0);
+            assert_eq!(hit(x + 1.0), SettingsHit::TransparencySlider(0));
+            assert_eq!(hit(x + width - 1.0), SettingsHit::TransparencySlider(80));
+            for percent in 0..=MAX_TRANSPARENCY_PERCENT {
+                let pos = start + length * f64::from(percent) / f64::from(MAX_TRANSPARENCY_PERCENT);
+                assert_eq!(hit(pos), SettingsHit::TransparencySlider(percent));
+            }
+            let (rx, _, rw, _) = layout.transparency_reset_btn;
+            assert_eq!(hit(rx + rw / 2.0), SettingsHit::ResetTransparency);
+        }
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -12460,8 +12587,15 @@ mod tests {
 
         // 2. 底部直连交互握垫与视觉小白条渲染
         let mut grab_px = Pixmap::new(HOME_BAR_GRAB_W * 2, HOME_BAR_GRAB_H * 2).unwrap();
-        draw_home_bar_grab_pill(&mut grab_px, 2.0, true, false, false, 0.68);
-        assert!(grab_px.data().chunks_exact(4).any(|p| p[3] > 0));
+        for percent in [0, 40, MAX_TRANSPARENCY_PERCENT] {
+            draw_home_bar_grab_pill(&mut grab_px, 2.0, true, false, false, 0.68, percent);
+            let y = grab_px.height() / 2;
+            let pad = grab_px.pixel(grab_px.width() / 2 - 200, y).unwrap().alpha();
+            let pill = grab_px.pixel(grab_px.width() / 2, y).unwrap().alpha();
+            let opacity = f32::from(100 - percent) / 100.0;
+            assert_eq!((f32::from(pad) * opacity).round(), 15.0);
+            assert!(pill > pad);
+        }
     }
 
     #[test]

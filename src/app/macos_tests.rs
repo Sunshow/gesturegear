@@ -529,6 +529,76 @@ fn tap_control(app: &mut AppState, mut ev: GgMacRawEvent) {
 }
 
 #[test]
+fn global_transparency_previews_cancels_and_persists_on_release() {
+    let mut app = shortcut_fixture();
+    let qh = PlatformQh::new();
+    app.config_path = std::env::temp_dir().join(format!(
+        "gesturegear-test-global-transparency-{}.toml",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&app.config_path);
+    app.open_settings_at_nav(&qh, SettingsNavTarget::General, true);
+    let st = app.settings_state.as_ref().unwrap();
+    let slider = st.layout.transparency_slider;
+    let start = finger_on(&st.window, slider);
+    let mut drag = start;
+    drag.kind = GG_EV_MOUSE_DRAGGED;
+    drag.global_x += slider.2;
+    let check_preview = |app: &mut AppState, percent| {
+        app.render_dirty_surfaces(&qh);
+        assert_eq!(app.ball_win.as_ref().unwrap().transparency_percent, percent);
+        let pad = &app.trackpad_state.as_ref().unwrap().window;
+        assert_eq!(pad.transparency_percent, percent);
+        let st = app.settings_state.as_ref().unwrap();
+        assert_eq!(st.window.transparency_percent, percent);
+        assert_eq!(st.view.global_transparency_percent, percent);
+    };
+    send(&mut app, start);
+    check_preview(&mut app, 40);
+    // 第二根手指不能接管正在拖动的滑杆或提前写入配置。
+    let mut second = start;
+    second.touch_id = 2;
+    second.global_x -= slider.2 * 0.4;
+    tap_control(&mut app, second);
+    check_preview(&mut app, 40);
+    send(&mut app, drag);
+    check_preview(&mut app, 80);
+    assert!(!app.config_path.exists());
+    drag.kind = GG_EV_TOUCH_CANCEL;
+    send(&mut app, drag);
+    check_preview(&mut app, 0);
+    assert!(!app.config_path.exists());
+
+    // AppKit 合并中间拖动时，仍按最后一次松手位置保存。
+    send(&mut app, start);
+    drag.kind = GG_EV_MOUSE_UP;
+    send(&mut app, drag);
+    check_preview(&mut app, 80);
+    let saved = |app: &AppState| -> AppConfig {
+        toml::from_str(&std::fs::read_to_string(&app.config_path).unwrap()).unwrap()
+    };
+    assert_eq!(saved(&app).theme.global_transparency_percent, 80);
+    app.close_settings_window();
+    app.open_settings_at_nav(&qh, SettingsNavTarget::General, true);
+    check_preview(&mut app, 80);
+    let st = app.settings_state.as_ref().unwrap();
+    let mut reset = finger_on(&st.window, st.layout.transparency_reset_btn);
+    reset.flags = 0;
+    reset.touch_id = 0;
+    let mut mouse = finger_on(&st.window, st.layout.transparency_slider);
+    mouse.flags = 0;
+    mouse.touch_id = 0;
+    tap_control(&mut app, mouse);
+    check_preview(&mut app, 40);
+    tap_control(&mut app, reset);
+    check_preview(&mut app, 0);
+    let restored = saved(&app);
+    assert_eq!(restored.theme.global_transparency_percent, 0);
+    assert_eq!(restored.theme.panel_alpha, AppConfig::default().theme.panel_alpha);
+    std::fs::remove_file(&app.config_path).unwrap();
+}
+
+#[test]
 fn floating_shortcuts_leave_the_gap_inert_and_the_title_draggable() {
     let mut app = shortcut_fixture();
     let tp = app.trackpad_state.as_ref().unwrap();
