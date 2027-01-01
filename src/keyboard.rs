@@ -13,42 +13,27 @@ pub const NAV_CLUSTER_X_U: f64 = 15.35;
 pub const BASE_UNIT_W: f64 = 45.5;
 pub const BASE_UNIT_H: f64 = 42.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ModKind {
-    Ctrl,
-    Shift,
-    Alt,
-    Super,
+const fn platform_label(mac: &'static str, linux: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        mac
+    } else {
+        linux
+    }
 }
 
-impl ModKind {
-    pub fn mask(self) -> u32 {
+impl ModKey {
+    fn badge_name(self) -> &'static str {
         match self {
-            ModKind::Ctrl => MOD_CTRL,
-            ModKind::Shift => MOD_SHIFT,
-            ModKind::Alt => MOD_ALT,
-            ModKind::Super => MOD_SUPER,
-        }
-    }
-
-    pub fn badge_name(self) -> &'static str {
-        match self {
-            ModKind::Ctrl => "CTRL",
-            ModKind::Shift => "SHIFT",
-            ModKind::Alt => {
-                if cfg!(target_os = "macos") {
-                    "OPT"
-                } else {
-                    "ALT"
-                }
-            }
-            ModKind::Super => {
-                if cfg!(target_os = "macos") {
-                    "CMD"
-                } else {
-                    "SUPER"
-                }
-            }
+            Self::LeftCtrl => "左Ctrl",
+            Self::RightCtrl => "右Ctrl",
+            Self::LeftShift => "左Shift",
+            Self::RightShift => "右Shift",
+            Self::LeftAlt => platform_label("左Opt", "左Alt"),
+            Self::RightAlt => platform_label("右Opt", "右Alt"),
+            Self::LeftSuper => platform_label("左Cmd", "左Super"),
+            Self::RightSuper => platform_label("右Cmd", "右Super"),
+            #[cfg(target_os = "macos")]
+            Self::Fn => "fn",
         }
     }
 }
@@ -81,76 +66,48 @@ impl Default for ModSlot {
     }
 }
 
+impl ModSlot {
+    fn is_active(&self) -> bool {
+        self.held_count > 0 || self.sticky != StickyState::Off
+    }
+}
+
 /// 虚拟键盘修饰键与 CapsLock 状态机（同时支持双指按住组合、单指单击粘滞与双击锁定）
 #[derive(Debug, Clone, Default)]
 pub struct ModifierBank {
-    ctrl: ModSlot,
-    shift: ModSlot,
-    alt: ModSlot,
-    super_mod: ModSlot,
+    slots: [ModSlot; ModKey::ALL.len()],
     pub caps_locked: bool,
 }
 
 impl ModifierBank {
-    fn slot_mut(&mut self, kind: ModKind) -> &mut ModSlot {
-        match kind {
-            ModKind::Ctrl => &mut self.ctrl,
-            ModKind::Shift => &mut self.shift,
-            ModKind::Alt => &mut self.alt,
-            ModKind::Super => &mut self.super_mod,
-        }
-    }
-
-    fn slot(&self, kind: ModKind) -> &ModSlot {
-        match kind {
-            ModKind::Ctrl => &self.ctrl,
-            ModKind::Shift => &self.shift,
-            ModKind::Alt => &self.alt,
-            ModKind::Super => &self.super_mod,
-        }
-    }
-
-    pub fn visual_state(&self, kind: ModKind) -> (bool, StickyState) {
-        let s = self.slot(kind);
+    pub fn visual_state(&self, key: ModKey) -> (bool, StickyState) {
+        let s = &self.slots[key as usize];
         (s.held_count > 0, s.sticky)
     }
 
     pub fn is_shift_active(&self) -> bool {
-        let (held, sticky) = self.visual_state(ModKind::Shift);
-        held || sticky != StickyState::Off
+        self.slots[ModKey::LeftShift as usize].is_active()
+            || self.slots[ModKey::RightShift as usize].is_active()
     }
 
     pub fn has_any_active(&self) -> bool {
-        self.caps_locked
-            || [ModKind::Ctrl, ModKind::Shift, ModKind::Alt, ModKind::Super]
-                .into_iter()
-                .any(|k| {
-                    let (held, st) = self.visual_state(k);
-                    held || st != StickyState::Off
-                })
+        self.caps_locked || self.slots.iter().any(ModSlot::is_active)
     }
 
-    /// 当前手指物理按住的修饰键掩码（用于实时同步给合成器以支持 Shift+点击 / Ctrl+点击外部窗口）
-    pub fn live_held_depressed_mask(&self) -> u32 {
-        let mut m = 0;
-        for kind in [ModKind::Ctrl, ModKind::Shift, ModKind::Alt, ModKind::Super] {
-            if self.slot(kind).held_count > 0 {
-                m |= kind.mask();
-            }
+    /// 实时同步按住的键，供 Shift+点击等跨面板操作使用。
+    pub fn held_modifiers(&self) -> VkModifiers {
+        VkModifiers {
+            active: std::array::from_fn(|i| self.slots[i].held_count > 0),
+            locked: self.locked_caps_mask(),
         }
-        m
     }
 
-    /// 按下虚拟键盘普通键时生效的完整修饰键掩码（含按住 + OneShot + Locked）
-    pub fn effective_depressed_mask(&self) -> u32 {
-        let mut m = 0;
-        for kind in [ModKind::Ctrl, ModKind::Shift, ModKind::Alt, ModKind::Super] {
-            let s = self.slot(kind);
-            if s.held_count > 0 || s.sticky != StickyState::Off {
-                m |= kind.mask();
-            }
+    /// 普通键按下时还要带上单次粘滞和双击锁定的键。
+    pub fn effective_modifiers(&self) -> VkModifiers {
+        VkModifiers {
+            active: std::array::from_fn(|i| self.slots[i].is_active()),
+            locked: self.locked_caps_mask(),
         }
-        m
     }
 
     pub fn locked_caps_mask(&self) -> u32 {
@@ -161,16 +118,16 @@ impl ModifierBank {
         }
     }
 
-    pub fn on_mod_press(&mut self, kind: ModKind) {
-        let s = self.slot_mut(kind);
+    pub fn on_mod_press(&mut self, key: ModKey) {
+        let s = &mut self.slots[key as usize];
         s.held_count = s.held_count.saturating_add(1);
         if s.held_count == 1 {
             s.used_while_held = false;
         }
     }
 
-    pub fn on_mod_release(&mut self, kind: ModKind, now: Instant) {
-        let s = self.slot_mut(kind);
+    pub fn on_mod_release(&mut self, key: ModKey, now: Instant) {
+        let s = &mut self.slots[key as usize];
         s.held_count = s.held_count.saturating_sub(1);
         if s.held_count > 0 {
             return;
@@ -210,8 +167,7 @@ impl ModifierBank {
 
     /// 普通键按下后更新修饰键状态（标记按住已使用，并消费 OneShot 粘滞态）
     pub fn consume_after_normal_key(&mut self) {
-        for kind in [ModKind::Ctrl, ModKind::Shift, ModKind::Alt, ModKind::Super] {
-            let s = self.slot_mut(kind);
+        for s in &mut self.slots {
             if s.held_count > 0 {
                 s.used_while_held = true;
             }
@@ -225,8 +181,7 @@ impl ModifierBank {
     /// 跨面板协同（如按住键盘修饰键同时操作虚拟触控板）时标记当前按住的修饰键已被组合使用，
     /// 避免松手后误入单击 OneShot 粘滞态，且不提前消耗已处于 OneShot 的粘滞修饰键。
     pub fn mark_held_used(&mut self) {
-        for kind in [ModKind::Ctrl, ModKind::Shift, ModKind::Alt, ModKind::Super] {
-            let s = self.slot_mut(kind);
+        for s in &mut self.slots {
             if s.held_count > 0 {
                 s.used_while_held = true;
             }
@@ -235,8 +190,8 @@ impl ModifierBank {
 
     /// 单路触点被系统取消（GG_EV_TOUCH_CANCEL）时仅扣减该触点的按住计数，绝不触发单击粘滞。
     #[allow(dead_code)]
-    pub fn on_mod_cancel(&mut self, kind: ModKind) {
-        let s = self.slot_mut(kind);
+    pub fn on_mod_cancel(&mut self, key: ModKey) {
+        let s = &mut self.slots[key as usize];
         s.held_count = s.held_count.saturating_sub(1);
         if s.held_count == 0 {
             s.used_while_held = false;
@@ -249,8 +204,7 @@ impl ModifierBank {
 
     #[allow(dead_code)]
     pub fn clear_held_on_cancel(&mut self) {
-        for kind in [ModKind::Ctrl, ModKind::Shift, ModKind::Alt, ModKind::Super] {
-            let s = self.slot_mut(kind);
+        for s in &mut self.slots {
             s.held_count = 0;
             s.used_while_held = false;
         }
@@ -261,10 +215,9 @@ impl ModifierBank {
         if self.caps_locked {
             parts.push("CAPS");
         }
-        for kind in [ModKind::Ctrl, ModKind::Shift, ModKind::Alt, ModKind::Super] {
-            let (held, st) = self.visual_state(kind);
-            if held || st != StickyState::Off {
-                parts.push(kind.badge_name());
+        for &key in ModKey::ALL {
+            if self.slots[key as usize].is_active() {
+                parts.push(key.badge_name());
             }
         }
         parts.join("+")
@@ -281,8 +234,8 @@ pub enum KeyKind {
     Function,
     /// 控制/导航动作键（Tab, Bksp, Enter, Space, Ins/Del/Home/End/PgUp/PgDn, 方向键等）
     Action,
-    /// 修饰键（Ctrl, Shift, Alt, Super）
-    Modifier(ModKind),
+    /// 物理修饰键（左右独立，macOS 含 fn）
+    Modifier(ModKey),
     /// 大写锁定键
     CapsLock,
 }
@@ -368,32 +321,55 @@ const fn act_key(
     }
 }
 
-const fn mod_key(
-    row: u8,
-    x_u: f64,
-    w_u: f64,
-    keycode: u32,
-    label: &'static str,
-    mod_kind: ModKind,
-) -> KeySpec {
+const fn mod_key(row: u8, x_u: f64, w_u: f64, key: ModKey) -> KeySpec {
+    let label = match key {
+        ModKey::LeftCtrl | ModKey::RightCtrl => platform_label("⌃ Ctrl", "Ctrl"),
+        ModKey::LeftShift | ModKey::RightShift => platform_label("⇧ Shift", "Shift"),
+        ModKey::LeftAlt | ModKey::RightAlt => platform_label("⌥ Opt", "Alt"),
+        ModKey::LeftSuper | ModKey::RightSuper => platform_label("⌘ Cmd", "Super"),
+        #[cfg(target_os = "macos")]
+        ModKey::Fn => "fn",
+    };
     KeySpec {
-        keycode,
+        keycode: key.keycode(),
         row,
         x_u,
         w_u,
         primary: label,
         secondary: None,
-        kind: KeyKind::Modifier(mod_kind),
+        kind: KeyKind::Modifier(key),
         repeatable: false,
     }
 }
 
-const LABEL_ALT: &str = if cfg!(target_os = "macos") { "Opt" } else { "Alt" };
-const LABEL_SUPER: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Super" };
+// 保留 15u 宽度和独立方向区。Mac 的两个 Command 紧靠空格，左下角放 fn。
+#[cfg(target_os = "macos")]
+const BOTTOM_ROW: [KeySpec; 8] = [
+    mod_key(5, 0.0, 1.0, ModKey::Fn),
+    mod_key(5, 1.0, 1.25, ModKey::LeftCtrl),
+    mod_key(5, 2.25, 1.25, ModKey::LeftAlt),
+    mod_key(5, 3.50, 1.50, ModKey::LeftSuper),
+    act_key(5, 5.0, 6.0, KEY_SPACE, "Space", true),
+    mod_key(5, 11.0, 1.50, ModKey::RightSuper),
+    mod_key(5, 12.50, 1.25, ModKey::RightAlt),
+    mod_key(5, 13.75, 1.25, ModKey::RightCtrl),
+];
+
+#[cfg(target_os = "linux")]
+const BOTTOM_ROW: [KeySpec; 8] = [
+    mod_key(5, 0.0, 1.25, ModKey::LeftCtrl),
+    mod_key(5, 1.25, 1.25, ModKey::LeftSuper),
+    mod_key(5, 2.50, 1.25, ModKey::LeftAlt),
+    act_key(5, 3.75, 6.25, KEY_SPACE, "Space", true),
+    mod_key(5, 10.0, 1.25, ModKey::RightAlt),
+    mod_key(5, 11.25, 1.25, ModKey::RightSuper),
+    act_key(5, 12.50, 1.25, KEY_COMPOSE, "Menu", false),
+    mod_key(5, 13.75, 1.25, ModKey::RightCtrl),
+];
 
 /// 标准 ANSI 87 键 (TKL) 完整物理键位定义：16 + 17 + 17 + 13 + 13 + 11 = 87 键
 pub const KEYS_87: [KeySpec; 87] = [
-    // ==================== Row 0: Esc + F1..F12 + PrtSc/ScrLk/Pause (16 键) ====================
+    // ==================== Row 0: Esc + F1..F12 + F13..F15 或 PrtSc/ScrLk/Pause (16 键) ====================
     fn_key(0, 0.0, KEY_ESC, "Esc"),
     fn_key(0, 2.0, KEY_F1, "F1"),
     fn_key(0, 3.0, KEY_F2, "F2"),
@@ -407,9 +383,9 @@ pub const KEYS_87: [KeySpec; 87] = [
     fn_key(0, 12.0, KEY_F10, "F10"),
     fn_key(0, 13.0, KEY_F11, "F11"),
     fn_key(0, 14.0, KEY_F12, "F12"),
-    fn_key(0, NAV_CLUSTER_X_U, KEY_SYSRQ, "PrtSc"),
-    fn_key(0, NAV_CLUSTER_X_U + 1.0, KEY_SCROLLLOCK, "ScrLk"),
-    fn_key(0, NAV_CLUSTER_X_U + 2.0, KEY_PAUSE, "Pause"),
+    fn_key(0, NAV_CLUSTER_X_U, KEY_SYSRQ, platform_label("F13", "PrtSc")),
+    fn_key(0, NAV_CLUSTER_X_U + 1.0, KEY_SCROLLLOCK, platform_label("F14", "ScrLk")),
+    fn_key(0, NAV_CLUSTER_X_U + 2.0, KEY_PAUSE, platform_label("F15", "Pause")),
     // ==================== Row 1: 数字行 + Bksp + Ins/Home/PgUp (17 键) ====================
     dual_key(1, 0.0, 1.0, KEY_GRAVE, "`", "~"),
     dual_key(1, 1.0, 1.0, KEY_1, "1", "!"),
@@ -424,8 +400,8 @@ pub const KEYS_87: [KeySpec; 87] = [
     dual_key(1, 10.0, 1.0, KEY_0, "0", ")"),
     dual_key(1, 11.0, 1.0, KEY_MINUS, "-", "_"),
     dual_key(1, 12.0, 1.0, KEY_EQUAL, "=", "+"),
-    act_key(1, 13.0, 2.0, KEY_BACKSPACE, "Bksp", true),
-    act_key(1, NAV_CLUSTER_X_U, 1.0, KEY_INSERT, "Ins", false),
+    act_key(1, 13.0, 2.0, KEY_BACKSPACE, platform_label("Delete ⌫", "Bksp"), true),
+    act_key(1, NAV_CLUSTER_X_U, 1.0, KEY_INSERT, platform_label("Help", "Ins"), false),
     act_key(1, NAV_CLUSTER_X_U + 1.0, 1.0, KEY_HOME, "Home", false),
     act_key(1, NAV_CLUSTER_X_U + 2.0, 1.0, KEY_PAGEUP, "PgUp", true),
     // ==================== Row 2: Tab + QWERTY + \ + Del/End/PgDn (17 键) ====================
@@ -443,7 +419,7 @@ pub const KEYS_87: [KeySpec; 87] = [
     dual_key(2, 11.5, 1.0, KEY_LEFTBRACE, "[", "{"),
     dual_key(2, 12.5, 1.0, KEY_RIGHTBRACE, "]", "}"),
     dual_key(2, 13.5, 1.5, KEY_BACKSLASH, "\\", "|"),
-    act_key(2, NAV_CLUSTER_X_U, 1.0, KEY_DELETE, "Del", true),
+    act_key(2, NAV_CLUSTER_X_U, 1.0, KEY_DELETE, platform_label("⌦ Del", "Del"), true),
     act_key(2, NAV_CLUSTER_X_U + 1.0, 1.0, KEY_END, "End", false),
     act_key(2, NAV_CLUSTER_X_U + 2.0, 1.0, KEY_PAGEDOWN, "PgDn", true),
     // ==================== Row 3: Caps + ASDF + Enter (13 键) ====================
@@ -452,7 +428,7 @@ pub const KEYS_87: [KeySpec; 87] = [
         row: 3,
         x_u: 0.0,
         w_u: 1.75,
-        primary: "Caps",
+        primary: platform_label("⇪ Caps", "Caps"),
         secondary: None,
         kind: KeyKind::CapsLock,
         repeatable: false,
@@ -468,9 +444,9 @@ pub const KEYS_87: [KeySpec; 87] = [
     alpha_key(3, 9.75, KEY_L, "l", 'l'),
     dual_key(3, 10.75, 1.0, KEY_SEMICOLON, ";", ":"),
     dual_key(3, 11.75, 1.0, KEY_APOSTROPHE, "'", "\""),
-    act_key(3, 12.75, 2.25, KEY_ENTER, "Enter", true),
+    act_key(3, 12.75, 2.25, KEY_ENTER, platform_label("Return ↩", "Enter"), true),
     // ==================== Row 4: Shift + ZXCV + Shift + Up (13 键) ====================
-    mod_key(4, 0.0, 2.25, KEY_LEFTSHIFT, "Shift", ModKind::Shift),
+    mod_key(4, 0.0, 2.25, ModKey::LeftShift),
     alpha_key(4, 2.25, KEY_Z, "z", 'z'),
     alpha_key(4, 3.25, KEY_X, "x", 'x'),
     alpha_key(4, 4.25, KEY_C, "c", 'c'),
@@ -481,17 +457,11 @@ pub const KEYS_87: [KeySpec; 87] = [
     dual_key(4, 9.25, 1.0, KEY_COMMA, ",", "<"),
     dual_key(4, 10.25, 1.0, KEY_DOT, ".", ">"),
     dual_key(4, 11.25, 1.0, KEY_SLASH, "/", "?"),
-    mod_key(4, 12.25, 2.75, KEY_RIGHTSHIFT, "Shift", ModKind::Shift),
+    mod_key(4, 12.25, 2.75, ModKey::RightShift),
     act_key(4, NAV_CLUSTER_X_U + 1.0, 1.0, KEY_UP, "↑", true),
-    // ==================== Row 5: Ctrl/Super/Alt/Space/Alt/Super/Menu/Ctrl + Left/Down/Right (11 键) ====================
-    mod_key(5, 0.0, 1.25, KEY_LEFTCTRL, "Ctrl", ModKind::Ctrl),
-    mod_key(5, 1.25, 1.25, KEY_LEFTMETA, LABEL_SUPER, ModKind::Super),
-    mod_key(5, 2.50, 1.25, KEY_LEFTALT, LABEL_ALT, ModKind::Alt),
-    act_key(5, 3.75, 6.25, KEY_SPACE, "Space", true),
-    mod_key(5, 10.0, 1.25, KEY_RIGHTALT, LABEL_ALT, ModKind::Alt),
-    mod_key(5, 11.25, 1.25, KEY_RIGHTMETA, LABEL_SUPER, ModKind::Super),
-    act_key(5, 12.50, 1.25, KEY_COMPOSE, "Menu", false),
-    mod_key(5, 13.75, 1.25, KEY_RIGHTCTRL, "Ctrl", ModKind::Ctrl),
+    // ==================== Row 5: 平台底行 + Left/Down/Right (11 键) ====================
+    BOTTOM_ROW[0], BOTTOM_ROW[1], BOTTOM_ROW[2], BOTTOM_ROW[3],
+    BOTTOM_ROW[4], BOTTOM_ROW[5], BOTTOM_ROW[6], BOTTOM_ROW[7],
     act_key(5, NAV_CLUSTER_X_U, 1.0, KEY_LEFT, "←", true),
     act_key(5, NAV_CLUSTER_X_U + 1.0, 1.0, KEY_DOWN, "↓", true),
     act_key(5, NAV_CLUSTER_X_U + 2.0, 1.0, KEY_RIGHT, "→", true),
@@ -836,8 +806,72 @@ mod tests {
     }
 
     #[test]
+    fn bottom_row_follows_platform_key_order_and_fills_the_main_block() {
+        #[cfg(target_os = "macos")]
+        let expected = [
+            KEY_FN, KEY_LEFTCTRL, KEY_LEFTALT, KEY_LEFTMETA, KEY_SPACE,
+            KEY_RIGHTMETA, KEY_RIGHTALT, KEY_RIGHTCTRL,
+        ];
+        #[cfg(target_os = "linux")]
+        let expected = [
+            KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTALT, KEY_SPACE, KEY_RIGHTALT,
+            KEY_RIGHTMETA, KEY_COMPOSE, KEY_RIGHTCTRL,
+        ];
+        let mut x = 0.0;
+        let mut bottom = KEYS_87.iter().filter(|k| k.row == 5 && k.x_u < NAV_CLUSTER_X_U);
+        for code in expected {
+            let spec = bottom.next().unwrap();
+            assert_eq!(spec.keycode, code);
+            assert_eq!(spec.x_u, x);
+            x += spec.w_u;
+        }
+        assert!(bottom.next().is_none());
+        assert_eq!(x, 15.0);
+    }
+
+    #[test]
+    fn modifier_sides_have_independent_tap_lock_and_cancel_states() {
+        let now = Instant::now();
+        for (left, right, mask) in [
+            (ModKey::LeftShift, ModKey::RightShift, MOD_SHIFT),
+            (ModKey::LeftCtrl, ModKey::RightCtrl, MOD_CTRL),
+            (ModKey::LeftAlt, ModKey::RightAlt, MOD_ALT),
+            (ModKey::LeftSuper, ModKey::RightSuper, MOD_SUPER),
+        ] {
+            let mut bank = ModifierBank::default();
+            bank.on_mod_press(right);
+            assert_eq!(bank.visual_state(left), (false, StickyState::Off));
+            assert_eq!(bank.held_modifiers().depressed_mask(), mask);
+            assert_eq!(bank.is_shift_active(), mask == MOD_SHIFT);
+            bank.on_mod_release(right, now);
+            assert_eq!(bank.active_summary(), right.badge_name());
+            assert_eq!(bank.held_modifiers().depressed_mask(), 0);
+            assert_eq!(bank.effective_modifiers().depressed_mask(), mask);
+            assert_eq!(bank.is_shift_active(), mask == MOD_SHIFT);
+
+            // 左右各点一次不能互相触发双击锁定。
+            bank.on_mod_press(left);
+            bank.on_mod_release(left, now + Duration::from_millis(50));
+            assert_eq!(bank.visual_state(left), (false, StickyState::OneShot));
+            assert_eq!(bank.visual_state(right), (false, StickyState::OneShot));
+            bank.on_mod_press(right);
+            bank.on_mod_release(right, now + Duration::from_millis(100));
+            bank.consume_after_normal_key();
+            assert_eq!(bank.visual_state(left), (false, StickyState::Off));
+            assert_eq!(bank.visual_state(right), (false, StickyState::Locked));
+
+            bank.on_mod_press(left);
+            bank.on_mod_cancel(left);
+            assert_eq!(bank.active_summary(), right.badge_name());
+            bank.on_mod_press(right);
+            bank.on_mod_release(right, now + Duration::from_millis(200));
+            assert!(!bank.has_any_active());
+        }
+    }
+
+    #[test]
     fn keyboard_layout_scales_cleanly_with_disjoint_zones() {
-        for &scale in &[0.55f32, 1.0, 1.55] {
+        for &scale in &[KB_MIN_SCALE, 1.0, 1.55, KB_MAX_SCALE] {
             let layout = KeyboardLayout::compute(scale, 10, true);
             assert!(layout.width >= 320);
             assert!(layout.height >= 160);
@@ -902,44 +936,45 @@ mod tests {
         let t0 = Instant::now();
 
         // 1. 单指轻点 Shift -> OneShot
-        bank.on_mod_press(ModKind::Shift);
+        bank.on_mod_press(ModKey::LeftShift);
         assert!(bank.is_shift_active());
-        bank.on_mod_release(ModKind::Shift, t0 + Duration::from_millis(60));
-        assert_eq!(bank.visual_state(ModKind::Shift), (false, StickyState::OneShot));
-        assert_eq!(bank.effective_depressed_mask(), MOD_SHIFT);
+        bank.on_mod_release(ModKey::LeftShift, t0 + Duration::from_millis(60));
+        assert_eq!(bank.visual_state(ModKey::LeftShift), (false, StickyState::OneShot));
+        assert_eq!(bank.effective_modifiers().depressed_mask(), MOD_SHIFT);
 
         // 按一次普通键后 OneShot 自动解除
         bank.consume_after_normal_key();
-        assert_eq!(bank.visual_state(ModKind::Shift), (false, StickyState::Off));
-        assert_eq!(bank.effective_depressed_mask(), 0);
+        assert_eq!(bank.visual_state(ModKey::LeftShift), (false, StickyState::Off));
+        assert_eq!(bank.effective_modifiers().depressed_mask(), 0);
 
         // 2. 双击 Ctrl -> Locked，再点一次解除
         let t1 = t0 + Duration::from_millis(500);
-        bank.on_mod_press(ModKind::Ctrl);
-        bank.on_mod_release(ModKind::Ctrl, t1 + Duration::from_millis(40));
-        assert_eq!(bank.visual_state(ModKind::Ctrl), (false, StickyState::OneShot));
+        bank.on_mod_press(ModKey::LeftCtrl);
+        bank.on_mod_release(ModKey::LeftCtrl, t1 + Duration::from_millis(40));
+        assert_eq!(bank.visual_state(ModKey::LeftCtrl), (false, StickyState::OneShot));
 
-        bank.on_mod_press(ModKind::Ctrl);
-        bank.on_mod_release(ModKind::Ctrl, t1 + Duration::from_millis(220));
-        assert_eq!(bank.visual_state(ModKind::Ctrl), (false, StickyState::Locked));
+        bank.on_mod_press(ModKey::LeftCtrl);
+        bank.on_mod_release(ModKey::LeftCtrl, t1 + Duration::from_millis(220));
+        assert_eq!(bank.visual_state(ModKey::LeftCtrl), (false, StickyState::Locked));
 
         // Locked 状态下按普通键保持不释放
         bank.consume_after_normal_key();
-        assert_eq!(bank.visual_state(ModKind::Ctrl), (false, StickyState::Locked));
+        assert_eq!(bank.visual_state(ModKey::LeftCtrl), (false, StickyState::Locked));
 
         // 再点一次解除 Locked
-        bank.on_mod_press(ModKind::Ctrl);
-        bank.on_mod_release(ModKind::Ctrl, t1 + Duration::from_millis(900));
-        assert_eq!(bank.visual_state(ModKind::Ctrl), (false, StickyState::Off));
+        bank.on_mod_press(ModKey::LeftCtrl);
+        bank.on_mod_release(ModKey::LeftCtrl, t1 + Duration::from_millis(900));
+        assert_eq!(bank.visual_state(ModKey::LeftCtrl), (false, StickyState::Off));
 
         // 3. 双指按住 Alt + 按普通键 + 松开 Alt -> 立即释放不进粘滞
-        bank.on_mod_press(ModKind::Alt);
-        assert_eq!(bank.live_held_depressed_mask(), MOD_ALT);
+        bank.on_mod_press(ModKey::LeftAlt);
+        assert_eq!(bank.held_modifiers().depressed_mask(), MOD_ALT);
         bank.consume_after_normal_key();
-        bank.on_mod_release(ModKind::Alt, t1 + Duration::from_millis(1100));
-        assert_eq!(bank.visual_state(ModKind::Alt), (false, StickyState::Off));
+        bank.on_mod_release(ModKey::LeftAlt, t1 + Duration::from_millis(1100));
+        assert_eq!(bank.visual_state(ModKey::LeftAlt), (false, StickyState::Off));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn all_87_evdev_keycodes_are_mapped_and_valid_in_xkb_keymap() {
         use std::io::Write;
@@ -991,6 +1026,12 @@ mod tests {
                 spec.keycode
             );
         }
-        assert!(evdev_to_macos_keycode(KEY_FN).is_some());
+        for (label, cg) in [
+            ("F13", 0x69), ("F14", 0x6b), ("F15", 0x71), ("Help", 0x72),
+            ("Delete ⌫", 0x33), ("⌦ Del", 0x75), ("Return ↩", 0x24), ("fn", 0x3f),
+        ] {
+            let spec = KEYS_87.iter().find(|k| k.primary == label).unwrap();
+            assert_eq!(evdev_to_macos_keycode(spec.keycode), Some(cg));
+        }
     }
 }

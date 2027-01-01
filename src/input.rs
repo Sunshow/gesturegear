@@ -122,6 +122,86 @@ pub const MOD_CTRL: u32 = 1 << 2;
 pub const MOD_ALT: u32 = 1 << 3;
 pub const MOD_SUPER: u32 = 1 << 6;
 
+/// 87 键的物理修饰键。只在 XKB 和快捷键需要通用掩码时合并左右两侧。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModKey {
+    LeftCtrl,
+    RightCtrl,
+    LeftShift,
+    RightShift,
+    LeftAlt,
+    RightAlt,
+    LeftSuper,
+    RightSuper,
+    #[cfg(target_os = "macos")]
+    Fn,
+}
+
+impl ModKey {
+    pub const ALL: &'static [Self] = &[
+        Self::LeftCtrl,
+        Self::RightCtrl,
+        Self::LeftShift,
+        Self::RightShift,
+        Self::LeftAlt,
+        Self::RightAlt,
+        Self::LeftSuper,
+        Self::RightSuper,
+        #[cfg(target_os = "macos")]
+        Self::Fn,
+    ];
+
+    pub const fn keycode(self) -> u32 {
+        match self {
+            Self::LeftCtrl => KEY_LEFTCTRL,
+            Self::RightCtrl => KEY_RIGHTCTRL,
+            Self::LeftShift => KEY_LEFTSHIFT,
+            Self::RightShift => KEY_RIGHTSHIFT,
+            Self::LeftAlt => KEY_LEFTALT,
+            Self::RightAlt => KEY_RIGHTALT,
+            Self::LeftSuper => KEY_LEFTMETA,
+            Self::RightSuper => KEY_RIGHTMETA,
+            #[cfg(target_os = "macos")]
+            Self::Fn => KEY_FN,
+        }
+    }
+
+    fn mask(self) -> u32 {
+        match self {
+            Self::LeftCtrl | Self::RightCtrl => MOD_CTRL,
+            Self::LeftShift | Self::RightShift => MOD_SHIFT,
+            Self::LeftAlt | Self::RightAlt => MOD_ALT,
+            Self::LeftSuper | Self::RightSuper => MOD_SUPER,
+            #[cfg(target_os = "macos")]
+            Self::Fn => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct VkModifiers {
+    pub active: [bool; ModKey::ALL.len()],
+    pub locked: u32,
+}
+
+impl VkModifiers {
+    fn key_states(&self) -> impl Iterator<Item = (u32, bool)> + '_ {
+        ModKey::ALL
+            .iter()
+            .map(|&key| (key.keycode(), self.active[key as usize]))
+    }
+
+    pub fn depressed_mask(&self) -> u32 {
+        ModKey::ALL.iter().fold(0, |mask, &key| {
+            if self.active[key as usize] {
+                mask | key.mask()
+            } else {
+                mask
+            }
+        })
+    }
+}
+
 #[allow(dead_code)]
 pub const FULL_87_XKB_KEYMAP: &str = r#"xkb_keymap {
     xkb_keycodes "tkl87" {
@@ -583,21 +663,14 @@ impl VirtualInputEngine {
         }
     }
 
-    pub fn sync_vk_modifiers(&mut self, depressed: u32, locked: u32) {
+    pub fn sync_vk_modifiers(&mut self, mods: VkModifiers) {
         self.ensure_keymap();
         let t = self.now_ms();
         let Some(vk) = &self.vkeyboard else {
             return;
         };
 
-        let mod_pairs = [
-            (MOD_CTRL, KEY_LEFTCTRL),
-            (MOD_SHIFT, KEY_LEFTSHIFT),
-            (MOD_ALT, KEY_LEFTALT),
-            (MOD_SUPER, KEY_LEFTMETA),
-        ];
-        for (mask, mod_key) in mod_pairs {
-            let want_down = (depressed & mask) != 0;
+        for (mod_key, want_down) in mods.key_states() {
             let is_down = self.vk_down_keys.contains(&mod_key);
             if want_down && !is_down {
                 vk.key(t, mod_key, 1);
@@ -608,6 +681,8 @@ impl VirtualInputEngine {
             }
         }
 
+        let depressed = mods.depressed_mask();
+        let locked = mods.locked;
         if depressed != self.vk_depressed_mods || locked != self.vk_locked_mods {
             vk.modifiers(depressed, 0, locked, 0);
             self.vk_depressed_mods = depressed;
@@ -615,8 +690,8 @@ impl VirtualInputEngine {
         }
     }
 
-    pub fn vk_key_down(&mut self, depressed_mods: u32, locked_mods: u32, keycode: u32) {
-        self.sync_vk_modifiers(depressed_mods, locked_mods);
+    pub fn vk_key_down(&mut self, mods: VkModifiers, keycode: u32) {
+        self.sync_vk_modifiers(mods);
         let t = self.now_ms();
         let Some(vk) = &self.vkeyboard else {
             return;
@@ -638,7 +713,7 @@ impl VirtualInputEngine {
         }
     }
 
-    pub fn vk_key_up(&mut self, after_depressed_mods: u32, locked_mods: u32, keycode: u32) {
+    pub fn vk_key_up(&mut self, after: VkModifiers, keycode: u32) {
         let t = self.now_ms();
         if let Some(vk) = &self.vkeyboard {
             if self.vk_down_keys.contains(&keycode) {
@@ -646,7 +721,7 @@ impl VirtualInputEngine {
                 self.vk_down_keys.retain(|&k| k != keycode);
             }
         }
-        self.sync_vk_modifiers(after_depressed_mods, locked_mods);
+        self.sync_vk_modifiers(after);
     }
 
     pub fn release_all_vk_keys(&mut self) {
@@ -1225,20 +1300,20 @@ pub fn evdev_to_macos_keycode(keycode: u32) -> Option<u16> {
 }
 
 #[cfg(target_os = "macos")]
-fn is_macos_modifier_key(keycode: u32) -> bool {
-    matches!(
-        keycode,
-        KEY_LEFTCTRL
-            | KEY_RIGHTCTRL
-            | KEY_LEFTSHIFT
-            | KEY_RIGHTSHIFT
-            | KEY_LEFTALT
-            | KEY_RIGHTALT
-            | KEY_LEFTMETA
-            | KEY_RIGHTMETA
-            | KEY_CAPSLOCK
-            | KEY_FN
-    )
+fn macos_modifier_flags(keycode: u32) -> u64 {
+    match keycode {
+        KEY_LEFTCTRL => CG_FLAG_CONTROL | NX_DEVICELCTLKEYMASK,
+        KEY_RIGHTCTRL => CG_FLAG_CONTROL | NX_DEVICERCTLKEYMASK,
+        KEY_LEFTSHIFT => CG_FLAG_SHIFT | NX_DEVICELSHIFTKEYMASK,
+        KEY_RIGHTSHIFT => CG_FLAG_SHIFT | NX_DEVICERSHIFTKEYMASK,
+        KEY_LEFTALT => CG_FLAG_ALTERNATE | NX_DEVICELALTKEYMASK,
+        KEY_RIGHTALT => CG_FLAG_ALTERNATE | NX_DEVICERALTKEYMASK,
+        KEY_LEFTMETA => CG_FLAG_COMMAND | NX_DEVICELCMDKEYMASK,
+        KEY_RIGHTMETA => CG_FLAG_COMMAND | NX_DEVICERCMDKEYMASK,
+        KEY_CAPSLOCK => CG_FLAG_ALPHASHIFT,
+        KEY_FN => CG_FLAG_SECONDARY_FN,
+        _ => 0,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1261,7 +1336,6 @@ pub struct VirtualInputEngine {
     scroll_acc_x: f64,
     scroll_acc_y: f64,
     vk_down_keys: Vec<u32>,
-    vk_depressed_mods: u32,
     vk_locked_mods: u32,
     held_chord: Option<(u32, u32)>,
     #[cfg(test)]
@@ -1299,7 +1373,6 @@ impl VirtualInputEngine {
             scroll_acc_x: 0.0,
             scroll_acc_y: 0.0,
             vk_down_keys: Vec::new(),
-            vk_depressed_mods: 0,
             vk_locked_mods: 0,
             held_chord: None,
             #[cfg(test)]
@@ -1409,56 +1482,9 @@ impl VirtualInputEngine {
             flags |= CG_FLAG_ALPHASHIFT;
         }
 
-        let lctrl = self.vk_down_keys.contains(&KEY_LEFTCTRL);
-        let rctrl = self.vk_down_keys.contains(&KEY_RIGHTCTRL);
-        if lctrl || rctrl || (self.vk_depressed_mods & MOD_CTRL) != 0 {
-            flags |= CG_FLAG_CONTROL;
-            if rctrl {
-                flags |= NX_DEVICERCTLKEYMASK;
-            }
-            if lctrl || !rctrl {
-                flags |= NX_DEVICELCTLKEYMASK;
-            }
-        }
-
-        let lshift = self.vk_down_keys.contains(&KEY_LEFTSHIFT);
-        let rshift = self.vk_down_keys.contains(&KEY_RIGHTSHIFT);
-        if lshift || rshift || (self.vk_depressed_mods & MOD_SHIFT) != 0 {
-            flags |= CG_FLAG_SHIFT;
-            if rshift {
-                flags |= NX_DEVICERSHIFTKEYMASK;
-            }
-            if lshift || !rshift {
-                flags |= NX_DEVICELSHIFTKEYMASK;
-            }
-        }
-
-        let lalt = self.vk_down_keys.contains(&KEY_LEFTALT);
-        let ralt = self.vk_down_keys.contains(&KEY_RIGHTALT);
-        if lalt || ralt || (self.vk_depressed_mods & MOD_ALT) != 0 {
-            flags |= CG_FLAG_ALTERNATE;
-            if ralt {
-                flags |= NX_DEVICERALTKEYMASK;
-            }
-            if lalt || !ralt {
-                flags |= NX_DEVICELALTKEYMASK;
-            }
-        }
-
-        let lcmd = self.vk_down_keys.contains(&KEY_LEFTMETA);
-        let rcmd = self.vk_down_keys.contains(&KEY_RIGHTMETA);
-        if lcmd || rcmd || (self.vk_depressed_mods & MOD_SUPER) != 0 {
-            flags |= CG_FLAG_COMMAND;
-            if rcmd {
-                flags |= NX_DEVICERCMDKEYMASK;
-            }
-            if lcmd || !rcmd {
-                flags |= NX_DEVICELCMDKEYMASK;
-            }
-        }
-
-        if self.vk_down_keys.contains(&KEY_FN) {
-            flags |= CG_FLAG_SECONDARY_FN;
+        // 逐个事件按当前实际按下的键合成标志，避免通用掩码提前补出左键。
+        for &key in &self.vk_down_keys {
+            flags |= macos_modifier_flags(key);
         }
         flags
     }
@@ -1467,7 +1493,7 @@ impl VirtualInputEngine {
         let Some(cg_kc) = evdev_to_macos_keycode(keycode) else {
             return;
         };
-        let is_mod = is_macos_modifier_key(keycode);
+        let is_mod = macos_modifier_flags(keycode) != 0;
         let flags = self.compute_cg_flags();
         // 单元测试在系统注入边界记录事件，避免按键发送到开发者的前台应用。
         #[cfg(test)]
@@ -1614,19 +1640,12 @@ impl VirtualInputEngine {
         }
     }
 
-    pub fn sync_vk_modifiers(&mut self, depressed: u32, locked: u32) {
+    pub fn sync_vk_modifiers(&mut self, mods: VkModifiers) {
+        let locked = mods.locked;
         let caps_changed = (locked & MOD_CAPS) != (self.vk_locked_mods & MOD_CAPS);
-        self.vk_depressed_mods = depressed;
         self.vk_locked_mods = locked;
 
-        let mod_pairs = [
-            (MOD_CTRL, KEY_LEFTCTRL),
-            (MOD_SHIFT, KEY_LEFTSHIFT),
-            (MOD_ALT, KEY_LEFTALT),
-            (MOD_SUPER, KEY_LEFTMETA),
-        ];
-        for (mask, mod_key) in mod_pairs {
-            let want_down = (depressed & mask) != 0;
+        for (mod_key, want_down) in mods.key_states() {
             let is_down = self.vk_down_keys.contains(&mod_key);
             if want_down && !is_down {
                 self.vk_down_keys.push(mod_key);
@@ -1642,8 +1661,8 @@ impl VirtualInputEngine {
         }
     }
 
-    pub fn vk_key_down(&mut self, depressed_mods: u32, locked_mods: u32, keycode: u32) {
-        self.sync_vk_modifiers(depressed_mods, locked_mods);
+    pub fn vk_key_down(&mut self, mods: VkModifiers, keycode: u32) {
+        self.sync_vk_modifiers(mods);
         if !self.vk_down_keys.contains(&keycode) {
             self.vk_down_keys.push(keycode);
             self.emit_key(keycode, true, false);
@@ -1656,17 +1675,16 @@ impl VirtualInputEngine {
         }
     }
 
-    pub fn vk_key_up(&mut self, after_depressed_mods: u32, locked_mods: u32, keycode: u32) {
+    pub fn vk_key_up(&mut self, after: VkModifiers, keycode: u32) {
         if self.vk_down_keys.contains(&keycode) {
             self.vk_down_keys.retain(|&k| k != keycode);
             self.emit_key(keycode, false, false);
         }
-        self.sync_vk_modifiers(after_depressed_mods, locked_mods);
+        self.sync_vk_modifiers(after);
     }
 
     pub fn release_all_vk_keys(&mut self) {
         let keys: Vec<u32> = self.vk_down_keys.clone();
-        self.vk_depressed_mods = 0;
         self.vk_locked_mods = 0;
         for k in keys.into_iter().rev() {
             self.vk_down_keys.retain(|&x| x != k);
@@ -1691,7 +1709,6 @@ impl VirtualInputEngine {
         let saved_locked = self.vk_locked_mods;
         self.release_all_vk_keys();
         self.vk_locked_mods = saved_locked;
-        self.vk_depressed_mods = mods;
 
         for (mask, mk) in [
             (MOD_CTRL, KEY_LEFTCTRL),
@@ -1716,7 +1733,6 @@ impl VirtualInputEngine {
         let Some((mods, keycode)) = self.held_chord.take() else {
             return;
         };
-        self.vk_depressed_mods = 0;
         self.vk_down_keys.retain(|&k| k != keycode);
         self.emit_key(keycode, false, false);
 
@@ -1739,7 +1755,6 @@ impl VirtualInputEngine {
         let saved_locked = self.vk_locked_mods;
         self.release_all_vk_keys();
         self.vk_locked_mods = saved_locked;
-        self.vk_depressed_mods = mods;
 
         for (mask, mk) in [
             (MOD_CTRL, KEY_LEFTCTRL),
@@ -1759,7 +1774,6 @@ impl VirtualInputEngine {
         self.vk_down_keys.retain(|&k| k != keycode);
         self.emit_key(keycode, false, false);
 
-        self.vk_depressed_mods = 0;
         for (mask, mk) in [
             (MOD_SUPER, KEY_LEFTMETA),
             (MOD_ALT, KEY_LEFTALT),
@@ -1791,11 +1805,9 @@ impl VirtualInputEngine {
         for (need_shift, keycode) in seq {
             if need_shift != cur_shift {
                 if need_shift {
-                    self.vk_depressed_mods = MOD_SHIFT;
                     self.vk_down_keys.push(KEY_LEFTSHIFT);
                     self.emit_key(KEY_LEFTSHIFT, true, false);
                 } else {
-                    self.vk_depressed_mods = 0;
                     self.vk_down_keys.retain(|&k| k != KEY_LEFTSHIFT);
                     self.emit_key(KEY_LEFTSHIFT, false, false);
                 }
@@ -1809,7 +1821,6 @@ impl VirtualInputEngine {
         }
 
         if cur_shift {
-            self.vk_depressed_mods = 0;
             self.vk_down_keys.retain(|&k| k != KEY_LEFTSHIFT);
             self.emit_key(KEY_LEFTSHIFT, false, false);
         }

@@ -12086,7 +12086,7 @@ mod tests {
     #[test]
     fn draw_keyboard_renders_all_87_keys_and_shortcuts_without_panic() {
         use crate::config::AppConfig;
-        use crate::keyboard::ModKind;
+        use crate::input::ModKey;
 
         let cfg = AppConfig::default();
         let palette = cfg.resolve_palette();
@@ -12094,11 +12094,11 @@ mod tests {
         let layout = KeyboardLayout::compute(1.0, cfg.keyboard.shortcuts.len(), true);
         let mut pixmap = Pixmap::new(layout.width * 2, layout.height * 2).unwrap();
         let mut pressed = [false; 87];
-        pressed[0] = true;
-        pressed[53] = true; // 'f'
-        pressed[82] = true; // Space
+        for code in [crate::input::KEY_ESC, crate::input::KEY_F, KEY_SPACE] {
+            pressed[KEYS_87.iter().position(|k| k.keycode == code).unwrap()] = true;
+        }
         let mut mods = ModifierBank::default();
-        mods.on_mod_press(ModKind::Ctrl);
+        mods.on_mod_press(ModKey::LeftCtrl);
         mods.toggle_caps_lock();
 
         draw_keyboard(
