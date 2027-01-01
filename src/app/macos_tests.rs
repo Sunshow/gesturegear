@@ -368,3 +368,87 @@ fn keyboard_avoids_ball_ring_and_trackpad_without_changing_saved_positions() {
         710
     );
 }
+
+#[test]
+fn settings_edge_page_toggles_trackpad_voice_pill_live_and_persists_config() {
+    let mut app = fixture();
+    let qh = PlatformQh::new();
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "gesturegear-test-trackpad-voice-{}.toml",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp_cfg);
+    app.config_path = tmp_cfg.clone();
+
+    app.ensure_trackpad_window(
+        PanelPlacement {
+            x: 900,
+            y: 60,
+            scale: 1.0,
+        },
+        &qh,
+    );
+    assert!(
+        app.trackpad_state
+            .as_ref()
+            .unwrap()
+            .zones
+            .voice_btn
+            .is_some(),
+        "trackpad voice pill should be visible by default"
+    );
+
+    app.open_settings_at_nav(&qh, SettingsNavTarget::EdgeGestures, true);
+    let (st_win_x, st_win_y, voice_rect) = {
+        let st = app.settings_state.as_ref().unwrap();
+        assert!(st.view.tp_show_voice_btn);
+        (
+            st.window.pos.active_x as f64,
+            st.window.pos.active_y as f64,
+            st.layout.tp_voice_btn,
+        )
+    };
+
+    // 点击「触控与小白条」首行的「🎤 语音键」开关 -> 实时隐藏已展开触控板顶栏的语音胶囊并写入配置文件
+    let click_x = st_win_x + voice_rect.0 + voice_rect.2 * 0.5;
+    let click_y = st_win_y + voice_rect.1 + voice_rect.3 * 0.5;
+    let mut ev = finger(&app.settings_state.as_ref().unwrap().window, click_x, click_y);
+    send(&mut app, ev);
+    ev.kind = GG_EV_MOUSE_UP;
+    send(&mut app, ev);
+
+    assert!(!app.config.trackpad.show_voice_button);
+    assert!(!app.settings_state.as_ref().unwrap().view.tp_show_voice_btn);
+    assert!(
+        app.trackpad_state
+            .as_ref()
+            .unwrap()
+            .zones
+            .voice_btn
+            .is_none(),
+        "disabling voice button in settings must immediately remove trackpad voice pill"
+    );
+
+    let persisted_raw = std::fs::read_to_string(&tmp_cfg).expect("temp config written");
+    let persisted_cfg: AppConfig = toml::from_str(&persisted_raw).expect("valid saved toml");
+    assert!(!persisted_cfg.trackpad.show_voice_button);
+
+    // 再次点击开关 -> 实时恢复顶栏语音胶囊
+    let mut ev2 = finger(&app.settings_state.as_ref().unwrap().window, click_x, click_y);
+    send(&mut app, ev2);
+    ev2.kind = GG_EV_MOUSE_UP;
+    send(&mut app, ev2);
+
+    assert!(app.config.trackpad.show_voice_button);
+    assert!(app.settings_state.as_ref().unwrap().view.tp_show_voice_btn);
+    assert!(
+        app.trackpad_state
+            .as_ref()
+            .unwrap()
+            .zones
+            .voice_btn
+            .is_some()
+    );
+
+    let _ = std::fs::remove_file(&tmp_cfg);
+}

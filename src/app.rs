@@ -827,6 +827,8 @@ struct TrackpadState {
     double_tap_dragging: bool,
     btn_left_finger_held: bool,
     right_flash_until: Option<Instant>,
+    voice_touch_id: Option<i32>,
+    voice_flash_until: Option<Instant>,
     touch_indicator: Option<(f32, f32)>,
     last_resize_tap_at: Option<Instant>,
 }
@@ -1541,9 +1543,13 @@ impl AppState {
             min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
         }
 
-        // 2. 虚拟触控板右键高亮恢复定时器
+        // 2. 虚拟触控板右键与语音高亮恢复定时器
         if let Some(tp) = &self.trackpad_state {
             if let Some(until) = tp.right_flash_until {
+                let rem = until.saturating_duration_since(now);
+                min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
+            }
+            if let Some(until) = tp.voice_flash_until {
                 let rem = until.saturating_duration_since(now);
                 min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
             }
@@ -1742,11 +1748,17 @@ impl AppState {
         let now = Instant::now();
         self.advance_ball_long_press(now, qh);
 
-        // 2. 检查虚拟触控板右键闪烁复位
+        // 2. 检查虚拟触控板右键与语音闪烁复位
         if let Some(tp) = &mut self.trackpad_state {
             if let Some(until) = tp.right_flash_until {
                 if now >= until {
                     tp.right_flash_until = None;
+                    tp.window.needs_redraw = true;
+                }
+            }
+            if let Some(until) = tp.voice_flash_until {
+                if now >= until {
+                    tp.voice_flash_until = None;
                     tp.window.needs_redraw = true;
                 }
             }
@@ -2116,6 +2128,9 @@ impl AppState {
                 let left_held = self.input_engine.left_pressed;
                 let drag_locked = self.input_engine.drag_locked;
                 let right_flash = tp.right_flash_until.is_some();
+                let voice_active = self.voice_tap_recording
+                    || tp.voice_touch_id.is_some()
+                    || tp.voice_flash_until.is_some();
                 #[cfg(target_os = "linux")]
                 let indicator = tp.touch_indicator;
                 #[cfg(target_os = "macos")]
@@ -2131,6 +2146,7 @@ impl AppState {
                         left_held,
                         drag_locked,
                         right_flash,
+                        voice_active,
                         indicator,
                         resizing,
                         kb_open,
@@ -3306,6 +3322,7 @@ impl AppState {
 
     /// 收起当前所有打开的面板回到悬浮球态（保留 persist.last_layout 以便再次单击悬浮球一键恢复整套平铺布局）
     pub fn collapse_all_panels(&mut self) {
+        self.release_trackpad_voice(None);
         let had_mouse = self.trackpad_state.take().is_some();
         let had_kb = self.keyboard_state.take().is_some();
         if self.nine_grid_state.take().is_some() {
@@ -3387,7 +3404,9 @@ impl AppState {
         }
 
         // 2. 关闭不在目标布局中的面板并触发对应的虚拟输入释放钩子
-        if !want_mouse && self.trackpad_state.take().is_some() {
+        if !want_mouse && self.trackpad_state.is_some() {
+            self.release_trackpad_voice(None);
+            self.trackpad_state = None;
             self.input_engine.on_leave_mouse_mode();
         }
         if !want_t9 && self.nine_grid_state.take().is_some() {
@@ -5154,6 +5173,9 @@ impl AppState {
                 if let Some(ag) = &mut self.agent_state {
                     ag.window.needs_redraw = true;
                 }
+                if let Some(tp) = &mut self.trackpad_state {
+                    tp.window.needs_redraw = true;
+                }
                 self.reevaluate_cached_context(qh);
             }
             false
@@ -5176,6 +5198,9 @@ impl AppState {
             }
             if let Some(ag) = &mut self.agent_state {
                 ag.window.needs_redraw = true;
+            }
+            if let Some(tp) = &mut self.trackpad_state {
+                tp.window.needs_redraw = true;
             }
         }
     }
@@ -5227,6 +5252,7 @@ impl AppState {
         let t9_flick = self.config.nine_grid.flick_up_number;
         let tp_sens = self.config.trackpad.sensitivity;
         let tp_nat = self.config.trackpad.natural_scroll;
+        let tp_voice = self.config.trackpad.show_voice_button;
         if let Some(st) = &mut self.settings_state {
             st.view.voice_key_short = short_key;
             st.view.voice_mode_tap = mode_tap;
@@ -5243,6 +5269,7 @@ impl AppState {
             st.view.t9_flick_num = t9_flick;
             st.view.tp_sensitivity = tp_sens;
             st.view.tp_natural_scroll = tp_nat;
+            st.view.tp_show_voice_btn = tp_voice;
             st.window.needs_redraw = true;
         }
     }
@@ -5326,6 +5353,39 @@ impl AppState {
             }
         }
         self.context_engine.last_snapshot.touch_select_armed = false;
+    }
+
+    fn release_trackpad_voice(&mut self, conn: Option<&Connection>) {
+        let was_active = if let Some(tp) = &mut self.trackpad_state {
+            tp.voice_touch_id.take().is_some()
+        } else {
+            false
+        };
+        if was_active {
+            if let Some(tp) = &mut self.trackpad_state {
+                tp.voice_flash_until = Some(Instant::now() + Duration::from_millis(160));
+                tp.window.needs_redraw = true;
+            }
+            release_voice_key(&mut self.input_engine, conn);
+        }
+    }
+
+    fn refresh_trackpad_zones(&mut self) {
+        let show_kb_switch = self.modes.contains(ModeId::Keyboard);
+        let show_nine_grid_switch = self.modes.contains(ModeId::NineGrid);
+        let nine_grid_active = self.nine_grid_state.is_some();
+        let show_agent_switch = self.modes.contains(ModeId::Agent);
+        if let Some(tp) = &mut self.trackpad_state {
+            tp.zones = TrackpadZones::compute_all_switches(
+                &self.config.trackpad,
+                tp.zones.scale as f32,
+                show_kb_switch,
+                show_nine_grid_switch,
+                nine_grid_active,
+                show_agent_switch,
+            );
+            tp.window.needs_redraw = true;
+        }
     }
 
     fn release_agent_voice(&mut self, conn: Option<&Connection>) {
@@ -5676,6 +5736,8 @@ impl AppState {
                 double_tap_dragging: false,
                 btn_left_finger_held: false,
                 right_flash_until: None,
+                voice_touch_id: None,
+                voice_flash_until: None,
                 touch_indicator: None,
                 last_resize_tap_at: None,
             });
@@ -5879,6 +5941,7 @@ impl AppState {
             t9_flick_num: self.config.nine_grid.flick_up_number,
             tp_sensitivity: self.config.trackpad.sensitivity,
             tp_natural_scroll: self.config.trackpad.natural_scroll,
+            tp_show_voice_btn: self.config.trackpad.show_voice_button,
             ..SettingsCenterViewState::default()
         };
         view.clamp_for_config(&self.config.smart_context);
@@ -6597,6 +6660,15 @@ impl AppState {
                 }
                 SettingsHit::ToggleTrackpadNaturalScroll => {
                     self.config.trackpad.natural_scroll = !self.config.trackpad.natural_scroll;
+                    config_changed = true;
+                }
+                SettingsHit::ToggleTrackpadVoiceBtn => {
+                    self.config.trackpad.show_voice_button =
+                        !self.config.trackpad.show_voice_button;
+                    if !self.config.trackpad.show_voice_button {
+                        self.release_trackpad_voice(Some(conn));
+                    }
+                    self.refresh_trackpad_zones();
                     config_changed = true;
                 }
                 SettingsHit::NavScrollPrev => {
@@ -7629,13 +7701,14 @@ impl AppState {
         id: i32,
         lx: f64,
         ly: f64,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
     ) {
         self.touch_activity();
         if self.radial_state.is_some() {
             self.close_radial_menu();
         }
+        let mut voice_down = false;
         let Some(tp) = &mut self.trackpad_state else {
             return;
         };
@@ -7648,6 +7721,12 @@ impl AppState {
         match zone {
             TrackpadHit::HeaderDrag => {
                 tp.header_grab = Some((tp.window.pos.active_x, tp.window.pos.active_y, lx, ly));
+            }
+            TrackpadHit::VoiceBtn => {
+                tp.voice_flash_until = Some(now + Duration::from_millis(160));
+                tp.voice_touch_id = Some(id);
+                tp.window.needs_redraw = true;
+                voice_down = true;
             }
             TrackpadHit::BtnLeft => {
                 if self.input_engine.drag_locked {
@@ -7745,6 +7824,16 @@ impl AppState {
             tp.two_finger_start = Some(now);
             tp.two_finger_last_center = Some((cx, cy));
             tp.two_finger_moved = 0.0;
+        }
+
+        if voice_down {
+            let hold_active = self.trigger_voice_down(conn, qh);
+            if let Some(tp) = &mut self.trackpad_state {
+                if !hold_active {
+                    tp.voice_touch_id = None;
+                }
+                tp.window.needs_redraw = true;
+            }
         }
     }
 
@@ -7885,18 +7974,25 @@ impl AppState {
         }
     }
 
-    fn on_trackpad_touch_up(&mut self, id: i32, qh: &QueueHandle<Self>) {
+    fn on_trackpad_touch_up(&mut self, id: i32, conn: &Connection, qh: &QueueHandle<Self>) {
         self.touch_activity();
         let mut should_close_trackpad = false;
         let mut toggle_panel: Option<ModeId> = None;
         let mut scale_request: Option<f32> = None;
         let mut should_save_geom = false;
         let mut open_settings = false;
+        let mut voice_up = false;
         let step = self.config.trackpad.scale_step.clamp(0.04, 0.35);
         let default_scale = self.config.trackpad.scale;
 
         if let Some(tp) = &mut self.trackpad_state {
+            if tp.voice_touch_id == Some(id) {
+                voice_up = true;
+            }
             let Some(pt) = tp.touches.remove(&id) else {
+                if voice_up {
+                    self.release_trackpad_voice(Some(conn));
+                }
                 return;
             };
             let now = Instant::now();
@@ -8021,10 +8117,15 @@ impl AppState {
                         tp.two_finger_last_center = None;
                     }
                 }
-                TrackpadHit::BtnDragLock
+                TrackpadHit::VoiceBtn
+                | TrackpadHit::BtnDragLock
                 | TrackpadHit::BtnRight
                 | TrackpadHit::Background => {}
             }
+        }
+
+        if voice_up {
+            self.release_trackpad_voice(Some(conn));
         }
 
         if let Some(sc) = scale_request {
@@ -10412,6 +10513,7 @@ impl AppState {
                         self.on_context_bar_touch_cancel(conn);
                     }
                     Some(MacPointerGrab::Standard { role: SurfaceRole::Trackpad, .. }) => {
+                        self.release_trackpad_voice(Some(conn));
                         if let Some(tp) = &mut self.trackpad_state {
                             if (tp.btn_left_finger_held || tp.double_tap_dragging)
                                 && !self.input_engine.drag_locked
@@ -11439,7 +11541,7 @@ impl AppState {
                                     }
                                 }
                             }
-                            self.on_trackpad_touch_up(-100, qh);
+                            self.on_trackpad_touch_up(-100, conn, qh);
                         }
                         SurfaceRole::Keyboard => self.on_keyboard_touch_up(-100, qh),
                         SurfaceRole::NineGrid => self.on_nine_grid_touch_up(-100, conn, qh),
@@ -11453,7 +11555,7 @@ impl AppState {
                         | SurfaceRole::HomeBarHud => {}
                     },
                     Some(MacPointerGrab::TrackpadMainPad { .. }) => {
-                        self.on_trackpad_touch_up(-100, qh);
+                        self.on_trackpad_touch_up(-100, conn, qh);
                     }
                     Some(MacPointerGrab::ScrollStrip {
                         role,
@@ -11462,7 +11564,7 @@ impl AppState {
                         ..
                     }) => {
                         match role {
-                            SurfaceRole::Trackpad => self.on_trackpad_touch_up(-100, qh),
+                            SurfaceRole::Trackpad => self.on_trackpad_touch_up(-100, conn, qh),
                             SurfaceRole::Agent => self.on_agent_touch_up(-100, conn, qh),
                             _ => {}
                         }
@@ -12187,7 +12289,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     .map(|t| t.touches.contains_key(&id))
                     .unwrap_or(false)
                 {
-                    state.on_trackpad_touch_up(id, qh);
+                    state.on_trackpad_touch_up(id, conn, qh);
                 } else if state
                     .keyboard_state
                     .as_ref()
@@ -12229,6 +12331,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                 state.ball_press_from_ring_hub = false;
                 state.ball_gesture = BallGesture::Idle;
                 state.close_radial_menu();
+                state.release_trackpad_voice(Some(conn));
                 if let Some(tp) = &mut state.trackpad_state {
                     tp.touches.clear();
                     tp.touch_indicator = None;
@@ -12363,7 +12466,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                             match state.pointer_surface {
                                 Some(SurfaceRole::Ball) => state.on_ball_release(None, conn, qh),
                                 Some(SurfaceRole::Trackpad) => {
-                                    state.on_trackpad_touch_up(-100, qh);
+                                    state.on_trackpad_touch_up(-100, conn, qh);
                                 }
                                 Some(SurfaceRole::Keyboard) => {
                                     state.on_keyboard_touch_up(-100, qh);
