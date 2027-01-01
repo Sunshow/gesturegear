@@ -1611,6 +1611,9 @@ impl AppState {
         let mut min_wait: Option<Duration> = None;
 
         // 1. 长按定时器
+        if let Some((_, deadline)) = self.next_shortcut_hold() {
+            min_wait = Some(deadline.saturating_duration_since(now));
+        }
         if let BallGesture::Pressed { down_at, .. } = &self.ball_gesture {
             let target = *down_at + Duration::from_millis(self.config.long_press_ms);
             let rem = target.saturating_duration_since(now);
@@ -1825,6 +1828,7 @@ impl AppState {
     /// 处理定时器到期与按需重绘
     pub fn tick_timers_and_render(&mut self, conn: &Connection, qh: &QueueHandle<Self>) {
         let now = Instant::now();
+        self.advance_shortcut_hold(now, qh);
         self.advance_ball_long_press(now, qh);
 
         // 2. 检查虚拟触控板截图提示、右键与语音闪烁复位
@@ -7636,7 +7640,6 @@ impl AppState {
         }
     }
 
-    #[allow(dead_code)]
     fn on_settings_touch_cancel(&mut self) {
         if let Some(st) = &mut self.settings_state {
             st.touches.clear();
@@ -7938,6 +7941,72 @@ impl AppState {
 
     // ====================== 虚拟触控板多指输入处理 ======================
 
+    fn next_shortcut_hold(&self) -> Option<(i32, Instant)> {
+        let (&id, point) = self
+            .trackpad_state
+            .as_ref()?
+            .touches
+            .iter()
+            .filter(|(_, p)| p.zone.is_shortcut())
+            .min_by_key(|(_, p)| p.down_at)?;
+        let deadline = point
+            .down_at
+            .checked_add(Duration::from_millis(self.config.long_press_ms))?;
+        Some((id, deadline))
+    }
+
+    fn advance_shortcut_hold(&mut self, now: Instant, qh: &QueueHandle<Self>) {
+        while let Some((id, deadline)) = self.next_shortcut_hold() {
+            if now < deadline {
+                break;
+            }
+            // 消费已长按的触点，避免松手时执行原来的动作或翻页。
+            let Some(tp) = &mut self.trackpad_state else {
+                break;
+            };
+            let Some(point) = tp.touches.remove(&id) else {
+                break;
+            };
+            tp.window.needs_redraw = true;
+            if point.max_move < 12.0 {
+                self.open_shortcut_settings(point.zone, qh);
+                break;
+            }
+        }
+    }
+
+    fn on_trackpad_right_click(&mut self, lx: f64, ly: f64, qh: &QueueHandle<Self>) {
+        if let Some(tp) = &self.trackpad_state {
+            self.open_shortcut_settings(tp.zones.hit_test(lx, ly), qh);
+        }
+    }
+
+    fn open_shortcut_settings(&mut self, hit: TrackpadHit, qh: &QueueHandle<Self>) {
+        let (index, tab) = match hit {
+            TrackpadHit::Shortcut(index) => (index, SettingsRightTab::Editor),
+            TrackpadHit::NextShortcutPage | TrackpadHit::ShortcutGap => {
+                (0, SettingsRightTab::Library)
+            }
+            _ => return,
+        };
+        self.touch_activity();
+        self.close_radial_menu();
+        if let Some(tp) = &mut self.trackpad_state {
+            tp.touches.retain(|_, p| !p.zone.is_shortcut());
+            tp.window.needs_redraw = true;
+        }
+        self.set_voice_key_capture(false);
+        self.on_settings_touch_cancel();
+        self.open_settings_at_nav(qh, SettingsNavTarget::TrackpadShortcuts, true);
+        if let Some(st) = &mut self.settings_state {
+            st.view.selected_item_idx = index;
+            st.view.right_tab = tab;
+            st.view
+                .ensure_selected_active_visible(&self.config.smart_context);
+            self.recompute_settings_layout();
+        }
+    }
+
     fn on_trackpad_touch_down(
         &mut self,
         id: i32,
@@ -7962,7 +8031,7 @@ impl AppState {
         let now = Instant::now();
 
         match zone {
-            TrackpadHit::Shortcut(_) | TrackpadHit::NextShortcutPage => {
+            TrackpadHit::Shortcut(_) | TrackpadHit::NextShortcutPage | TrackpadHit::ShortcutGap => {
                 tp.last_single_tap = None;
                 tp.window.needs_redraw = true;
             }
@@ -8116,7 +8185,7 @@ impl AppState {
         }
 
         match zone {
-            TrackpadHit::Shortcut(_) | TrackpadHit::NextShortcutPage => {
+            TrackpadHit::Shortcut(_) | TrackpadHit::NextShortcutPage | TrackpadHit::ShortcutGap => {
                 // 滑出按键即取消，后续移动不能变成触控板手势或触发邻键。
                 if tp.zones.hit_test(lx, ly) != zone {
                     pt.zone = TrackpadHit::Background;
@@ -8232,6 +8301,8 @@ impl AppState {
 
     fn on_trackpad_touch_up(&mut self, id: i32, conn: &Connection, qh: &QueueHandle<Self>) {
         self.touch_activity();
+        // 事件队列繁忙时，抬起事件可能比到期的定时器先送达。
+        self.advance_shortcut_hold(Instant::now(), qh);
         let mut should_close_trackpad = false;
         let mut shortcut = None;
         let mut toggle_panel: Option<ModeId> = None;
@@ -8395,6 +8466,7 @@ impl AppState {
                 TrackpadHit::VoiceBtn
                 | TrackpadHit::BtnDragLock
                 | TrackpadHit::BtnRight
+                | TrackpadHit::ShortcutGap
                 | TrackpadHit::Background => {}
             }
         }
@@ -11339,10 +11411,17 @@ impl AppState {
                 let Some(role) = SurfaceRole::from_u32(ev.role) else {
                     return;
                 };
-                if self.mac_window_origin(role, ev.win_id).is_none() {
+                let Some((wx, wy)) = self.mac_window_origin(role, ev.win_id) else {
                     return;
-                }
+                };
                 match role {
+                    SurfaceRole::Trackpad => {
+                        self.on_trackpad_right_click(
+                            ev.global_x - wx as f64,
+                            ev.global_y - wy as f64,
+                            qh,
+                        );
+                    }
                     SurfaceRole::Ball | SurfaceRole::ContextBar => {
                         self.touch_activity();
                         if self.radial_state.is_some() {
@@ -12846,7 +12925,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                 state: WEnum::Value(bstate),
                 ..
             } => {
-                if button == BTN_LEFT {
+                if button == BTN_RIGHT
+                    && bstate == wl_pointer::ButtonState::Pressed
+                    && state.pointer_surface == Some(SurfaceRole::Trackpad)
+                {
+                    state.on_trackpad_right_click(state.pointer_lx, state.pointer_ly, qh);
+                } else if button == BTN_LEFT {
                     let lx = state.pointer_lx;
                     let ly = state.pointer_ly;
                     match bstate {
