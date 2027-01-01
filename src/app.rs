@@ -8753,8 +8753,8 @@ impl AppState {
         let route_to_config_text =
             aux_input || self.is_agent_config_editing() || self.is_settings_editing();
         let mut shortcut_action: Option<String> = None;
-        let mut sync_mods: Option<(u32, u32)> = None;
-        let mut press_key: Option<(u32, u32, u32)> = None;
+        let mut sync_mods = None;
+        let mut press_key = None;
         let mut text_op: Option<TextOp> = None;
         let mut redraw_ball = false;
         let repeat_delay = Duration::from_millis(self.config.keyboard.repeat_delay_ms.max(120));
@@ -8767,7 +8767,7 @@ impl AppState {
                         if !matches!(spec.kind, KeyKind::CapsLock) {
                             let dep = match spec.kind {
                                 KeyKind::Modifier(_) => 0,
-                                _ => kb.modifiers.effective_depressed_mask(),
+                                _ => kb.modifiers.effective_modifiers().depressed_mask(),
                             };
                             captured_spec_from_vk = evdev_to_voice_key_spec(spec.keycode, dep);
                             kb.modifiers.consume_after_normal_key();
@@ -8878,27 +8878,20 @@ impl AppState {
                             match spec.kind {
                                 KeyKind::Modifier(mk) => {
                                     kb.modifiers.on_mod_press(mk);
-                                    sync_mods = Some((
-                                        kb.modifiers.live_held_depressed_mask(),
-                                        kb.modifiers.locked_caps_mask(),
-                                    ));
+                                    sync_mods = Some(kb.modifiers.held_modifiers());
                                     redraw_ball = true;
                                 }
                                 KeyKind::CapsLock => {
                                     kb.modifiers.toggle_caps_lock();
-                                    sync_mods = Some((
-                                        kb.modifiers.live_held_depressed_mask(),
-                                        kb.modifiers.locked_caps_mask(),
-                                    ));
+                                    sync_mods = Some(kb.modifiers.held_modifiers());
                                     redraw_ball = true;
                                 }
                                 KeyKind::Alpha(_)
                                 | KeyKind::Dual
                                 | KeyKind::Function
                                 | KeyKind::Action => {
-                                    let dep = kb.modifiers.effective_depressed_mask();
-                                    let locked = kb.modifiers.locked_caps_mask();
-                                    press_key = Some((dep, locked, spec.keycode));
+                                    press_key =
+                                        Some((kb.modifiers.effective_modifiers(), spec.keycode));
                                     kb.modifiers.consume_after_normal_key();
                                     if spec.repeatable {
                                         kb.repeat_state = Some(KeyRepeatState {
@@ -8938,11 +8931,11 @@ impl AppState {
         }
 
         if !route_to_config_text {
-            if let Some((dep, locked)) = sync_mods {
-                self.input_engine.sync_vk_modifiers(dep, locked);
+            if let Some(mods) = sync_mods {
+                self.input_engine.sync_vk_modifiers(mods);
             }
-            if let Some((dep, locked, keycode)) = press_key {
-                self.input_engine.vk_key_down(dep, locked, keycode);
+            if let Some((mods, keycode)) = press_key {
+                self.input_engine.vk_key_down(mods, keycode);
             }
             if let Some(act) = shortcut_action {
                 self.run_external_action(&act, conn);
@@ -9108,8 +9101,8 @@ impl AppState {
         let mut should_close_keyboard = false;
         let mut scale_request: Option<f32> = None;
         let mut should_save_geom = false;
-        let mut sync_mods: Option<(u32, u32)> = None;
-        let mut release_key: Option<(u32, u32, u32)> = None;
+        let mut sync_mods = None;
+        let mut release_key = None;
         let mut close_aux_text = false;
         let mut redraw_ball = false;
         let mut open_settings = false;
@@ -9208,10 +9201,7 @@ impl AppState {
                         match spec.kind {
                             KeyKind::Modifier(mk) => {
                                 kb.modifiers.on_mod_release(mk, Instant::now());
-                                sync_mods = Some((
-                                    kb.modifiers.live_held_depressed_mask(),
-                                    kb.modifiers.locked_caps_mask(),
-                                ));
+                                sync_mods = Some(kb.modifiers.held_modifiers());
                                 redraw_ball = true;
                             }
                             KeyKind::CapsLock => {}
@@ -9232,8 +9222,7 @@ impl AppState {
                                     });
                                     if !still_held {
                                         release_key = Some((
-                                            kb.modifiers.live_held_depressed_mask(),
-                                            kb.modifiers.locked_caps_mask(),
+                                            kb.modifiers.held_modifiers(),
                                             spec.keycode,
                                         ));
                                     }
@@ -9247,11 +9236,11 @@ impl AppState {
         }
 
         if !route_to_config_text {
-            if let Some((dep, locked)) = sync_mods {
-                self.input_engine.sync_vk_modifiers(dep, locked);
+            if let Some(mods) = sync_mods {
+                self.input_engine.sync_vk_modifiers(mods);
             }
-            if let Some((dep, locked, keycode)) = release_key {
-                self.input_engine.vk_key_up(dep, locked, keycode);
+            if let Some((mods, keycode)) = release_key {
+                self.input_engine.vk_key_up(mods, keycode);
             }
         }
         if redraw_ball {
@@ -11338,8 +11327,8 @@ impl AppState {
                     .unwrap_or(false);
                 let route_to_config_text =
                     aux_input || self.is_agent_config_editing() || self.is_settings_editing();
-                let mut sync_mods: Option<(u32, u32)> = None;
-                let mut release_key: Option<(u32, u32, u32)> = None;
+                let mut sync_mods = None;
+                let mut release_key = None;
                 let mut all_empty = false;
 
                 if let Some(kb) = &mut self.keyboard_state {
@@ -11355,10 +11344,7 @@ impl AppState {
                                     match spec.kind {
                                         KeyKind::Modifier(mk) => {
                                             kb.modifiers.on_mod_cancel(mk);
-                                            sync_mods = Some((
-                                                kb.modifiers.live_held_depressed_mask(),
-                                                kb.modifiers.locked_caps_mask(),
-                                            ));
+                                            sync_mods = Some(kb.modifiers.held_modifiers());
                                         }
                                         KeyKind::CapsLock => {}
                                         KeyKind::Alpha(_)
@@ -11378,8 +11364,7 @@ impl AppState {
                                                 });
                                                 if !still_held {
                                                     release_key = Some((
-                                                        kb.modifiers.live_held_depressed_mask(),
-                                                        kb.modifiers.locked_caps_mask(),
+                                                        kb.modifiers.held_modifiers(),
                                                         spec.keycode,
                                                     ));
                                                 }
@@ -11398,19 +11383,16 @@ impl AppState {
                         kb.repeat_state = None;
                         kb.shortcut_flash = None;
                         kb.modifiers.clear_held_on_cancel();
-                        sync_mods = Some((
-                            kb.modifiers.live_held_depressed_mask(),
-                            kb.modifiers.locked_caps_mask(),
-                        ));
+                        sync_mods = Some(kb.modifiers.held_modifiers());
                     }
                     kb.window.needs_redraw = true;
                 }
                 if !route_to_config_text {
-                    if let Some((dep, locked, keycode)) = release_key {
-                        self.input_engine.vk_key_up(dep, locked, keycode);
+                    if let Some((mods, keycode)) = release_key {
+                        self.input_engine.vk_key_up(mods, keycode);
                     }
-                    if let Some((dep, locked)) = sync_mods {
-                        self.input_engine.sync_vk_modifiers(dep, locked);
+                    if let Some(mods) = sync_mods {
+                        self.input_engine.sync_vk_modifiers(mods);
                     }
                     if all_empty && !self.input_engine.is_holding_chord() {
                         let locked = self

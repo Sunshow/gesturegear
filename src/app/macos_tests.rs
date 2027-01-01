@@ -1499,17 +1499,96 @@ fn finger_id_on(
     )
 }
 
-fn kb_key_rect(kb: &KeyboardState, pred: impl Fn(&crate::keyboard::KeySpec) -> bool) -> (f64, f64, f64, f64) {
+fn keyboard_finger(kb: &KeyboardState, id: i32, keycode: u32) -> GgMacRawEvent {
     let idx = KEYS_87
         .iter()
-        .position(pred)
+        .position(|k| k.keycode == keycode)
         .expect("matching 87-key spec must exist");
-    kb.layout.key_rects[idx]
+    finger_id_on(id, &kb.window, kb.layout.key_rects[idx])
+}
+
+#[test]
+fn keyboard_taps_and_chords_preserve_mac_modifier_keycodes_and_device_flags() {
+    use crate::input::{
+        KEY_A, KEY_FN, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT,
+        KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT,
+    };
+
+    let mut app = fixture();
+    app.apply_layout("keyboard", &[ModeId::Keyboard], &PlatformQh::new());
+    // CGKeyCode 与 IOLLEvent.h 的通用标志和设备侧标志，含右 Control 的非连续位。
+    for (keycode, cg, flags) in [
+        (KEY_LEFTSHIFT, 0x38, 0x0002_0002),
+        (KEY_RIGHTSHIFT, 0x3c, 0x0002_0004),
+        (KEY_LEFTMETA, 0x37, 0x0010_0008),
+        (KEY_RIGHTMETA, 0x36, 0x0010_0010),
+        (KEY_LEFTALT, 0x3a, 0x0008_0020),
+        (KEY_RIGHTALT, 0x3d, 0x0008_0040),
+        (KEY_LEFTCTRL, 0x3b, 0x0004_0001),
+        (KEY_RIGHTCTRL, 0x3e, 0x0004_2000),
+        (KEY_FN, 0x3f, 0x0080_0000),
+    ] {
+        let kb = app.keyboard_state.as_ref().unwrap();
+        let modifier = keyboard_finger(kb, 1, keycode);
+        let a = keyboard_finger(kb, 2, KEY_A);
+        let expected = [
+            (cg, true, flags),
+            (0x00, true, flags),
+            (0x00, false, flags),
+            (cg, false, 0),
+        ];
+
+        send(&mut app, modifier);
+        tap(&mut app, a);
+        send(&mut app, GgMacRawEvent { kind: GG_EV_MOUSE_UP, ..modifier });
+        assert_eq!(std::mem::take(&mut app.input_engine.key_events), expected);
+
+        // 单击释放后，下一键应重新按下原先的那一侧。
+        tap(&mut app, modifier);
+        assert_eq!(
+            std::mem::take(&mut app.input_engine.key_events),
+            [(cg, true, flags), (cg, false, 0)]
+        );
+        tap(&mut app, a);
+        assert_eq!(std::mem::take(&mut app.input_engine.key_events), expected);
+        assert!(!app.keyboard_state.as_ref().unwrap().modifiers.has_any_active());
+    }
+}
+
+#[test]
+fn keyboard_cancelling_one_shift_keeps_the_opposite_side_pressed() {
+    use crate::input::{KEY_A, KEY_LEFTSHIFT, KEY_RIGHTSHIFT};
+
+    let mut app = fixture();
+    app.apply_layout("keyboard", &[ModeId::Keyboard], &PlatformQh::new());
+    let kb = app.keyboard_state.as_ref().unwrap();
+    let left = keyboard_finger(kb, 1, KEY_LEFTSHIFT);
+    let right = keyboard_finger(kb, 2, KEY_RIGHTSHIFT);
+    let a = keyboard_finger(kb, 3, KEY_A);
+
+    send(&mut app, right);
+    send(&mut app, left);
+    send(&mut app, GgMacRawEvent { kind: GG_EV_TOUCH_CANCEL, ..left });
+    tap(&mut app, a);
+    send(&mut app, GgMacRawEvent { kind: GG_EV_MOUSE_UP, ..right });
+    assert_eq!(
+        app.input_engine.key_events,
+        [
+            (0x3c, true, 0x0002_0004),
+            (0x38, true, 0x0002_0006),
+            (0x38, false, 0x0002_0004),
+            (0x00, true, 0x0002_0004),
+            (0x00, false, 0x0002_0004),
+            (0x3c, false, 0),
+        ]
+    );
+    assert!(!app.keyboard_state.as_ref().unwrap().modifiers.has_any_active());
 }
 
 #[test]
 fn direct_multitouch_keyboard_supports_shift_chord_and_rollover_without_sticky_oneshot() {
-    use crate::keyboard::{ModKind, StickyState};
+    use crate::input::{ModKey, KEY_A, KEY_B, KEY_LEFTSHIFT};
+    use crate::keyboard::StickyState;
 
     let mut app = fixture();
     let qh = PlatformQh::new();
@@ -1517,13 +1596,10 @@ fn direct_multitouch_keyboard_supports_shift_chord_and_rollover_without_sticky_o
 
     let (shift_down, a_down, b_down) = {
         let kb = app.keyboard_state.as_ref().unwrap();
-        let shift_r = kb_key_rect(kb, |k| matches!(k.kind, KeyKind::Modifier(ModKind::Shift)));
-        let a_r = kb_key_rect(kb, |k| matches!(k.kind, KeyKind::Alpha('a')));
-        let b_r = kb_key_rect(kb, |k| matches!(k.kind, KeyKind::Alpha('b')));
         (
-            finger_id_on(1, &kb.window, shift_r),
-            finger_id_on(2, &kb.window, a_r),
-            finger_id_on(3, &kb.window, b_r),
+            keyboard_finger(kb, 1, KEY_LEFTSHIFT),
+            keyboard_finger(kb, 2, KEY_A),
+            keyboard_finger(kb, 3, KEY_B),
         )
     };
 
@@ -1535,7 +1611,7 @@ fn direct_multitouch_keyboard_supports_shift_chord_and_rollover_without_sticky_o
             .as_ref()
             .unwrap()
             .modifiers
-            .visual_state(ModKind::Shift),
+            .visual_state(ModKey::LeftShift),
         (true, StickyState::Off)
     );
 
@@ -1561,7 +1637,7 @@ fn direct_multitouch_keyboard_supports_shift_chord_and_rollover_without_sticky_o
             .as_ref()
             .unwrap()
             .modifiers
-            .visual_state(ModKind::Shift),
+            .visual_state(ModKey::LeftShift),
         (false, StickyState::Off)
     );
     let keys = std::mem::take(&mut app.input_engine.key_events);
@@ -1800,7 +1876,8 @@ fn direct_multitouch_trackpad_supports_btn_left_drag_two_finger_scroll_and_two_f
 
 #[test]
 fn direct_multitouch_cross_panel_synergy_and_touch_cancel_release_cleanly() {
-    use crate::keyboard::{ModKind, StickyState};
+    use crate::input::{ModKey, KEY_A, KEY_RIGHTSHIFT};
+    use crate::keyboard::StickyState;
 
     let mut app = fixture();
     let qh = PlatformQh::new();
@@ -1811,18 +1888,16 @@ fn direct_multitouch_cross_panel_synergy_and_touch_cancel_release_cleanly() {
     let (kb_shift, kb_a, tp_pad, tp_btn_left) = {
         let kb = app.keyboard_state.as_ref().unwrap();
         let tp = app.trackpad_state.as_ref().unwrap();
-        let shift_r = kb_key_rect(kb, |k| matches!(k.kind, KeyKind::Modifier(ModKind::Shift)));
-        let a_r = kb_key_rect(kb, |k| matches!(k.kind, KeyKind::Alpha('a')));
         (
-            finger_id_on(1, &kb.window, shift_r),
-            finger_id_on(2, &kb.window, a_r),
+            keyboard_finger(kb, 1, KEY_RIGHTSHIFT),
+            keyboard_finger(kb, 2, KEY_A),
             finger_id_on(3, &tp.window, tp.zones.pad_rect),
             finger_id_on(4, &tp.window, tp.zones.btn_left),
         )
     };
 
-    // 1. 左手在 87 键按住 Shift (touch_id = 1)，右手在触控板移动并轻点点击 -> 点击携带 Shift 标志，松开 Shift 不进 OneShot
-    const CG_SHIFT: u64 = 0x0002_0000;
+    // 1. 左手在 87 键按住右 Shift (touch_id = 1)，右手在触控板移动并轻点点击 -> 点击携带 Shift 标志，松开 Shift 不进 OneShot
+    const CG_RIGHT_SHIFT: u64 = 0x0002_0004;
     send(&mut app, kb_shift);
     send(&mut app, tp_pad);
     send(
@@ -1854,7 +1929,7 @@ fn direct_multitouch_cross_panel_synergy_and_touch_cancel_release_cleanly() {
     tap(&mut app, tp_tap);
     assert_eq!(app.input_engine.mouse_events.len(), 2);
     assert_eq!(app.input_engine.mouse_events[0].0, 0);
-    assert_eq!(app.input_engine.mouse_events[0].4 & 0xffff_0000, CG_SHIFT);
+    assert_eq!(app.input_engine.mouse_events[0].4, CG_RIGHT_SHIFT);
 
     send(
         &mut app,
@@ -1868,7 +1943,7 @@ fn direct_multitouch_cross_panel_synergy_and_touch_cancel_release_cleanly() {
             .as_ref()
             .unwrap()
             .modifiers
-            .visual_state(ModKind::Shift),
+            .visual_state(ModKey::RightShift),
         (false, StickyState::Off),
         "releasing Shift after cross-panel Shift+Click must not latch OneShot sticky"
     );
@@ -1907,7 +1982,7 @@ fn direct_multitouch_cross_panel_synergy_and_touch_cancel_release_cleanly() {
             .as_ref()
             .unwrap()
             .modifiers
-            .visual_state(ModKind::Shift),
+            .visual_state(ModKey::RightShift),
         (true, StickyState::Off)
     );
 
@@ -1924,7 +1999,7 @@ fn direct_multitouch_cross_panel_synergy_and_touch_cancel_release_cleanly() {
             .as_ref()
             .unwrap()
             .modifiers
-            .visual_state(ModKind::Shift),
+            .visual_state(ModKey::RightShift),
         (false, StickyState::Off)
     );
     assert!(app.input_engine.left_pressed);
@@ -2016,9 +2091,8 @@ fn direct_touch_deduplicates_synthetic_mouse_events_and_restores_normal_mouse_af
     let (kb_a, tp_right) = {
         let kb = app.keyboard_state.as_ref().unwrap();
         let tp = app.trackpad_state.as_ref().unwrap();
-        let a_r = kb_key_rect(kb, |k| matches!(k.kind, KeyKind::Alpha('a')));
         (
-            finger_id_on(1, &kb.window, a_r),
+            keyboard_finger(kb, 1, crate::input::KEY_A),
             finger_id_on(2, &tp.window, tp.zones.btn_right),
         )
     };
