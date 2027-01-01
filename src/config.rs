@@ -429,6 +429,9 @@ pub struct TrackpadConfig {
     pub acceleration: f64,
     pub scroll_speed: f64,
     pub natural_scroll: bool,
+    /// 是否在虚拟触控板顶栏显示语音输入胶囊按键（默认 true，可在偏好设置「触控与小白条」中关闭）
+    #[serde(default = "default_true")]
+    pub show_voice_button: bool,
     /// 右侧单指滚轮条宽度（逻辑像素）
     pub scroll_strip_width: f64,
     /// 虚拟触控板初始缩放倍率 (0.55 ~ 1.90)
@@ -807,6 +810,7 @@ impl Default for TrackpadConfig {
             acceleration: 0.65,
             scroll_speed: 1.0,
             natural_scroll: true,
+            show_voice_button: true,
             scroll_strip_width: 38.0,
             scale: 1.0,
             scale_step: 0.10,
@@ -1855,5 +1859,29 @@ mod tests {
             let restored: AppConfig = toml::from_str(&dumped).expect("deserialize config");
             assert_eq!(restored.radial.normalized_text_direction(), expected);
         }
+    }
+
+    #[test]
+    fn legacy_trackpad_config_without_show_voice_button_defaults_to_true_and_round_trips() {
+        let legacy_toml = r#"
+            ball_diameter = 54
+            [trackpad]
+            width = 376
+            height = 276
+            sensitivity = 2.25
+            natural_scroll = true
+        "#;
+        let cfg: AppConfig =
+            toml::from_str(legacy_toml).expect("legacy trackpad config should deserialize");
+        assert!(
+            cfg.trackpad.show_voice_button,
+            "legacy config without show_voice_button must default to true"
+        );
+
+        let mut disabled_cfg = AppConfig::default();
+        disabled_cfg.trackpad.show_voice_button = false;
+        let dumped = toml::to_string_pretty(&disabled_cfg).expect("serialize config");
+        let restored: AppConfig = toml::from_str(&dumped).expect("deserialize config");
+        assert!(!restored.trackpad.show_voice_button);
     }
 }

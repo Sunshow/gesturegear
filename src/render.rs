@@ -2976,6 +2976,8 @@ pub struct TrackpadZones {
     pub zoom_out_btn: (f64, f64, f64, f64),
     pub zoom_reset_btn: (f64, f64, f64, f64),
     pub zoom_in_btn: (f64, f64, f64, f64),
+    pub voice_btn: Option<(f64, f64, f64, f64)>,
+    pub voice_btn_compact: bool,
     pub switch_keyboard_btn: Option<(f64, f64, f64, f64)>,
     pub switch_nine_grid_btn: Option<(f64, f64, f64, f64)>,
     pub nine_grid_active: bool,
@@ -2996,6 +2998,7 @@ pub enum TrackpadHit {
     ZoomOutBtn,
     ZoomResetBtn,
     ZoomInBtn,
+    VoiceBtn,
     SwitchKeyboardBtn,
     SwitchNineGridBtn,
     SwitchAgentBtn,
@@ -3060,7 +3063,7 @@ impl TrackpadZones {
         let gap = (8.0 * s).max(4.0);
         let single_w = ((total_btn_w - gap * 2.0) / 3.0).max(24.0);
 
-        // 极简触控板顶栏：左侧拖拽条与标题，右侧仅保留 [⌨ 输入工作台] [⚙] [✕]
+        // 极简触控板顶栏：左侧拖拽条与标题，右侧保留可选 [🎤 语音] 胶囊 + [⌨ 输入工作台] [⚙] [✕]
         let hb_gap = (3.5 * s).max(2.0);
         let hb_y = (4.0 * s.min(1.0)).max(2.5);
         let hb_h = (header_h - hb_y * 2.0).max(15.0);
@@ -3089,6 +3092,19 @@ impl TrackpadZones {
         let switch_keyboard_btn = None;
         let switch_nine_grid_btn = None;
 
+        let voice_btn_compact = s < 0.74;
+        let voice_btn = if cfg.show_voice_button {
+            let anchor_left = switch_agent_btn.map_or(st_x, |r| r.0);
+            let vw = if voice_btn_compact {
+                (29.0 * s).round().max(19.0)
+            } else {
+                (64.0 * s).round().max(48.0)
+            };
+            Some((anchor_left - hb_gap - vw, hb_y, vw, hb_h))
+        } else {
+            None
+        };
+
         let grip_w = (32.0 * s).round().max(24.0);
         let resize_handle = (w - grip_w, body_h, grip_w, footer_h);
 
@@ -3101,6 +3117,8 @@ impl TrackpadZones {
             zoom_out_btn,
             zoom_reset_btn,
             zoom_in_btn,
+            voice_btn,
+            voice_btn_compact,
             switch_keyboard_btn,
             switch_nine_grid_btn,
             nine_grid_active,
@@ -3162,6 +3180,11 @@ impl TrackpadZones {
         }
         if point_in_rect(lx, ly, self.zoom_out_btn) {
             return TrackpadHit::ZoomOutBtn;
+        }
+        if let Some(r) = self.voice_btn {
+            if point_in_rect(lx, ly, r) {
+                return TrackpadHit::VoiceBtn;
+            }
         }
         if let Some(r) = self.switch_keyboard_btn {
             if point_in_rect(lx, ly, r) {
@@ -3452,6 +3475,96 @@ fn draw_header_icon_btn(
     font.draw_centered_text(&mut pixmap.as_mut(), icon, rx + rw * 0.5, ry + rh * 0.50, font_px, fg);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_trackpad_voice_pill(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    hs: f32,
+    rect: (f64, f64, f64, f64),
+    compact: bool,
+    active: bool,
+    palette: &ResolvedPalette,
+    font: &FontRenderer,
+) {
+    let (bx, by, bw, bh) = scale_rect(rect, out_scale);
+    let pad = 1.2 * out_scale;
+    let rx = bx + pad;
+    let ry = by + pad;
+    let rw = (bw - pad * 2.0).max(8.0);
+    let rh = (bh - pad * 2.0).max(8.0);
+    let radius = 6.5 * hs;
+
+    if active {
+        fill_rounded_rect(pixmap, rx, ry, rw, rh, radius, palette.danger.with_alpha(238));
+        let fg = RgbaColor::new(255, 255, 255, 255);
+        if compact {
+            font.draw_centered_text(
+                &mut pixmap.as_mut(),
+                "🔴",
+                rx + rw * 0.5,
+                ry + rh * 0.50,
+                14.5 * hs,
+                fg,
+            );
+        } else {
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                "🔴 说话中",
+                rx + rw * 0.5,
+                ry + rh * 0.51,
+                12.5 * hs,
+                rw - 6.0 * out_scale,
+                fg,
+            );
+        }
+    } else {
+        fill_rounded_rect(
+            pixmap,
+            rx,
+            ry,
+            rw,
+            rh,
+            radius,
+            palette.accent.with_alpha(if palette.is_light { 32 } else { 44 }),
+        );
+        stroke_rounded_rect(
+            pixmap,
+            rx,
+            ry,
+            rw,
+            rh,
+            radius,
+            0.9 * out_scale,
+            palette.accent.with_alpha(if palette.is_light { 96 } else { 116 }),
+        );
+        let fg = if palette.is_light {
+            palette.accent
+        } else {
+            palette.accent.mix(palette.fg, 0.36)
+        };
+        if compact {
+            font.draw_centered_text(
+                &mut pixmap.as_mut(),
+                "🎤",
+                rx + rw * 0.5,
+                ry + rh * 0.50,
+                15.0 * hs,
+                fg,
+            );
+        } else {
+            font.draw_text_fitted(
+                &mut pixmap.as_mut(),
+                "🎤 语音",
+                rx + rw * 0.5,
+                ry + rh * 0.51,
+                12.5 * hs,
+                rw - 6.0 * out_scale,
+                fg,
+            );
+        }
+    }
+}
+
 /// 渲染悬浮极简虚拟触控板
 #[allow(clippy::too_many_arguments)]
 pub fn draw_trackpad(
@@ -3461,6 +3574,7 @@ pub fn draw_trackpad(
     left_held: bool,
     drag_locked: bool,
     right_flash: bool,
+    voice_active: bool,
     touch_indicator: Option<(f32, f32)>,
     resizing: bool,
     keyboard_active: bool,
@@ -3477,8 +3591,20 @@ pub fn draw_trackpad(
     // 现代毛玻璃微渐变外框
     let card_r = (16.0 * ts.clamp(0.78, 1.20)) * out_scale;
     draw_glass_panel_frame(pixmap, w, h, card_r, out_scale, drag_locked || resizing, palette);
+    if voice_active {
+        stroke_rounded_rect(
+            pixmap,
+            0.6 * out_scale,
+            0.6 * out_scale,
+            (w - 1.2 * out_scale).max(4.0),
+            (h - 1.2 * out_scale).max(4.0),
+            card_r,
+            1.35 * out_scale,
+            palette.danger.with_alpha(168),
+        );
+    }
 
-    // 极简顶栏：左侧拖拽横条与状态标题，右侧 [⌨] [⚙] [✕]
+    // 极简顶栏：左侧拖拽横条与状态标题，右侧可选 [🎤 语音] + [⌨] [⚙] [✕]
     let header_h = (zones.header_h as f32) * out_scale;
     let grip_x = 10.0 * hs;
     let grip_w = 17.0 * hs;
@@ -3492,18 +3618,16 @@ pub fn draw_trackpad(
         palette.fg_muted.with_alpha(125),
     );
 
-    let title = if drag_locked {
-        "触控板 · 拖选锁定"
+    let (title, title_col) = if voice_active {
+        ("触控板 · 正在说话…", palette.danger)
+    } else if drag_locked {
+        ("触控板 · 拖选锁定", palette.accent)
     } else {
-        "触控板"
-    };
-    let title_col = if drag_locked {
-        palette.accent
-    } else {
-        palette.fg_secondary
+        ("触控板", palette.fg_secondary)
     };
     let leftmost_controls_x = zones
-        .switch_agent_btn
+        .voice_btn
+        .or(zones.switch_agent_btn)
         .unwrap_or(zones.settings_btn)
         .0 as f32
         * out_scale;
@@ -3518,6 +3642,19 @@ pub fn draw_trackpad(
         title_max_w,
         title_col,
     );
+
+    if let Some(vr) = zones.voice_btn {
+        draw_trackpad_voice_pill(
+            pixmap,
+            out_scale,
+            hs,
+            vr,
+            zones.voice_btn_compact,
+            voice_active,
+            palette,
+            font,
+        );
+    }
 
     let deck_open = agent_active || zones.nine_grid_active || keyboard_active;
     if let Some(r) = zones.switch_agent_btn {
@@ -5458,6 +5595,7 @@ pub struct SettingsCenterViewState {
     pub t9_flick_num: bool,
     pub tp_sensitivity: f64,
     pub tp_natural_scroll: bool,
+    pub tp_show_voice_btn: bool,
 }
 
 impl Default for SettingsCenterViewState {
@@ -5491,6 +5629,7 @@ impl Default for SettingsCenterViewState {
             t9_flick_num: true,
             tp_sensitivity: 1.8,
             tp_natural_scroll: true,
+            tp_show_voice_btn: true,
         }
     }
 }
@@ -5686,6 +5825,7 @@ pub enum SettingsHit {
     TrackpadSensOut,
     TrackpadSensIn,
     ToggleTrackpadNaturalScroll,
+    ToggleTrackpadVoiceBtn,
     EdgeToggleEnabled,
     EdgeShowBarAlways,
     EdgeShowBarSwipeOnly,
@@ -5822,6 +5962,7 @@ pub struct SettingsUiLayout {
     pub tp_sens_val_rect: (f64, f64, f64, f64),
     pub tp_sens_in_btn: (f64, f64, f64, f64),
     pub tp_natural_btn: (f64, f64, f64, f64),
+    pub tp_voice_btn: (f64, f64, f64, f64),
     pub edge_toggle_btn: (f64, f64, f64, f64),
     pub edge_bar_always_btn: (f64, f64, f64, f64),
     pub edge_bar_swipe_btn: (f64, f64, f64, f64),
@@ -6109,8 +6250,15 @@ impl SettingsUiLayout {
         let agent_config_btn = (gen_right - w186, gen_rows_y[5], w186, gen_btn_h);
 
         // 2C. 触控与小白条页（EdgeGestures：Row 0 触控板参数，Row 1..7 小白条边缘手势）
-        let w_nat = (82.0 * s).max(48.0);
-        let tp_natural_btn = (gen_right - w_nat, gen_rows_y[0], w_nat, gen_btn_h);
+        let w_nat = 78.0 * s;
+        let w_tp_voice = 82.0 * s;
+        let tp_voice_btn = (gen_right - w_tp_voice, gen_rows_y[0], w_tp_voice, gen_btn_h);
+        let tp_natural_btn = (
+            tp_voice_btn.0 - gap - w_nat,
+            gen_rows_y[0],
+            w_nat,
+            gen_btn_h,
+        );
         let tp_sens_in_btn = (
             tp_natural_btn.0 - gap_std - w_mini,
             gen_rows_y[0],
@@ -6757,6 +6905,7 @@ impl SettingsUiLayout {
             tp_sens_val_rect,
             tp_sens_in_btn,
             tp_natural_btn,
+            tp_voice_btn,
             edge_toggle_btn,
             edge_bar_always_btn,
             edge_bar_swipe_btn,
@@ -6958,6 +7107,9 @@ impl SettingsUiLayout {
                 }
                 if point_in_rect(lx, ly, self.tp_natural_btn) {
                     return SettingsHit::ToggleTrackpadNaturalScroll;
+                }
+                if point_in_rect(lx, ly, self.tp_voice_btn) {
+                    return SettingsHit::ToggleTrackpadVoiceBtn;
                 }
                 if point_in_rect(lx, ly, self.edge_toggle_btn) {
                     return SettingsHit::EdgeToggleEnabled;
@@ -8101,7 +8253,7 @@ pub fn draw_settings(
                 layout,
                 layout.tp_sens_out_btn,
                 "虚拟触控板",
-                "调整指针速度（0.6–4.0 倍）和滚动方向",
+                "调整指针速度、自然滚动与顶栏语音按键",
                 font,
                 palette,
             );
@@ -8140,6 +8292,17 @@ pub fn draw_settings(
                 "自然滚动",
                 SETTINGS_CONTROL * hs * out_scale,
                 view.tp_natural_scroll,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.tp_voice_btn,
+                "🎤 语音键",
+                SETTINGS_CONTROL * hs * out_scale,
+                view.tp_show_voice_btn,
                 palette,
                 font,
             );
@@ -10615,6 +10778,71 @@ mod tests {
     }
 
     #[test]
+    fn trackpad_voice_pill_hits_scales_and_hides_when_disabled_in_config() {
+        let mut cfg = TrackpadConfig::default();
+        assert!(cfg.show_voice_button);
+
+        // 1. 标准倍率 (1.0x)：显示完整胶囊且位于输入台切换按钮左侧、不挤压标题区
+        let z_full = TrackpadZones::compute(&cfg, 1.0);
+        assert!(!z_full.voice_btn_compact);
+        let vr = z_full.voice_btn.expect("voice pill enabled by default");
+        let ar = z_full.switch_agent_btn.expect("input deck switch");
+        assert!(vr.0 + vr.2 < ar.0, "voice pill should not overlap input deck btn");
+        assert!(vr.0 >= 80.0, "voice pill must leave ample room for grip and title");
+        assert_eq!(
+            z_full.hit_test(vr.0 + vr.2 * 0.5, vr.1 + vr.3 * 0.5),
+            TrackpadHit::VoiceBtn
+        );
+
+        // 2. 最小倍率 (0.55x)：自动切换为紧凑图标胶囊，不与左侧拖拽横条冲突
+        let z_min = TrackpadZones::compute(&cfg, TRACKPAD_MIN_SCALE);
+        assert!(z_min.voice_btn_compact);
+        let vr_min = z_min.voice_btn.expect("compact voice pill");
+        assert!(vr_min.0 >= 55.0);
+        assert_eq!(
+            z_min.hit_test(vr_min.0 + vr_min.2 * 0.5, vr_min.1 + vr_min.3 * 0.5),
+            TrackpadHit::VoiceBtn
+        );
+
+        // 3. 关闭语音按键后：voice_btn 为 None，原坐标退回顶栏拖拽热区
+        cfg.show_voice_button = false;
+        let z_off = TrackpadZones::compute(&cfg, 1.0);
+        assert!(z_off.voice_btn.is_none());
+        assert_eq!(
+            z_off.hit_test(vr.0 + vr.2 * 0.5, vr.1 + vr.3 * 0.5),
+            TrackpadHit::HeaderDrag
+        );
+
+        // 4. 渲染常态与录音激活态（含紧凑态与浅色主题）零崩溃且产生有效像素
+        let mut app_cfg = crate::config::AppConfig::default();
+        let font = FontRenderer::load_system_cjk();
+        for preset in ["obsidian", "daylight"] {
+            app_cfg.theme.preset = preset.into();
+            let pal = app_cfg.resolve_palette();
+            for (zones, active) in [(&z_full, false), (&z_full, true), (&z_min, true), (&z_off, false)] {
+                let mut px =
+                    Pixmap::new((zones.width as u32) * 2, (zones.height as u32) * 2).unwrap();
+                draw_trackpad(
+                    &mut px,
+                    2.0,
+                    zones,
+                    false,
+                    false,
+                    false,
+                    active,
+                    None,
+                    false,
+                    false,
+                    false,
+                    &pal,
+                    &font,
+                );
+                assert!(px.data().chunks_exact(4).any(|p| p[3] > 0));
+            }
+        }
+    }
+
+    #[test]
     fn unified_settings_layout_hits_all_controls() {
         let cfg = SmartContextConfig::default();
         let mut view = SettingsCenterViewState::default();
@@ -11439,6 +11667,17 @@ mod tests {
         assert_eq!(
             layout.hit_test(scope_ext_cx, scope_ext_cy, &view, false, &upd),
             SettingsHit::EdgeScopeExternal
+        );
+
+        assert!(
+            layout.tp_natural_btn.0 + layout.tp_natural_btn.2 < layout.tp_voice_btn.0,
+            "natural scroll chip must not overlap voice toggle chip"
+        );
+        let tp_voice_cx = layout.tp_voice_btn.0 + layout.tp_voice_btn.2 * 0.5;
+        let tp_voice_cy = layout.tp_voice_btn.1 + layout.tp_voice_btn.3 * 0.5;
+        assert_eq!(
+            layout.hit_test(tp_voice_cx, tp_voice_cy, &view, false, &upd),
+            SettingsHit::ToggleTrackpadVoiceBtn
         );
 
         let mut spx = Pixmap::new((layout.width as u32) * 2, (layout.height as u32) * 2).unwrap();
