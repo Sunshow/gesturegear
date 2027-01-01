@@ -28,12 +28,17 @@ fn send(app: &mut AppState, event: GgMacRawEvent) {
 }
 
 fn finger(w: &LayerWindow, x: f64, y: f64) -> GgMacRawEvent {
+    finger_id(1, w, x, y)
+}
+
+fn finger_id(touch_id: i32, w: &LayerWindow, x: f64, y: f64) -> GgMacRawEvent {
     GgMacRawEvent {
         kind: GG_EV_MOUSE_DOWN,
         role: w.role as u32,
         win_id: w.win_id,
         global_x: x,
         global_y: y,
+        touch_id,
         flags: GG_DIRECT_TOUCH | 1,
         ..Default::default()
     }
@@ -215,9 +220,10 @@ fn direct_pad_uses_relative_motion_and_never_accepts_a_mouse_release() {
     );
     let mut ev = finger(&app.trackpad_state.as_ref().unwrap().window, 1030.0, 180.0);
     send(&mut app, ev);
+    assert!(app.mac_pointer_grab.is_none());
     assert!(matches!(
-        app.mac_pointer_grab,
-        Some(MacPointerGrab::Standard {
+        app.mac_direct_touches.get(&1).map(|r| r.kind),
+        Some(MacDirectTouchKind::Standard {
             role: SurfaceRole::Trackpad,
             ..
         })
@@ -228,7 +234,7 @@ fn direct_pad_uses_relative_motion_and_never_accepts_a_mouse_release() {
     send(&mut app, ev);
     assert_eq!(app.input_engine.target_cursor, (724.0, 350.0));
     ev.kind = GG_EV_MOUSE_UP;
-    send(&mut app, GgMacRawEvent { flags: 0, ..ev });
+    send(&mut app, GgMacRawEvent { flags: 0, touch_id: 0, ..ev });
     send(
         &mut app,
         GgMacRawEvent {
@@ -236,11 +242,11 @@ fn direct_pad_uses_relative_motion_and_never_accepts_a_mouse_release() {
             ..ev
         },
     );
-    assert!(app.mac_pointer_grab.is_some());
+    assert!(app.mac_direct_touches.contains_key(&1));
     ev.global_y -= 10.0;
     send(&mut app, ev);
     assert_eq!(app.input_engine.target_cursor, (724.0, 330.0));
-    assert!(app.mac_pointer_grab.is_none());
+    assert!(app.mac_pointer_grab.is_none() && app.mac_direct_touches.is_empty());
     assert!(app.trackpad_state.as_ref().unwrap().touches.is_empty());
 }
 
@@ -363,7 +369,7 @@ fn cancelling_direct_slide_discards_the_sector_and_releases_the_origin() {
     );
     assert!(app.running);
     assert!(app.radial_state.is_none());
-    assert!(app.mac_pointer_grab.is_none() && app.mac_direct_window.is_none());
+    assert!(app.mac_pointer_grab.is_none() && app.mac_direct_touches.is_empty());
 }
 
 #[test]
@@ -394,7 +400,7 @@ fn lifting_in_center_clears_a_previously_highlighted_sector() {
     );
     let menu = app.radial_state.as_ref().unwrap();
     assert!(app.running && menu.sticky && menu.active_sector.is_none());
-    assert!(app.mac_pointer_grab.is_none() && app.mac_direct_window.is_none());
+    assert!(app.mac_pointer_grab.is_none() && app.mac_direct_touches.is_empty());
 }
 
 #[test]
@@ -1408,4 +1414,630 @@ fn secure_input_releases_active_voice_blocks_agent_text_injection_and_blocks_cli
         app.input_engine.test_injected_texts,
         vec![("claude --dangerously-skip".into(), true)]
     );
+}
+
+fn finger_id_on(
+    touch_id: i32,
+    w: &LayerWindow,
+    (x, y, width, height): (f64, f64, f64, f64),
+) -> GgMacRawEvent {
+    finger_id(
+        touch_id,
+        w,
+        w.pos.active_x as f64 + x + width * 0.5,
+        w.pos.active_y as f64 + y + height * 0.5,
+    )
+}
+
+fn kb_key_rect(kb: &KeyboardState, pred: impl Fn(&crate::keyboard::KeySpec) -> bool) -> (f64, f64, f64, f64) {
+    let idx = KEYS_87
+        .iter()
+        .position(pred)
+        .expect("matching 87-key spec must exist");
+    kb.layout.key_rects[idx]
+}
+
+#[test]
+fn direct_multitouch_keyboard_supports_shift_chord_and_rollover_without_sticky_oneshot() {
+    use crate::keyboard::{ModKind, StickyState};
+
+    let mut app = fixture();
+    let qh = PlatformQh::new();
+    app.apply_layout("keyboard", &[ModeId::Keyboard], &qh);
+
+    let (shift_down, a_down, b_down) = {
+        let kb = app.keyboard_state.as_ref().unwrap();
+        let shift_r = kb_key_rect(kb, |k| matches!(k.kind, KeyKind::Modifier(ModKind::Shift)));
+        let a_r = kb_key_rect(kb, |k| matches!(k.kind, KeyKind::Alpha('a')));
+        let b_r = kb_key_rect(kb, |k| matches!(k.kind, KeyKind::Alpha('b')));
+        (
+            finger_id_on(1, &kb.window, shift_r),
+            finger_id_on(2, &kb.window, a_r),
+            finger_id_on(3, &kb.window, b_r),
+        )
+    };
+
+    // 1. touch_id = 1 按住左 Shift，touch_id = 2 点按字母 'a' -> 输出带 Shift 掩码的大写 A
+    const CG_SHIFT: u64 = 0x0002_0000;
+    send(&mut app, shift_down);
+    assert_eq!(
+        app.keyboard_state
+            .as_ref()
+            .unwrap()
+            .modifiers
+            .visual_state(ModKind::Shift),
+        (true, StickyState::Off)
+    );
+
+    send(&mut app, a_down);
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            ..a_down
+        },
+    );
+    // 松开 Shift -> 因为按住期间已组合 'a'，绝不能误进入 OneShot 粘滞态
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            ..shift_down
+        },
+    );
+
+    assert_eq!(
+        app.keyboard_state
+            .as_ref()
+            .unwrap()
+            .modifiers
+            .visual_state(ModKind::Shift),
+        (false, StickyState::Off)
+    );
+    let keys = std::mem::take(&mut app.input_engine.key_events);
+    // macOS CGKeyCode: LeftShift = 0x38, 'a' = 0x00
+    let a_press = keys
+        .iter()
+        .find(|&&(kc, down, _)| kc == 0x00 && down)
+        .expect("expected 'a' key down");
+    assert_eq!(a_press.2 & 0xffff_0000, CG_SHIFT);
+    assert!(
+        keys.iter().any(|&(kc, down, _)| kc == 0x00 && !down),
+        "expected 'a' key up"
+    );
+    assert_eq!(
+        keys.last().map(|&(kc, down, flags)| (kc, down, flags & 0xffff_0000)),
+        Some((0x38, false, 0)),
+        "releasing Shift must emit clean modifier release with cleared flags"
+    );
+
+    // 2. 双指高速交替 rollover：touch_id = 2 按下 'a' 未松手时 touch_id = 3 按下 'b'，再依次抬起
+    send(&mut app, a_down);
+    send(&mut app, b_down);
+    assert_eq!(app.keyboard_state.as_ref().unwrap().touches.len(), 2);
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            ..a_down
+        },
+    );
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            ..b_down
+        },
+    );
+    assert!(app.keyboard_state.as_ref().unwrap().touches.is_empty());
+    assert!(app.mac_direct_touches.is_empty());
+
+    // macOS CGKeyCode: 'a' = 0x00, 'b' = 0x0B，且均不带残留 Shift 标志
+    let rollover_keys = std::mem::take(&mut app.input_engine.key_events);
+    let seq: Vec<(u16, bool, u64)> = rollover_keys
+        .into_iter()
+        .map(|(kc, down, fl)| (kc, down, fl & 0xffff_0000))
+        .collect();
+    assert_eq!(
+        seq,
+        vec![
+            (0x00, true, 0),
+            (0x0B, true, 0),
+            (0x00, false, 0),
+            (0x0B, false, 0),
+        ]
+    );
+}
+
+#[test]
+fn direct_multitouch_trackpad_supports_btn_left_drag_two_finger_scroll_and_two_finger_right_click() {
+    let mut app = fixture();
+    let qh = PlatformQh::new();
+    app.config.trackpad.acceleration = 0.0;
+    app.config.trackpad.sensitivity = 2.0;
+    app.ensure_trackpad_window(
+        PanelPlacement {
+            x: 900,
+            y: 120,
+            scale: 1.0,
+        },
+        &qh,
+    );
+
+    let (btn_left_ev, pad_f1, pad_f2) = {
+        let tp = app.trackpad_state.as_ref().unwrap();
+        let pr = tp.zones.pad_rect;
+        let p1 = finger_id(
+            2,
+            &tp.window,
+            tp.window.pos.active_x as f64 + pr.0 + pr.2 * 0.35,
+            tp.window.pos.active_y as f64 + pr.1 + pr.3 * 0.45,
+        );
+        let p2 = finger_id(
+            3,
+            &tp.window,
+            tp.window.pos.active_x as f64 + pr.0 + pr.2 * 0.65,
+            tp.window.pos.active_y as f64 + pr.1 + pr.3 * 0.45,
+        );
+        (finger_id_on(1, &tp.window, tp.zones.btn_left), p1, p2)
+    };
+
+    // 1. 一指按住底部 [左键] (touch_id = 1) + 另一指在 MainPad 滑动框选 (touch_id = 2)
+    send(&mut app, btn_left_ev);
+    assert!(app.input_engine.left_pressed);
+    assert_eq!(app.input_engine.mouse_events.len(), 1);
+    assert_eq!(app.input_engine.mouse_events[0].0, 0);
+    assert!(app.input_engine.mouse_events[0].1);
+
+    send(&mut app, pad_f1);
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_DRAGGED,
+            global_x: pad_f1.global_x + 20.0,
+            global_y: pad_f1.global_y + 15.0,
+            ..pad_f1
+        },
+    );
+    assert_eq!(app.input_engine.target_cursor, (740.0, 430.0));
+    assert!(app.input_engine.left_pressed);
+
+    // 先抬起 MainPad 滑动手指 (touch_id = 2) -> 左键必须保持按住直到 BtnLeft 手指松开
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            global_x: pad_f1.global_x + 20.0,
+            global_y: pad_f1.global_y + 15.0,
+            ..pad_f1
+        },
+    );
+    assert!(
+        app.input_engine.left_pressed,
+        "lifting MainPad finger while BtnLeft finger is still held must not release left mouse button"
+    );
+
+    // 再松开 BtnLeft 手指 (touch_id = 1) -> 释放左键
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            ..btn_left_ev
+        },
+    );
+    assert!(!app.input_engine.left_pressed);
+    assert_eq!(app.input_engine.mouse_events.len(), 2);
+    assert!(!app.input_engine.mouse_events[1].1);
+
+    // 2. MainPad 双指同时落屏滑动 -> 触发平滑滚轮且不移动光标、不误触点击
+    app.input_engine.mouse_events.clear();
+    app.input_engine.scroll_events.clear();
+    let s1 = GgMacRawEvent {
+        touch_id: 4,
+        ..pad_f1
+    };
+    let s2 = GgMacRawEvent {
+        touch_id: 5,
+        ..pad_f2
+    };
+    send(&mut app, s1);
+    send(&mut app, s2);
+    assert!(app.trackpad_state.as_ref().unwrap().two_finger_gesture);
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_DRAGGED,
+            global_y: s1.global_y + 28.0,
+            ..s1
+        },
+    );
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_DRAGGED,
+            global_y: s2.global_y + 28.0,
+            ..s2
+        },
+    );
+    assert!(
+        !app.input_engine.scroll_events.is_empty(),
+        "two-finger MainPad drag must emit pixel scroll events"
+    );
+    assert_eq!(
+        app.input_engine.target_cursor,
+        (740.0, 430.0),
+        "two-finger scroll must not move the virtual cursor"
+    );
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            global_y: s1.global_y + 28.0,
+            ..s1
+        },
+    );
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            global_y: s2.global_y + 28.0,
+            ..s2
+        },
+    );
+    assert!(
+        app.input_engine.mouse_events.is_empty(),
+        "ending a two-finger scroll must not emit a click"
+    );
+
+    // 3. MainPad 双指轻点立即抬起 -> 触发右键单击（btn == 1），绝不误触发单指左键
+    let r1 = GgMacRawEvent {
+        touch_id: 6,
+        ..pad_f1
+    };
+    let r2 = GgMacRawEvent {
+        touch_id: 7,
+        ..pad_f2
+    };
+    send(&mut app, r1);
+    send(&mut app, r2);
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            ..r1
+        },
+    );
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            ..r2
+        },
+    );
+    assert_eq!(app.input_engine.mouse_events.len(), 2);
+    assert_eq!(
+        (
+            app.input_engine.mouse_events[0].0,
+            app.input_engine.mouse_events[0].1,
+            app.input_engine.mouse_events[1].0,
+            app.input_engine.mouse_events[1].1,
+        ),
+        (1, true, 1, false),
+        "two-finger tap on MainPad must emit right-button down and up"
+    );
+    assert!(app.mac_direct_touches.is_empty());
+}
+
+#[test]
+fn direct_multitouch_cross_panel_synergy_and_touch_cancel_release_cleanly() {
+    use crate::keyboard::{ModKind, StickyState};
+
+    let mut app = fixture();
+    let qh = PlatformQh::new();
+    app.config.trackpad.acceleration = 0.0;
+    app.config.trackpad.sensitivity = 2.0;
+    app.apply_layout("mouse+keyboard", &[ModeId::Mouse, ModeId::Keyboard], &qh);
+
+    let (kb_shift, kb_a, tp_pad, tp_btn_left) = {
+        let kb = app.keyboard_state.as_ref().unwrap();
+        let tp = app.trackpad_state.as_ref().unwrap();
+        let shift_r = kb_key_rect(kb, |k| matches!(k.kind, KeyKind::Modifier(ModKind::Shift)));
+        let a_r = kb_key_rect(kb, |k| matches!(k.kind, KeyKind::Alpha('a')));
+        (
+            finger_id_on(1, &kb.window, shift_r),
+            finger_id_on(2, &kb.window, a_r),
+            finger_id_on(3, &tp.window, tp.zones.pad_rect),
+            finger_id_on(4, &tp.window, tp.zones.btn_left),
+        )
+    };
+
+    // 1. 左手在 87 键按住 Shift (touch_id = 1)，右手在触控板移动并轻点点击 -> 点击携带 Shift 标志，松开 Shift 不进 OneShot
+    const CG_SHIFT: u64 = 0x0002_0000;
+    send(&mut app, kb_shift);
+    send(&mut app, tp_pad);
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_DRAGGED,
+            global_x: tp_pad.global_x + 15.0,
+            global_y: tp_pad.global_y - 10.0,
+            ..tp_pad
+        },
+    );
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            global_x: tp_pad.global_x + 15.0,
+            global_y: tp_pad.global_y - 10.0,
+            ..tp_pad
+        },
+    );
+    assert_eq!(app.input_engine.target_cursor, (730.0, 380.0));
+
+    // 右手在按住 Shift 期间轻点触控板执行 Shift + 左键单击
+    app.input_engine.mouse_events.clear();
+    let tp_tap = GgMacRawEvent {
+        touch_id: 5,
+        ..tp_pad
+    };
+    tap(&mut app, tp_tap);
+    assert_eq!(app.input_engine.mouse_events.len(), 2);
+    assert_eq!(app.input_engine.mouse_events[0].0, 0);
+    assert_eq!(app.input_engine.mouse_events[0].4 & 0xffff_0000, CG_SHIFT);
+
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            ..kb_shift
+        },
+    );
+    assert_eq!(
+        app.keyboard_state
+            .as_ref()
+            .unwrap()
+            .modifiers
+            .visual_state(ModKind::Shift),
+        (false, StickyState::Off),
+        "releasing Shift after cross-panel Shift+Click must not latch OneShot sticky"
+    );
+
+    // 2. 跨面板多触点按住期间收到分路 GG_EV_TOUCH_CANCEL -> 精准释放对应触点，绝不卡住修饰键或鼠标左键
+    app.input_engine.key_events.clear();
+    let c_shift = GgMacRawEvent {
+        touch_id: 10,
+        ..kb_shift
+    };
+    let c_a = GgMacRawEvent {
+        touch_id: 11,
+        ..kb_a
+    };
+    let c_left = GgMacRawEvent {
+        touch_id: 12,
+        ..tp_btn_left
+    };
+    send(&mut app, c_shift);
+    send(&mut app, c_a);
+    send(&mut app, c_left);
+    assert!(app.input_engine.left_pressed);
+    assert_eq!(app.mac_direct_touches.len(), 3);
+
+    // 先取消字母 'a' (touch_id = 11)：Shift 与触控板左键仍保持按住
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_TOUCH_CANCEL,
+            ..c_a
+        },
+    );
+    assert!(app.input_engine.left_pressed);
+    assert_eq!(
+        app.keyboard_state
+            .as_ref()
+            .unwrap()
+            .modifiers
+            .visual_state(ModKind::Shift),
+        (true, StickyState::Off)
+    );
+
+    // 再取消 Shift (touch_id = 10)：立即释放 Shift 且不进入 OneShot，触控板左键仍按住
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_TOUCH_CANCEL,
+            ..c_shift
+        },
+    );
+    assert_eq!(
+        app.keyboard_state
+            .as_ref()
+            .unwrap()
+            .modifiers
+            .visual_state(ModKind::Shift),
+        (false, StickyState::Off)
+    );
+    assert!(app.input_engine.left_pressed);
+
+    // 最后取消触控板左键 (touch_id = 12)：彻底释放左键与全部直触状态
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_TOUCH_CANCEL,
+            ..c_left
+        },
+    );
+    assert!(!app.input_engine.left_pressed);
+    assert!(app.keyboard_state.as_ref().unwrap().touches.is_empty());
+    assert!(app.trackpad_state.as_ref().unwrap().touches.is_empty());
+    assert!(app.mac_direct_touches.is_empty());
+
+    // 3. 单指交互组件（悬浮球拖拽）忽略额外第 2 根直触手指干扰，仅原 touch_id 驱动与释放
+    let ball_f1 = finger_id(20, app.ball_win.as_ref().unwrap(), 1288.0, 632.0);
+    let ball_f2 = finger_id(21, app.ball_win.as_ref().unwrap(), 1292.0, 636.0);
+    send(&mut app, ball_f1);
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_DRAGGED,
+            global_x: 1200.0,
+            global_y: 520.0,
+            ..ball_f1
+        },
+    );
+    let dragged_pos = (
+        app.ball_win.as_ref().unwrap().pos.target_x,
+        app.ball_win.as_ref().unwrap().pos.target_y,
+    );
+    // 第 2 根手指按下、远距离拖拽并抬起，不得干扰原拖拽坐标或提前结束拖拽
+    send(&mut app, ball_f2);
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_DRAGGED,
+            global_x: 400.0,
+            global_y: 200.0,
+            ..ball_f2
+        },
+    );
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            global_x: 400.0,
+            global_y: 200.0,
+            ..ball_f2
+        },
+    );
+    assert!(matches!(
+        app.ball_gesture,
+        BallGesture::Dragging {
+            touch_id: Some(20),
+            ..
+        }
+    ));
+    assert_eq!(
+        (
+            app.ball_win.as_ref().unwrap().pos.target_x,
+            app.ball_win.as_ref().unwrap().pos.target_y,
+        ),
+        dragged_pos
+    );
+
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            global_x: 1200.0,
+            global_y: 520.0,
+            ..ball_f1
+        },
+    );
+    assert!(matches!(app.ball_gesture, BallGesture::Idle));
+    assert!(app.mac_direct_touches.is_empty());
+}
+
+#[test]
+fn direct_touch_deduplicates_synthetic_mouse_events_and_restores_normal_mouse_afterward() {
+    let mut app = fixture();
+    let qh = PlatformQh::new();
+    app.apply_layout("mouse+keyboard", &[ModeId::Mouse, ModeId::Keyboard], &qh);
+
+    let (kb_a, tp_right) = {
+        let kb = app.keyboard_state.as_ref().unwrap();
+        let tp = app.trackpad_state.as_ref().unwrap();
+        let a_r = kb_key_rect(kb, |k| matches!(k.kind, KeyKind::Alpha('a')));
+        (
+            finger_id_on(1, &kb.window, a_r),
+            finger_id_on(2, &tp.window, tp.zones.btn_right),
+        )
+    };
+
+    // 1. 直触按住 'a' 期间，系统合成的非直触鼠标事件 (flags = 0, touch_id = 0) 必须被完全去重屏蔽
+    app.input_engine.key_events.clear();
+    app.input_engine.mouse_events.clear();
+    send(&mut app, kb_a);
+    assert_eq!(app.input_engine.key_events.len(), 1);
+
+    let synth_kb_mouse = GgMacRawEvent {
+        touch_id: 0,
+        flags: 0,
+        ..kb_a
+    };
+    send(&mut app, synth_kb_mouse);
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_DRAGGED,
+            global_x: synth_kb_mouse.global_x + 5.0,
+            ..synth_kb_mouse
+        },
+    );
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            ..synth_kb_mouse
+        },
+    );
+
+    let synth_tp_mouse = GgMacRawEvent {
+        touch_id: 0,
+        flags: 0,
+        ..tp_right
+    };
+    send(&mut app, synth_tp_mouse);
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            ..synth_tp_mouse
+        },
+    );
+
+    assert!(app.mac_pointer_grab.is_none());
+    assert_eq!(
+        app.input_engine.key_events.len(),
+        1,
+        "synthetic mouse events during active direct touch must neither double-press nor release 'a'"
+    );
+    assert!(
+        app.input_engine.mouse_events.is_empty(),
+        "synthetic mouse click on trackpad during direct touch must be ignored"
+    );
+
+    // 结束直触 'a'
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            ..kb_a
+        },
+    );
+    assert_eq!(app.input_engine.key_events.len(), 2);
+    assert!(app.mac_direct_touches.is_empty());
+
+    // 2. 直触全部结束后，常规非直触鼠标（touch_id = 0 -> 映射 -100）立即 100% 恢复正常工作
+    send(&mut app, synth_tp_mouse);
+    assert!(app.mac_pointer_grab.is_some());
+    assert!(
+        app.trackpad_state
+            .as_ref()
+            .unwrap()
+            .touches
+            .contains_key(&-100),
+        "normal mouse down must bind to touch_id -100 once direct touches have ended"
+    );
+    assert_eq!(app.input_engine.mouse_events.len(), 2);
+    assert_eq!(app.input_engine.mouse_events[0].0, 1);
+
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            ..synth_tp_mouse
+        },
+    );
+    assert!(app.mac_pointer_grab.is_none());
+    assert!(app.trackpad_state.as_ref().unwrap().touches.is_empty());
 }

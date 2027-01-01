@@ -18,6 +18,7 @@ pub struct GgMacRawEvent {
     pub width: u32,
     pub height: u32,
     pub scale: i32,
+    pub touch_id: i32,
     pub flags: u8,
 }
 
@@ -193,15 +194,21 @@ extern "C" {
     pub fn gg_macos_end_trackpad_capture();
     pub fn gg_macos_set_mouse_associated(associated: bool);
     pub fn gg_macos_warp_cursor(x: f64, y: f64);
-    pub fn gg_macos_move_mouse(inout_x: *mut f64, inout_y: *mut f64, left_down: bool);
+    pub fn gg_macos_move_mouse(
+        inout_x: *mut f64,
+        inout_y: *mut f64,
+        left_down: bool,
+        cg_flags: u64,
+    );
     pub fn gg_macos_mouse_button(
         x: f64,
         y: f64,
         btn: u32,
         pressed: bool,
         click_state: i64,
+        cg_flags: u64,
     );
-    pub fn gg_macos_scroll_pixel(wheel_y: i32, wheel_x: i32);
+    pub fn gg_macos_scroll_pixel(wheel_y: i32, wheel_x: i32, cg_flags: u64);
     pub fn gg_macos_key_event(
         cg_keycode: u16,
         down: bool,
