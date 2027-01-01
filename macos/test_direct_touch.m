@@ -29,6 +29,23 @@ int main(void) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
 
+        // Exercise native window compositing without showing or activating a panel.
+        GGPanel *panel = [[GGPanel alloc] initWithContentRect:NSMakeRect(0, 0, 68, 68)
+                                                   styleMask:NSWindowStyleMaskBorderless |
+                                                             NSWindowStyleMaskNonactivatingPanel
+                                                     backing:NSBackingStoreBuffered
+                                                       defer:NO];
+        panel.opaque = NO;
+        panel.ignoresMouseEvents = NO;
+        for (NSNumber *value in @[@0.6, @0.2, @1.0]) {
+            gg_macos_window_set_opacity((__bridge void *)panel, value.doubleValue);
+            if (fabs(panel.alphaValue - value.doubleValue) > 0.001 ||
+                panel.ignoresMouseEvents || panel.canBecomeKeyWindow || panel.visible) {
+                fprintf(stderr, "Unexpected panel opacity or input behavior\n");
+                return 1;
+            }
+        }
+
         // Verify Carbon SecureEventInput linkage and C-level pasteboard firewall under secure input.
         (void)gg_macos_is_secure_event_input_enabled();
         NSInteger before_cc = [NSPasteboard generalPasteboard].changeCount;

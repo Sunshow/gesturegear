@@ -1472,6 +1472,11 @@ void gg_macos_window_set_rect(void *handle, int32_t x, int32_t y, uint32_t w, ui
     }
 }
 
+void gg_macos_window_set_opacity(void *handle, double opacity) {
+    if (!handle) return;
+    [(__bridge GGPanel *)handle setAlphaValue:opacity];
+}
+
 void gg_macos_window_set_ignores_mouse(void *handle, bool ignores) {
     if (!handle) return;
     @autoreleasepool {

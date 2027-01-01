@@ -519,6 +519,16 @@ pub struct RadialItemConfig {
     pub action: String,
 }
 
+/// 保留至少 20% 的可见度，避免设置中心也变得完全不可见。
+pub const MAX_TRANSPARENCY_PERCENT: u8 = 80;
+
+fn deserialize_transparency_percent<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u8, D::Error> {
+    let value = i64::deserialize(deserializer)?;
+    Ok(value.clamp(0, i64::from(MAX_TRANSPARENCY_PERCENT)) as u8)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeConfig {
@@ -539,8 +549,11 @@ pub struct ThemeConfig {
     pub fg_hex: String,
     /// 强调色 (#RRGGBB)
     pub accent_hex: String,
-    /// 背景不透明度 (0.5 ~ 0.98)
+    /// 面板背景不透明度
     pub panel_alpha: f32,
+    /// 整个浮层的额外透明度（0% 保持原样，最高 80%）
+    #[serde(default, deserialize_with = "deserialize_transparency_percent")]
+    pub global_transparency_percent: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1327,6 +1340,7 @@ impl Default for ThemeConfig {
             fg_hex: "#f3f5f8".into(),
             accent_hex: "#4f8cff".into(),
             panel_alpha: 0.91,
+            global_transparency_percent: 0,
         }
     }
 }
@@ -1844,6 +1858,27 @@ impl PersistentState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_transparency_preserves_legacy_theme_and_limits_manual_values() {
+        let mut cfg: AppConfig = toml::from_str(
+            "idle_opacity = 0.4\n[theme]\npreset = 'daylight'\npanel_alpha = 0.75",
+        )
+        .unwrap();
+        assert_eq!(cfg.theme.global_transparency_percent, 0);
+        cfg.theme.global_transparency_percent = 37;
+        let saved: AppConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(saved.theme.global_transparency_percent, 37);
+        assert_eq!(saved.theme.preset, "daylight");
+        assert_eq!(saved.theme.panel_alpha, 0.75);
+        assert_eq!(saved.idle_opacity, 0.4);
+
+        for (raw, expected) in [(-1, 0), (0, 0), (80, 80), (999, 80)] {
+            let theme: ThemeConfig =
+                toml::from_str(&format!("global_transparency_percent = {raw}")).unwrap();
+            assert_eq!(theme.global_transparency_percent, expected);
+        }
+    }
 
     #[test]
     fn default_and_legacy_radial_config_without_text_direction_default_to_radial() {
