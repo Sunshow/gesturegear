@@ -24,6 +24,7 @@ typedef struct {
     uint32_t width;
     uint32_t height;
     int32_t scale;
+    int32_t touch_id;
     uint8_t flags; // pointer: bit0 absolute, bit1 direct NSTouch; scroll: bit0 phase ended
 } GgMacRawEvent;
 
@@ -216,14 +217,52 @@ static bool gg_nsevent_is_synthetic(NSEvent *event) {
 static uint64_t g_suppress_next_view_mouse_up_win_id = 0;
 
 // Only direct fingers belong to this recognizer. Mouse, pen and indirect trackpad
-// input keep using GGView. Keep the same finger even outside the original panel.
+// input keep using GGView. Track concurrent fingers across panels via touch.identity.
 static const uint8_t GG_DIRECT_TOUCH = 2;
+static const CFAbsoluteTime GG_DIRECT_SYNTH_MOUSE_SUPPRESS_SEC = 0.15;
+static NSUInteger g_active_direct_touch_count = 0;
+static CFAbsoluteTime g_last_direct_touch_ended_at = 0.0;
+static uint32_t g_direct_touch_id_seq = 0;
+
+static int32_t gg_next_direct_touch_id(void) {
+    g_direct_touch_id_seq += 1;
+    int32_t tid = (int32_t)(g_direct_touch_id_seq & 0x7fffffffU);
+    if (tid <= 0) {
+        g_direct_touch_id_seq = 1;
+        tid = 1;
+    }
+    return tid;
+}
+
+static bool gg_has_active_direct_touch(void) {
+    return g_active_direct_touch_count > 0;
+}
+
+static bool gg_should_suppress_synthetic_mouse_for_direct_touch(void) {
+    if (g_active_direct_touch_count > 0) {
+        return true;
+    }
+    if (g_last_direct_touch_ended_at > 0.0) {
+        CFAbsoluteTime elapsed = CFAbsoluteTimeGetCurrent() - g_last_direct_touch_ended_at;
+        if (elapsed >= 0.0 && elapsed < GG_DIRECT_SYNTH_MOUSE_SUPPRESS_SEC) {
+            return true;
+        }
+    }
+    return false;
+}
+
+@interface GGDirectContact : NSObject
+@property(nonatomic, assign) int32_t touchId;
+@property(nonatomic, assign) GgMacRawEvent lastEvent;
+@end
+
+@implementation GGDirectContact
+@end
 
 @interface GGDirectTouch : NSGestureRecognizer
 - (void)cancelContact;
+- (NSUInteger)activeContactCount;
 @end
-
-static __weak GGDirectTouch *g_direct_touch = nil;
 
 // A direct touch can be consumed by AppKit inside nextEventMatchingMask:.
 // The Rust loop may be asleep indefinitely, with no mouse event to wake it.
@@ -233,89 +272,239 @@ static void gg_queue_direct_touch(GgMacRawEvent ev) {
 }
 
 @implementation GGDirectTouch {
-    id<NSObject, NSCopying> _finger;
-    GgMacRawEvent _last;
+    NSMutableDictionary<id<NSObject, NSCopying>, GGDirectContact *> *_contacts;
 }
 
-- (void)sendTouch:(NSTouch *)touch kind:(uint32_t)kind {
+- (NSMutableDictionary<id<NSObject, NSCopying>, GGDirectContact *> *)contactsMap {
+    if (_contacts == nil) {
+        _contacts = [NSMutableDictionary dictionary];
+    }
+    return _contacts;
+}
+
+- (void)sendTouch:(NSTouch *)touch contact:(GGDirectContact *)contact kind:(uint32_t)kind {
     GGView *view = (GGView *)self.view;
+    if (view == nil || contact == nil) return;
     NSPoint local = [touch locationInView:view];
-    NSPoint screen = [view.window convertPointToScreen:[view convertPoint:local toView:nil]];
-    _last = (GgMacRawEvent){
-        .kind = kind, .role = view.role, .win_id = view.winId,
-        .global_x = screen.x, .global_y = gg_primary_screen_height() - screen.y,
-        .local_x = local.x, .local_y = view.bounds.size.height - local.y,
-        .flags = GG_DIRECT_TOUCH | 1
+    NSPoint inWin = [view convertPoint:local toView:nil];
+    NSPoint screen = view.window ? [view.window convertPointToScreen:inWin] : inWin;
+    GgMacRawEvent ev = (GgMacRawEvent){
+        .kind = kind,
+        .role = view.role,
+        .win_id = view.winId,
+        .global_x = screen.x,
+        .global_y = gg_primary_screen_height() - screen.y,
+        .local_x = local.x,
+        .local_y = view.bounds.size.height - local.y,
+        .touch_id = contact.touchId,
+        .flags = GG_DIRECT_TOUCH | 1,
     };
-    gg_queue_direct_touch(_last);
+    contact.lastEvent = ev;
+    gg_queue_direct_touch(ev);
+}
+
+- (BOOL)removeAndFinishIdentity:(id<NSObject, NSCopying>)identity touch:(NSTouch *)touch {
+    if (identity == nil || _contacts == nil) return NO;
+    GGDirectContact *contact = _contacts[identity];
+    if (contact == nil) return NO;
+    [_contacts removeObjectForKey:identity];
+    if (g_active_direct_touch_count > 0) {
+        g_active_direct_touch_count -= 1;
+    }
+    g_last_direct_touch_ended_at = CFAbsoluteTimeGetCurrent();
+    if (touch != nil) {
+        [self sendTouch:touch contact:contact kind:GG_EV_MOUSE_UP];
+    } else {
+        GgMacRawEvent ev = contact.lastEvent;
+        ev.kind = GG_EV_TOUCH_CANCEL;
+        gg_queue_direct_touch(ev);
+    }
+    return YES;
+}
+
+- (BOOL)cancelAllContactsEmitEvents:(BOOL)emitEvents {
+    if (_contacts == nil || _contacts.count == 0) return NO;
+    NSArray<GGDirectContact *> *items = [[_contacts allValues]
+        sortedArrayUsingComparator:^NSComparisonResult(GGDirectContact *a, GGDirectContact *b) {
+            if (a.touchId < b.touchId) return NSOrderedAscending;
+            if (a.touchId > b.touchId) return NSOrderedDescending;
+            return NSOrderedSame;
+        }];
+    NSUInteger removed = _contacts.count;
+    [_contacts removeAllObjects];
+    if (g_active_direct_touch_count >= removed) {
+        g_active_direct_touch_count -= removed;
+    } else {
+        g_active_direct_touch_count = 0;
+    }
+    g_last_direct_touch_ended_at = CFAbsoluteTimeGetCurrent();
+    if (emitEvents) {
+        for (GGDirectContact *c in items) {
+            GgMacRawEvent ev = c.lastEvent;
+            ev.kind = GG_EV_TOUCH_CANCEL;
+            gg_queue_direct_touch(ev);
+        }
+        gg_flush_deferred_context_notify_soon();
+    }
+    return YES;
+}
+
+- (NSUInteger)activeContactCount {
+    return _contacts != nil ? _contacts.count : 0;
 }
 
 - (void)touchesBeganWithEvent:(NSEvent *)event {
-    if (_finger || g_direct_touch) return;
     GGView *view = (GGView *)self.view;
+    if (view == nil) return;
+    NSMutableDictionary<id<NSObject, NSCopying>, GGDirectContact *> *map = [self contactsMap];
+    BOOL wasEmpty = (map.count == 0);
+    BOOL handledAny = NO;
     for (NSTouch *touch in [event touchesMatchingPhase:NSTouchPhaseBegan inView:view]) {
         if (touch.type != NSTouchTypeDirect) continue;
-        _finger = touch.identity;
-        g_direct_touch = self;
-        [self sendTouch:touch kind:GG_EV_MOUSE_DOWN];
-        self.state = NSGestureRecognizerStateBegan;
-        break;
+        id<NSObject, NSCopying> identity = touch.identity;
+        if (identity == nil) continue;
+        GGDirectContact *existing = map[identity];
+        if (existing != nil) {
+            [self sendTouch:touch contact:existing kind:GG_EV_MOUSE_DRAGGED];
+            handledAny = YES;
+            continue;
+        }
+        GGDirectContact *contact = [GGDirectContact new];
+        contact.touchId = gg_next_direct_touch_id();
+        map[identity] = contact;
+        g_active_direct_touch_count += 1;
+        [self sendTouch:touch contact:contact kind:GG_EV_MOUSE_DOWN];
+        handledAny = YES;
+    }
+    if (handledAny) {
+        if (wasEmpty && self.state == NSGestureRecognizerStatePossible) {
+            self.state = NSGestureRecognizerStateBegan;
+        } else if (self.state == NSGestureRecognizerStateBegan ||
+                   self.state == NSGestureRecognizerStateChanged) {
+            self.state = NSGestureRecognizerStateChanged;
+        }
     }
 }
 
 - (void)touchesMovedWithEvent:(NSEvent *)event {
+    if (_contacts == nil || _contacts.count == 0) return;
+    BOOL movedAny = NO;
     for (NSTouch *touch in [event touchesMatchingPhase:NSTouchPhaseMoved inView:self.view]) {
-        if (![_finger isEqual:touch.identity]) continue;
-        [self sendTouch:touch kind:GG_EV_MOUSE_DRAGGED];
+        if (touch.type != NSTouchTypeDirect) continue;
+        id<NSObject, NSCopying> identity = touch.identity;
+        if (identity == nil) continue;
+        GGDirectContact *contact = _contacts[identity];
+        if (contact == nil) continue;
+        [self sendTouch:touch contact:contact kind:GG_EV_MOUSE_DRAGGED];
+        movedAny = YES;
+    }
+    if (movedAny && (self.state == NSGestureRecognizerStateBegan ||
+                     self.state == NSGestureRecognizerStateChanged)) {
         self.state = NSGestureRecognizerStateChanged;
-        break;
     }
-}
-
-- (void)finishFinger:(NSTouch *)touch {
-    if (!_finger) return;
-    if (touch) {
-        [self sendTouch:touch kind:GG_EV_MOUSE_UP];
-    } else {
-        _last.kind = GG_EV_TOUCH_CANCEL;
-        gg_queue_direct_touch(_last);
-    }
-    _finger = nil;
-    g_direct_touch = nil;
-    gg_flush_deferred_context_notify_soon();
 }
 
 - (void)touchesEndedWithEvent:(NSEvent *)event {
+    if (_contacts == nil || _contacts.count == 0) return;
+    BOOL endedAny = NO;
     for (NSTouch *touch in [event touchesMatchingPhase:NSTouchPhaseEnded inView:self.view]) {
-        if (![_finger isEqual:touch.identity]) continue;
-        [self finishFinger:touch];
-        self.state = NSGestureRecognizerStateEnded;
-        break;
+        if (touch.type != NSTouchTypeDirect) continue;
+        id<NSObject, NSCopying> identity = touch.identity;
+        if (identity == nil) continue;
+        if ([self removeAndFinishIdentity:identity touch:touch]) {
+            endedAny = YES;
+        }
+    }
+    if (endedAny) {
+        if (_contacts.count == 0) {
+            if (self.state == NSGestureRecognizerStateBegan ||
+                self.state == NSGestureRecognizerStateChanged) {
+                self.state = NSGestureRecognizerStateEnded;
+            }
+            gg_flush_deferred_context_notify_soon();
+        } else if (self.state == NSGestureRecognizerStateBegan ||
+                   self.state == NSGestureRecognizerStateChanged) {
+            self.state = NSGestureRecognizerStateChanged;
+        }
     }
 }
 
 - (void)touchesCancelledWithEvent:(NSEvent *)event {
-    if (!_finger) return;
-    for (NSTouch *touch in [event touchesMatchingPhase:NSTouchPhaseTouching inView:self.view]) {
-        if ([_finger isEqual:touch.identity]) return;
+    if (_contacts == nil || _contacts.count == 0) return;
+    BOOL cancelledAny = NO;
+    for (NSTouch *touch in [event touchesMatchingPhase:NSTouchPhaseCancelled inView:self.view]) {
+        if (touch.type != NSTouchTypeDirect) continue;
+        id<NSObject, NSCopying> identity = touch.identity;
+        if (identity != nil && [self removeAndFinishIdentity:identity touch:nil]) {
+            cancelledAny = YES;
+        }
     }
-    [self cancelContact];
+    if (_contacts.count > 0) {
+        NSMutableSet *stillTouching = [NSMutableSet set];
+        for (NSTouch *touch in [event touchesMatchingPhase:NSTouchPhaseTouching inView:self.view]) {
+            if (touch.type == NSTouchTypeDirect && touch.identity != nil) {
+                [stillTouching addObject:touch.identity];
+            }
+        }
+        NSArray<id<NSObject, NSCopying>> *keys = [_contacts allKeys];
+        for (id<NSObject, NSCopying> key in keys) {
+            if (![stillTouching containsObject:key]) {
+                if ([self removeAndFinishIdentity:key touch:nil]) {
+                    cancelledAny = YES;
+                }
+            }
+        }
+    }
+    if (cancelledAny) {
+        if (_contacts.count == 0) {
+            if (self.state == NSGestureRecognizerStateBegan ||
+                self.state == NSGestureRecognizerStateChanged) {
+                self.state = NSGestureRecognizerStateCancelled;
+            }
+            gg_flush_deferred_context_notify_soon();
+        } else if (self.state == NSGestureRecognizerStateBegan ||
+                   self.state == NSGestureRecognizerStateChanged) {
+            self.state = NSGestureRecognizerStateChanged;
+        }
+    }
 }
 
 - (void)cancelContact {
-    if (!_finger) return;
-    [self finishFinger:nil];
-    self.state = NSGestureRecognizerStateCancelled;
+    if ([self cancelAllContactsEmitEvents:YES]) {
+        if (self.state == NSGestureRecognizerStateBegan ||
+            self.state == NSGestureRecognizerStateChanged) {
+            self.state = NSGestureRecognizerStateCancelled;
+        }
+    }
 }
 
 - (void)reset {
-    [self finishFinger:nil];
+    [self cancelAllContactsEmitEvents:YES];
     [super reset];
+}
+
+- (void)dealloc {
+    [self cancelAllContactsEmitEvents:NO];
 }
 @end
 
+static void gg_cancel_view_direct_touches(NSView *view) {
+    if (view == nil) return;
+    for (NSGestureRecognizer *gr in view.gestureRecognizers) {
+        if ([gr isKindOfClass:[GGDirectTouch class]]) {
+            [(GGDirectTouch *)gr cancelContact];
+        }
+    }
+}
+
+static void gg_cancel_panel_direct_touches(NSWindow *panel) {
+    if (panel == nil) return;
+    gg_cancel_view_direct_touches(panel.contentView);
+}
+
 @implementation GGView {
     NSTrackingArea *_trackingArea;
+    BOOL _mouseGrabActive;
 }
 
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {
@@ -325,6 +514,20 @@ static void gg_queue_direct_touch(GgMacRawEvent ev) {
 
 - (BOOL)mouseDownCanMoveWindow {
     return NO;
+}
+
+- (void)viewDidHide {
+    [super viewDidHide];
+    _mouseGrabActive = NO;
+    gg_cancel_view_direct_touches(self);
+}
+
+- (void)viewWillMoveToWindow:(NSWindow *)newWindow {
+    [super viewWillMoveToWindow:newWindow];
+    if (newWindow == nil) {
+        _mouseGrabActive = NO;
+        gg_cancel_view_direct_touches(self);
+    }
 }
 
 - (void)updateTrackingAreas {
@@ -343,9 +546,14 @@ static void gg_queue_direct_touch(GgMacRawEvent ev) {
 }
 
 - (void)mouseDown:(NSEvent *)event {
-    if (g_direct_touch || gg_nsevent_is_synthetic(event)) {
+    if (gg_nsevent_is_synthetic(event)) {
         return;
     }
+    if (self.role != 12 && gg_should_suppress_synthetic_mouse_for_direct_touch()) {
+        _mouseGrabActive = NO;
+        return;
+    }
+    _mouseGrabActive = YES;
     g_suppress_next_view_mouse_up_win_id = 0;
     GgMacRawEvent ev = {0};
     ev.kind = GG_EV_MOUSE_DOWN;
@@ -365,6 +573,10 @@ static void gg_queue_direct_touch(GgMacRawEvent ev) {
     if (gg_nsevent_is_synthetic(event)) {
         return;
     }
+    if (self.role != 12 &&
+        (!_mouseGrabActive || gg_should_suppress_synthetic_mouse_for_direct_touch())) {
+        return;
+    }
     GgMacRawEvent ev = {0};
     ev.kind = GG_EV_MOUSE_DRAGGED;
     ev.role = self.role;
@@ -381,12 +593,18 @@ static void gg_queue_direct_touch(GgMacRawEvent ev) {
 }
 
 - (void)mouseUp:(NSEvent *)event {
+    BOOL hadMouseGrab = _mouseGrabActive;
+    _mouseGrabActive = NO;
     if (gg_nsevent_is_synthetic(event)) {
         return;
     }
     if (g_suppress_next_view_mouse_up_win_id != 0 &&
         g_suppress_next_view_mouse_up_win_id == self.winId) {
         g_suppress_next_view_mouse_up_win_id = 0;
+        return;
+    }
+    if (self.role != 12 &&
+        (!hadMouseGrab || gg_should_suppress_synthetic_mouse_for_direct_touch())) {
         return;
     }
     GgMacRawEvent ev = {0};
@@ -417,7 +635,8 @@ static void gg_queue_direct_touch(GgMacRawEvent ev) {
 }
 
 - (void)rightMouseDown:(NSEvent *)event {
-    if (g_direct_touch || gg_nsevent_is_synthetic(event)) {
+    if ((self.role != 12 && gg_should_suppress_synthetic_mouse_for_direct_touch()) ||
+        gg_nsevent_is_synthetic(event)) {
         return;
     }
     GgMacRawEvent ev = {0};
@@ -429,7 +648,10 @@ static void gg_queue_direct_touch(GgMacRawEvent ev) {
 }
 
 - (void)scrollWheel:(NSEvent *)event {
-    if (g_direct_touch || gg_nsevent_is_synthetic(event)) return;
+    if ((self.role != 12 && gg_should_suppress_synthetic_mouse_for_direct_touch()) ||
+        gg_nsevent_is_synthetic(event)) {
+        return;
+    }
     GgMacRawEvent ev = {0};
     ev.kind = GG_EV_SCROLL_WHEEL;
     ev.role = self.role;
@@ -1016,8 +1238,8 @@ static CFRunLoopSourceRef g_trackpad_drag_tap_source = NULL;
 static bool g_bar_direct_down = false;
 
 static bool gg_has_active_pointer_interaction(void) {
-    return g_direct_touch || g_trackpad_capture_active || g_bar_direct_down || g_sel_handle_dragging ||
-           g_touch_select_stroking || ([NSEvent pressedMouseButtons] != 0);
+    return gg_has_active_direct_touch() || g_trackpad_capture_active || g_bar_direct_down ||
+           g_sel_handle_dragging || g_touch_select_stroking || ([NSEvent pressedMouseButtons] != 0);
 }
 
 static NSWindowCollectionBehavior gg_overlay_collection_behavior(void) {
@@ -1431,8 +1653,9 @@ void *gg_macos_window_create_with_input(uint32_t role, uint64_t win_id, int32_t 
         GGView *view = [[GGView alloc] initWithFrame:NSMakeRect(0, 0, (double)w, (double)h)];
         view.role = role;
         view.winId = win_id;
-        // Ball, Trackpad and ContextBar (the center can start a radial hold).
-        if (role == 0 || role == 2 || role == 6) {
+        // Attach direct-touch recognizer to all interactive GestureGear panels
+        // (excluding HomeBar grab pill role 12 and click-through HomeBarHud role 15).
+        if (!ignores_mouse && role != 12 && role != 15) {
             GGDirectTouch *direct = [[GGDirectTouch alloc] initWithTarget:nil action:nil];
             direct.allowedTouchTypes = NSTouchTypeMaskDirect;
             [view addGestureRecognizer:direct];
@@ -1505,7 +1728,7 @@ void gg_macos_window_set_visible(void *handle, bool visible) {
             [panel setIgnoresMouseEvents:NO];
             [panel orderFrontRegardless];
         } else {
-            if (g_direct_touch.view.window == panel) [g_direct_touch cancelContact];
+            gg_cancel_panel_direct_touches(panel);
             [panel setIgnoresMouseEvents:YES];
             [panel orderOut:nil];
         }
@@ -1587,7 +1810,7 @@ void gg_macos_window_destroy(void *handle) {
     if (!handle) return;
     @autoreleasepool {
         GGPanel *panel = (__bridge_transfer GGPanel *)handle;
-        if (g_direct_touch.view.window == panel) [g_direct_touch cancelContact];
+        gg_cancel_panel_direct_touches(panel);
         panel.ggDesiredVisible = NO;
         if (g_live_panels != nil) {
             [g_live_panels removeObject:panel];
@@ -1810,7 +2033,15 @@ void gg_macos_warp_cursor(double x, double y) {
     CGWarpMouseCursorPosition(pt);
 }
 
-void gg_macos_move_mouse(double *inout_x, double *inout_y, bool left_down) {
+static CGEventFlags gg_sanitize_virtual_mod_flags(uint64_t cg_flags) {
+    CGEventFlags mask = kCGEventFlagMaskShift | kCGEventFlagMaskControl |
+                        kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand |
+                        kCGEventFlagMaskAlphaShift | kCGEventFlagMaskSecondaryFn |
+                        (CGEventFlags)0x0000FFFFULL;
+    return ((CGEventFlags)cg_flags) & mask;
+}
+
+void gg_macos_move_mouse(double *inout_x, double *inout_y, bool left_down, uint64_t cg_flags) {
     if (!inout_x || !inout_y) return;
     if (!AXIsProcessTrusted()) return;
     CGPoint pt = gg_clamp_to_displays(*inout_x, *inout_y);
@@ -1822,12 +2053,20 @@ void gg_macos_move_mouse(double *inout_x, double *inout_y, bool left_down) {
     CGEventRef ev = CGEventCreateMouseEvent(gg_get_event_source(), evType, pt, kCGMouseButtonLeft);
     if (ev != NULL) {
         CGEventSetIntegerValueField(ev, kCGEventSourceUserData, GG_PASS_USER_DATA);
+        CGEventFlags vkMods = gg_sanitize_virtual_mod_flags(cg_flags);
+        if (vkMods != 0) {
+            CGEventFlags hwMods = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) &
+                                  (kCGEventFlagMaskShift | kCGEventFlagMaskControl |
+                                   kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand);
+            CGEventSetFlags(ev, CGEventGetFlags(ev) | hwMods | vkMods);
+        }
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
     }
 }
 
-void gg_macos_mouse_button(double x, double y, uint32_t btn, bool pressed, int64_t click_state) {
+void gg_macos_mouse_button(double x, double y, uint32_t btn, bool pressed, int64_t click_state,
+                           uint64_t cg_flags) {
     CGPoint pt = gg_clamp_to_displays(x, y);
     g_trackpad_expected_cursor_pt = pt;
     CGEventType evType;
@@ -1849,7 +2088,8 @@ void gg_macos_mouse_button(double x, double y, uint32_t btn, bool pressed, int64
         CGEventFlags hwMods = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) &
                               (kCGEventFlagMaskShift | kCGEventFlagMaskControl |
                                kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand);
-        CGEventFlags mergedFlags = CGEventGetFlags(ev) | hwMods;
+        CGEventFlags vkMods = gg_sanitize_virtual_mod_flags(cg_flags);
+        CGEventFlags mergedFlags = CGEventGetFlags(ev) | hwMods | vkMods;
         if (g_finder_multiselect_enabled && btn == 0 && gg_frontmost_is_finder() &&
             !gg_point_in_live_panels(pt) && !gg_point_in_frontmost_finder_titlebar(pt)) {
             mergedFlags |= kCGEventFlagMaskCommand;
@@ -1868,13 +2108,20 @@ void gg_macos_mouse_button(double x, double y, uint32_t btn, bool pressed, int64
     }
 }
 
-void gg_macos_scroll_pixel(int32_t wheel_y, int32_t wheel_x) {
+void gg_macos_scroll_pixel(int32_t wheel_y, int32_t wheel_x, uint64_t cg_flags) {
     if (wheel_y == 0 && wheel_x == 0) return;
     CGEventRef ev = CGEventCreateScrollWheelEvent(
         gg_get_event_source(), kCGScrollEventUnitPixel, 2, wheel_y, wheel_x);
     if (ev != NULL) {
         CGEventSetIntegerValueField(ev, kCGEventSourceUserData, GG_PASS_USER_DATA);
         CGEventSetIntegerValueField(ev, kCGScrollWheelEventIsContinuous, 1);
+        CGEventFlags vkMods = gg_sanitize_virtual_mod_flags(cg_flags);
+        if (vkMods != 0) {
+            CGEventFlags hwMods = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) &
+                                  (kCGEventFlagMaskShift | kCGEventFlagMaskControl |
+                                   kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand);
+            CGEventSetFlags(ev, CGEventGetFlags(ev) | hwMods | vkMods);
+        }
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
     }

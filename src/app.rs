@@ -768,6 +768,23 @@ enum MacPointerGrab {
     },
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacDirectTouchKind {
+    Standard { role: SurfaceRole, win_id: u64 },
+    SelectionHandle { is_start: bool },
+    Ignored,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy)]
+struct MacDirectTouchRoute {
+    source_win_id: u64,
+    kind: MacDirectTouchKind,
+    grab_offset_x: f64,
+    grab_offset_y: f64,
+}
+
 #[derive(Debug, Clone)]
 enum BallGesture {
     Idle,
@@ -1099,7 +1116,7 @@ pub struct AppState {
     #[cfg(target_os = "macos")]
     mac_pointer_grab: Option<MacPointerGrab>,
     #[cfg(target_os = "macos")]
-    mac_direct_window: Option<u64>,
+    mac_direct_touches: HashMap<i32, MacDirectTouchRoute>,
     #[cfg(target_os = "macos")]
     mac_keyboard: MacKeyboardBounds,
     #[cfg(target_os = "macos")]
@@ -1218,7 +1235,7 @@ impl AppState {
             #[cfg(target_os = "macos")]
             mac_pointer_grab: None,
             #[cfg(target_os = "macos")]
-            mac_direct_window: None,
+            mac_direct_touches: HashMap::new(),
             #[cfg(target_os = "macos")]
             mac_keyboard: MacKeyboardBounds::default(),
             #[cfg(target_os = "macos")]
@@ -1307,13 +1324,26 @@ impl AppState {
         }
     }
 
+    #[inline]
+    const fn touch_latches_surface_origin(is_touch_id: bool) -> bool {
+        cfg!(target_os = "linux") && is_touch_id
+    }
+
+    fn note_keyboard_held_modifiers_used(&mut self) {
+        if let Some(kb) = &mut self.keyboard_state {
+            if !kb.aux_config_input {
+                kb.modifiers.mark_held_used();
+            }
+        }
+    }
+
     fn dismiss_context_bar(&mut self) {
         if let Some(mut cb) = self.context_bar_state.take() {
             if cb.voice_touch_id.take().is_some() {
                 release_voice_key(&mut self.input_engine, None);
             }
             #[cfg(target_os = "macos")]
-            if self.mac_pointer_grab.is_some() {
+            if self.mac_pointer_grab.is_some() || !self.mac_direct_touches.is_empty() {
                 // 若当前正处于按住拖拽手势（例如在感应环/快捷圆环中心长按呼出全局轮盘），
                 // 绝不可在按住中途 close/orderOut 承载 mouseDown 的 GGPanel，否则 AppKit 会中断后续
                 // mouseDragged / mouseUp 事件流导致长按后无法滑动选扇区；先清空像素隐身，待松手后再销毁。
@@ -3495,6 +3525,8 @@ impl AppState {
         if had_kb || had_agent {
             self.input_engine.on_leave_keyboard_mode();
         }
+        #[cfg(target_os = "macos")]
+        self.prune_orphaned_mac_direct_touches();
 
         self.active_layout_key = None;
         self.modes.set_mode(ModeId::Ball);
@@ -3595,6 +3627,8 @@ impl AppState {
             self.keyboard_state = None;
             self.input_engine.on_leave_keyboard_mode();
         }
+        #[cfg(target_os = "macos")]
+        self.prune_orphaned_mac_direct_touches();
 
         // 3. 解析该布局的专属面板位置与缩放（已有记忆则恢复，首次使用则自动平铺无重叠排布）
         let saved_geom = self.persist.layouts.get(&clean_key).cloned();
@@ -4515,7 +4549,12 @@ impl AppState {
             .unwrap_or(false);
 
         if let Some(ng) = &mut self.nine_grid_state {
-            let hit = ng.layout.hit_test(lx, ly);
+            let mut hit = ng.layout.hit_test(lx, ly);
+            if (hit == NineGridHit::HeaderDrag && ng.header_grab.is_some())
+                || (hit == NineGridHit::ResizeHandle && ng.resize_grab.is_some())
+            {
+                hit = NineGridHit::Background;
+            }
             let key_rect = ng.layout.key_rect_for_hit(hit);
             let ms_since_prev_input = ng
                 .last_typing_input_at
@@ -4624,8 +4663,9 @@ impl AppState {
             match pt.hit {
                 NineGridHit::HeaderDrag => {
                     if let Some((ox_w, oy_w, _, _)) = header_grab {
-                        let bx = if id >= 0 { ox_w } else { active_x };
-                        let by = if id >= 0 { oy_w } else { active_y };
+                        let latch = Self::touch_latches_surface_origin(id >= 0);
+                        let bx = if latch { ox_w } else { active_x };
+                        let by = if latch { oy_w } else { active_y };
                         let gx = bx as f64 + lx;
                         let gy = by as f64 + ly;
                         let gdist =
@@ -4638,8 +4678,9 @@ impl AppState {
                 }
                 NineGridHit::ResizeHandle => {
                     if let Some(grab) = resize_grab {
-                        let bx = if id >= 0 { grab.orig_win_x } else { active_x };
-                        let by = if id >= 0 { grab.orig_win_y } else { active_y };
+                        let latch = Self::touch_latches_surface_origin(id >= 0);
+                        let bx = if latch { grab.orig_win_x } else { active_x };
+                        let by = if latch { grab.orig_win_y } else { active_y };
                         let gx = bx as f64 + lx;
                         let gy = by as f64 + ly;
                         let gdist =
@@ -4664,7 +4705,7 @@ impl AppState {
             match pt.hit {
                 NineGridHit::HeaderDrag => {
                     if let Some((orig_x, orig_y, ox, oy)) = header_grab {
-                        let (bx, by) = if id >= 0 {
+                        let (bx, by) = if Self::touch_latches_surface_origin(id >= 0) {
                             (orig_x, orig_y)
                         } else {
                             (active_x, active_y)
@@ -4676,7 +4717,11 @@ impl AppState {
                 }
                 NineGridHit::ResizeHandle => {
                     if let Some(grab) = resize_grab {
-                        let bx = if id >= 0 { grab.orig_win_x } else { active_x };
+                        let bx = if Self::touch_latches_surface_origin(id >= 0) {
+                            grab.orig_win_x
+                        } else {
+                            active_x
+                        };
                         let cur_gx = bx as f64 + lx;
                         let start_gx = grab.orig_win_x as f64 + grab.start_lx;
                         target_resize_w =
@@ -5688,6 +5733,8 @@ impl AppState {
             .unwrap_or(false)
         {
             self.keyboard_state = None;
+            #[cfg(target_os = "macos")]
+            self.prune_orphaned_mac_direct_touches();
         }
     }
 
@@ -6177,6 +6224,8 @@ impl AppState {
             self.last_settings_nav = st.view.nav;
         }
         self.settings_state = None;
+        #[cfg(target_os = "macos")]
+        self.prune_orphaned_mac_direct_touches();
         if was_editing {
             self.close_config_text_keyboard();
             self.recheck_secure_input_after_internal_edit(None);
@@ -6558,11 +6607,15 @@ impl AppState {
             .unwrap_or(false);
         let upd_status = self.updater.status();
         if let Some(st) = &mut self.settings_state {
-            let hit = st
+            let mut hit = st
                 .layout
                 .hit_test(lx, ly, &st.view, has_active_item, &upd_status);
             if hit == SettingsHit::HeaderDrag {
-                st.header_grab = Some((st.window.pos.active_x, st.window.pos.active_y, lx, ly));
+                if st.header_grab.is_some() {
+                    hit = SettingsHit::Background;
+                } else {
+                    st.header_grab = Some((st.window.pos.active_x, st.window.pos.active_y, lx, ly));
+                }
             }
             st.touches.insert(
                 id,
@@ -6601,7 +6654,7 @@ impl AppState {
         let Some((orig_x, orig_y, ox, oy)) = st.header_grab else {
             return;
         };
-        let (base_x, base_y) = if id >= 0 {
+        let (base_x, base_y) = if Self::touch_latches_surface_origin(id >= 0) {
             (orig_x, orig_y)
         } else {
             (st.window.pos.active_x, st.window.pos.active_y)
@@ -7713,11 +7766,12 @@ impl AppState {
                 ..
             } if active_tid == touch_id => {
                 // Hyprland 的 wl_touch 在按下时锁存 touchSurfaceOrigin，拖动期间局部坐标均相对于按下时的窗口原点
-                let (base_x, base_y) = if touch_id.is_some() {
-                    (origin_win_x, origin_win_y)
-                } else {
-                    (cur_active_x, cur_active_y)
-                };
+                let (base_x, base_y) =
+                    if Self::touch_latches_surface_origin(touch_id.is_some()) {
+                        (origin_win_x, origin_win_y)
+                    } else {
+                        (cur_active_x, cur_active_y)
+                    };
                 let gx = base_x as f64 + lx;
                 let gy = base_y as f64 + ly;
                 let dist = ((gx - start_global_x).powi(2) + (gy - start_global_y).powi(2)).sqrt();
@@ -7746,11 +7800,12 @@ impl AppState {
                 grab_offset_x,
                 grab_offset_y,
             } if active_tid == touch_id => {
-                let (base_x, base_y) = if touch_id.is_some() {
-                    (origin_win_x, origin_win_y)
-                } else {
-                    (cur_active_x, cur_active_y)
-                };
+                let (base_x, base_y) =
+                    if Self::touch_latches_surface_origin(touch_id.is_some()) {
+                        (origin_win_x, origin_win_y)
+                    } else {
+                        (cur_active_x, cur_active_y)
+                    };
                 let gx = base_x as f64 + lx;
                 let gy = base_y as f64 + ly;
                 let new_x = (gx - grab_offset_x).round() as i32;
@@ -7766,11 +7821,12 @@ impl AppState {
                 origin_win_x,
                 origin_win_y,
             } if active_tid == touch_id => {
-                let (base_x, base_y) = if touch_id.is_some() {
-                    (origin_win_x, origin_win_y)
-                } else {
-                    (cur_active_x, cur_active_y)
-                };
+                let (base_x, base_y) =
+                    if Self::touch_latches_surface_origin(touch_id.is_some()) {
+                        (origin_win_x, origin_win_y)
+                    } else {
+                        (cur_active_x, cur_active_y)
+                    };
                 let gx = base_x as f64 + lx;
                 let gy = base_y as f64 + ly;
                 if let Some(rs) = &mut self.radial_state {
@@ -8021,11 +8077,17 @@ impl AppState {
         }
         let external_secure = self.is_external_secure_input();
         let mut voice_down = false;
+        let mut pointer_mod_used = false;
         let Some(tp) = &mut self.trackpad_state else {
             return;
         };
 
-        let zone = tp.zones.hit_test(lx, ly);
+        let mut zone = tp.zones.hit_test(lx, ly);
+        if (zone == TrackpadHit::HeaderDrag && tp.header_grab.is_some())
+            || (zone == TrackpadHit::ResizeHandle && tp.resize_grab.is_some())
+        {
+            zone = TrackpadHit::Background;
+        }
         let gx = tp.window.pos.active_x as f64 + lx;
         let gy = tp.window.pos.active_y as f64 + ly;
         let now = Instant::now();
@@ -8053,6 +8115,7 @@ impl AppState {
                     tp.btn_left_finger_held = true;
                     self.input_engine.set_left_button(true);
                 }
+                pointer_mod_used = true;
                 tp.window.needs_redraw = true;
                 if let Some(bw) = &mut self.ball_win {
                     bw.needs_redraw = true;
@@ -8060,6 +8123,7 @@ impl AppState {
             }
             TrackpadHit::BtnDragLock => {
                 self.input_engine.toggle_drag_lock();
+                pointer_mod_used = true;
                 tp.window.needs_redraw = true;
                 if let Some(bw) = &mut self.ball_win {
                     bw.needs_redraw = true;
@@ -8067,6 +8131,7 @@ impl AppState {
             }
             TrackpadHit::BtnRight => {
                 self.input_engine.click_button(BTN_RIGHT);
+                pointer_mod_used = true;
                 tp.right_flash_until = Some(now + Duration::from_millis(140));
                 tp.window.needs_redraw = true;
             }
@@ -8081,6 +8146,7 @@ impl AppState {
                     if dt <= Duration::from_millis(280) && dpos <= 28.0 {
                         tp.double_tap_dragging = true;
                         self.input_engine.set_left_button(true);
+                        pointer_mod_used = true;
                     }
                 }
             }
@@ -8136,12 +8202,21 @@ impl AppState {
                     self.input_engine.set_left_button(false);
                 }
             }
+            #[cfg(target_os = "macos")]
+            self.input_engine.warp_to_target();
             let cx = (pad_fingers[0].0 + pad_fingers[1].0) * 0.5;
             let cy = (pad_fingers[0].1 + pad_fingers[1].1) * 0.5;
             tp.two_finger_gesture = true;
             tp.two_finger_start = Some(now);
             tp.two_finger_last_center = Some((cx, cy));
             tp.two_finger_moved = 0.0;
+        } else if zone == TrackpadHit::MainPad && pad_fingers.len() > 2 {
+            // 新手指加入时重置上帧中心点，防止质心突变导致滚轮跳变
+            tp.two_finger_last_center = None;
+        }
+
+        if pointer_mod_used {
+            self.note_keyboard_held_modifiers_used();
         }
 
         if voice_down {
@@ -8164,6 +8239,7 @@ impl AppState {
         qh: &QueueHandle<Self>,
     ) {
         let mut target_scale: Option<f32> = None;
+        let mut pointer_mod_used = false;
         let Some(tp) = &mut self.trackpad_state else {
             return;
         };
@@ -8194,7 +8270,7 @@ impl AppState {
             }
             TrackpadHit::HeaderDrag => {
                 if let Some((orig_x, orig_y, ox, oy)) = tp.header_grab {
-                    let (base_x, base_y) = if id >= 0 {
+                    let (base_x, base_y) = if Self::touch_latches_surface_origin(id >= 0) {
                         (orig_x, orig_y)
                     } else {
                         (tp.window.pos.active_x, tp.window.pos.active_y)
@@ -8211,7 +8287,7 @@ impl AppState {
             }
             TrackpadHit::ResizeHandle => {
                 if let Some(grab) = tp.resize_grab {
-                    let (base_x, base_y) = if id >= 0 {
+                    let (base_x, base_y) = if Self::touch_latches_surface_origin(id >= 0) {
                         (grab.orig_win_x, grab.orig_win_y)
                     } else {
                         (tp.window.pos.active_x, tp.window.pos.active_y)
@@ -8245,6 +8321,9 @@ impl AppState {
                 };
                 let scroll_dy = dy * sign * self.config.trackpad.scroll_speed * 1.4;
                 self.input_engine.scroll(0.0, scroll_dy);
+                if dy.abs() > 1e-4 {
+                    pointer_mod_used = true;
+                }
             }
             TrackpadHit::MainPad => {
                 let pad_fingers: Vec<(f64, f64)> = tp
@@ -8255,12 +8334,17 @@ impl AppState {
                     .collect();
 
                 if pad_fingers.len() >= 2 {
-                    let cx = (pad_fingers[0].0 + pad_fingers[1].0) * 0.5;
-                    let cy = (pad_fingers[0].1 + pad_fingers[1].1) * 0.5;
+                    let inv_n = 1.0 / (pad_fingers.len() as f64);
+                    let (sum_x, sum_y) = pad_fingers
+                        .iter()
+                        .fold((0.0, 0.0), |(ax, ay), &(fx, fy)| (ax + fx, ay + fy));
+                    let cx = sum_x * inv_n;
+                    let cy = sum_y * inv_n;
                     if let Some((prev_cx, prev_cy)) = tp.two_finger_last_center {
                         let cdx = cx - prev_cx;
                         let cdy = cy - prev_cy;
-                        tp.two_finger_moved += (cdx * cdx + cdy * cdy).sqrt();
+                        let cstep = (cdx * cdx + cdy * cdy).sqrt();
+                        tp.two_finger_moved += cstep;
                         let sign = if self.config.trackpad.natural_scroll {
                             -1.0
                         } else {
@@ -8268,6 +8352,9 @@ impl AppState {
                         };
                         let sp = self.config.trackpad.scroll_speed * 1.25;
                         self.input_engine.scroll(cdx * sign * sp, cdy * sign * sp);
+                        if cstep > 1e-4 {
+                            pointer_mod_used = true;
+                        }
                     }
                     tp.two_finger_last_center = Some((cx, cy));
                     tp.touch_indicator = Some((cx as f32, cy as f32));
@@ -8289,11 +8376,17 @@ impl AppState {
                         self.config.trackpad.sensitivity,
                         self.config.trackpad.acceleration,
                     );
+                    if (dx * dx + dy * dy) > 1e-8 {
+                        pointer_mod_used = true;
+                    }
                 }
             }
             _ => {}
         }
 
+        if pointer_mod_used {
+            self.note_keyboard_held_modifiers_used();
+        }
         if let Some(sc) = target_scale {
             self.apply_trackpad_scale(sc, false);
         }
@@ -8310,6 +8403,7 @@ impl AppState {
         let mut should_save_geom = false;
         let mut open_settings = false;
         let mut voice_up = false;
+        let mut pointer_mod_used = false;
         let step = self.config.trackpad.scale_step.clamp(0.04, 0.35);
         let default_scale = self.config.trackpad.scale;
 
@@ -8409,8 +8503,14 @@ impl AppState {
                     should_save_geom = true;
                 }
                 TrackpadHit::BtnLeft => {
-                    tp.btn_left_finger_held = false;
-                    if !self.input_engine.drag_locked {
+                    tp.btn_left_finger_held = tp
+                        .touches
+                        .values()
+                        .any(|p| p.zone == TrackpadHit::BtnLeft);
+                    if !tp.btn_left_finger_held
+                        && !tp.double_tap_dragging
+                        && !self.input_engine.drag_locked
+                    {
                         self.input_engine.set_left_button(false);
                     }
                     tp.window.needs_redraw = true;
@@ -8436,6 +8536,7 @@ impl AppState {
                                     && tp.two_finger_moved < 12.0
                                 {
                                     self.input_engine.click_button(BTN_RIGHT);
+                                    pointer_mod_used = true;
                                     tp.right_flash_until = Some(now + Duration::from_millis(140));
                                 } else {
                                     self.input_engine.scroll_stop();
@@ -8451,15 +8552,19 @@ impl AppState {
                             if !self.input_engine.drag_locked && !tp.btn_left_finger_held {
                                 self.input_engine.set_left_button(false);
                             }
-                        } else if elapsed <= Duration::from_millis(230) && pt.max_move < 9.0 {
-                            // 单指轻触触控板 -> 左键单击
+                        } else if !tp.btn_left_finger_held
+                            && elapsed <= Duration::from_millis(230)
+                            && pt.max_move < 9.0
+                        {
+                            // 单指轻触触控板 -> 左键单击（若另一指正在按住 BtnLeft 则保持按住不误松开）
                             self.input_engine.click_button(BTN_LEFT);
+                            pointer_mod_used = true;
                             tp.last_single_tap = Some((now, pt.start_lx, pt.start_ly));
                             if let Some(bw) = &mut self.ball_win {
                                 bw.needs_redraw = true;
                             }
                         }
-                    } else if remaining_pad_fingers == 1 {
+                    } else {
                         tp.two_finger_last_center = None;
                     }
                 }
@@ -8471,6 +8576,9 @@ impl AppState {
             }
         }
 
+        if pointer_mod_used {
+            self.note_keyboard_held_modifiers_used();
+        }
         if voice_up {
             self.release_trackpad_voice(Some(conn));
         }
@@ -8557,7 +8665,12 @@ impl AppState {
         }
 
         if let Some(kb) = &mut self.keyboard_state {
-            let hit = kb.layout.hit_test(lx, ly);
+            let mut hit = kb.layout.hit_test(lx, ly);
+            if (hit == KeyboardHit::HeaderDrag && kb.header_grab.is_some())
+                || (hit == KeyboardHit::ResizeHandle && kb.resize_grab.is_some())
+            {
+                hit = KeyboardHit::Background;
+            }
             let gx = kb.window.pos.active_x as f64 + lx;
             let gy = kb.window.pos.active_y as f64 + ly;
             let now = Instant::now();
@@ -8776,8 +8889,9 @@ impl AppState {
             let move_dist = match hit {
                 KeyboardHit::HeaderDrag => {
                     if let Some((orig_x, orig_y, _, _)) = header_grab {
-                        let bx = if id >= 0 { orig_x } else { active_x };
-                        let by = if id >= 0 { orig_y } else { active_y };
+                        let latch = Self::touch_latches_surface_origin(id >= 0);
+                        let bx = if latch { orig_x } else { active_x };
+                        let by = if latch { orig_y } else { active_y };
                         let gx = bx as f64 + lx;
                         let gy = by as f64 + ly;
                         ((gx - pt.start_global_x).powi(2) + (gy - pt.start_global_y).powi(2)).sqrt()
@@ -8787,8 +8901,9 @@ impl AppState {
                 }
                 KeyboardHit::ResizeHandle => {
                     if let Some(grab) = resize_grab {
-                        let bx = if id >= 0 { grab.orig_win_x } else { active_x };
-                        let by = if id >= 0 { grab.orig_win_y } else { active_y };
+                        let latch = Self::touch_latches_surface_origin(id >= 0);
+                        let bx = if latch { grab.orig_win_x } else { active_x };
+                        let by = if latch { grab.orig_win_y } else { active_y };
                         let gx = bx as f64 + lx;
                         let gy = by as f64 + ly;
                         ((gx - pt.start_global_x).powi(2) + (gy - pt.start_global_y).powi(2)).sqrt()
@@ -8805,7 +8920,7 @@ impl AppState {
             match hit {
                 KeyboardHit::HeaderDrag => {
                     if let Some((orig_x, orig_y, ox, oy)) = header_grab {
-                        let (base_x, base_y) = if id >= 0 {
+                        let (base_x, base_y) = if Self::touch_latches_surface_origin(id >= 0) {
                             (orig_x, orig_y)
                         } else {
                             (active_x, active_y)
@@ -8818,7 +8933,7 @@ impl AppState {
                 }
                 KeyboardHit::ResizeHandle => {
                     if let Some(grab) = resize_grab {
-                        let (base_x, base_y) = if id >= 0 {
+                        let (base_x, base_y) = if Self::touch_latches_surface_origin(id >= 0) {
                             (grab.orig_win_x, grab.orig_win_y)
                         } else {
                             (active_x, active_y)
@@ -9097,6 +9212,11 @@ impl AppState {
         if let Some(ag) = &mut self.agent_state {
             let raw_hit = ag.layout.hit_test(lx, ly);
             let mut hit = raw_hit;
+            if (hit == AgentHit::HeaderDrag && ag.header_grab.is_some())
+                || (hit == AgentHit::ResizeHandle && ag.resize_grab.is_some())
+            {
+                hit = AgentHit::Background;
+            }
             if ag.config_ui.is_some()
                 && ly > ag.layout.header_h
                 && !matches!(raw_hit, AgentHit::ResizeHandle)
@@ -9276,8 +9396,9 @@ impl AppState {
             let move_dist = match hit {
                 AgentHit::HeaderDrag => {
                     if let Some((orig_x, orig_y, _, _)) = header_grab {
-                        let bx = if id >= 0 { orig_x } else { active_x };
-                        let by = if id >= 0 { orig_y } else { active_y };
+                        let latch = Self::touch_latches_surface_origin(id >= 0);
+                        let bx = if latch { orig_x } else { active_x };
+                        let by = if latch { orig_y } else { active_y };
                         ((bx as f64 + lx - pt.start_global_x).powi(2)
                             + (by as f64 + ly - pt.start_global_y).powi(2))
                         .sqrt()
@@ -9287,8 +9408,9 @@ impl AppState {
                 }
                 AgentHit::ResizeHandle => {
                     if let Some(grab) = resize_grab {
-                        let bx = if id >= 0 { grab.orig_win_x } else { active_x };
-                        let by = if id >= 0 { grab.orig_win_y } else { active_y };
+                        let latch = Self::touch_latches_surface_origin(id >= 0);
+                        let bx = if latch { grab.orig_win_x } else { active_x };
+                        let by = if latch { grab.orig_win_y } else { active_y };
                         ((bx as f64 + lx - pt.start_global_x).powi(2)
                             + (by as f64 + ly - pt.start_global_y).powi(2))
                         .sqrt()
@@ -9305,7 +9427,7 @@ impl AppState {
             match hit {
                 AgentHit::HeaderDrag => {
                     if let Some((orig_x, orig_y, ox, oy)) = header_grab {
-                        let (bx, by) = if id >= 0 {
+                        let (bx, by) = if Self::touch_latches_surface_origin(id >= 0) {
                             (orig_x, orig_y)
                         } else {
                             (active_x, active_y)
@@ -9317,7 +9439,7 @@ impl AppState {
                 }
                 AgentHit::ResizeHandle => {
                     if let Some(grab) = resize_grab {
-                        let (bx, by) = if id >= 0 {
+                        let (bx, by) = if Self::touch_latches_surface_origin(id >= 0) {
                             (grab.orig_win_x, grab.orig_win_y)
                         } else {
                             (active_x, active_y)
@@ -9597,7 +9719,7 @@ impl AppState {
             return true;
         }
         #[cfg(target_os = "macos")]
-        if self.mac_pointer_grab.is_some() {
+        if self.mac_pointer_grab.is_some() || !self.mac_direct_touches.is_empty() {
             return true;
         }
         #[cfg(target_os = "linux")]
@@ -10951,6 +11073,1007 @@ impl AppState {
         }
     }
 
+    fn mac_live_window_exists(&self, win_id: u64) -> bool {
+        [
+            self.ball_win.as_ref().map(|w| w.win_id),
+            self.radial_state.as_ref().map(|s| s.window.win_id),
+            self.trackpad_state.as_ref().map(|s| s.window.win_id),
+            self.keyboard_state.as_ref().map(|s| s.window.win_id),
+            self.nine_grid_state.as_ref().map(|s| s.window.win_id),
+            self.agent_state.as_ref().map(|s| s.window.win_id),
+            self.settings_state.as_ref().map(|s| s.window.win_id),
+            self.context_bar_state.as_ref().map(|s| s.window.win_id),
+            self.selection_handles_state
+                .as_ref()
+                .map(|s| s.start_win.win_id),
+            self.selection_handles_state
+                .as_ref()
+                .map(|s| s.end_win.win_id),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|id| id == win_id)
+            || self
+                .mac_deferred_destroy_windows
+                .iter()
+                .any(|w| w.win_id == win_id)
+    }
+
+    fn prune_orphaned_mac_direct_touches(&mut self) {
+        if self.mac_direct_touches.is_empty() {
+            return;
+        }
+        let stale: Vec<i32> = self
+            .mac_direct_touches
+            .iter()
+            .filter_map(|(&tid, route)| {
+                let alive = match route.kind {
+                    MacDirectTouchKind::Standard { role, win_id } => {
+                        self.mac_window_origin(role, win_id).is_some()
+                    }
+                    MacDirectTouchKind::SelectionHandle { is_start } => {
+                        let target_role = if is_start {
+                            SurfaceRole::SelHandleStart
+                        } else {
+                            SurfaceRole::SelHandleEnd
+                        };
+                        self.mac_window_origin(target_role, route.source_win_id)
+                            .is_some()
+                    }
+                    MacDirectTouchKind::Ignored => self.mac_live_window_exists(route.source_win_id),
+                };
+                (!alive).then_some(tid)
+            })
+            .collect();
+        for tid in stale {
+            self.mac_direct_touches.remove(&tid);
+        }
+        if self.mac_direct_touches.is_empty() && self.mac_pointer_grab.is_none() {
+            self.mac_deferred_destroy_windows.clear();
+        }
+    }
+
+    fn has_active_trackpad_direct_touch(&self) -> bool {
+        self.mac_direct_touches.values().any(|r| {
+            matches!(
+                r.kind,
+                MacDirectTouchKind::Standard {
+                    role: SurfaceRole::Trackpad,
+                    ..
+                }
+            )
+        })
+    }
+
+    fn cancel_mac_direct_touch_by_id(&mut self, tid: i32, route: MacDirectTouchRoute, conn: &Connection) {
+        match route.kind {
+            MacDirectTouchKind::Standard {
+                role: SurfaceRole::Ball,
+                ..
+            } => {
+                let owns_ball = matches!(
+                    self.ball_gesture,
+                    BallGesture::Pressed {
+                        touch_id: Some(btid),
+                        ..
+                    }
+                    | BallGesture::Dragging {
+                        touch_id: Some(btid),
+                        ..
+                    }
+                    | BallGesture::RadialHold {
+                        touch_id: Some(btid),
+                        ..
+                    } if btid == tid
+                );
+                if owns_ball {
+                    self.ball_gesture = BallGesture::Idle;
+                    self.ball_press_from_ring_hub = false;
+                    self.close_radial_menu();
+                    if let Some(bw) = &mut self.ball_win {
+                        bw.needs_redraw = true;
+                    }
+                }
+            }
+            MacDirectTouchKind::Standard {
+                role: SurfaceRole::Trackpad,
+                ..
+            } => {
+                let voice_owned = self
+                    .trackpad_state
+                    .as_ref()
+                    .is_some_and(|tp| tp.voice_touch_id == Some(tid));
+                if voice_owned {
+                    self.release_trackpad_voice(Some(conn));
+                }
+                if let Some(tp) = &mut self.trackpad_state {
+                    if let Some(pt) = tp.touches.remove(&tid) {
+                        match pt.zone {
+                            TrackpadHit::HeaderDrag => tp.header_grab = None,
+                            TrackpadHit::ResizeHandle => tp.resize_grab = None,
+                            TrackpadHit::BtnLeft => {
+                                tp.btn_left_finger_held = tp
+                                    .touches
+                                    .values()
+                                    .any(|p| p.zone == TrackpadHit::BtnLeft);
+                                if !tp.btn_left_finger_held
+                                    && !tp.double_tap_dragging
+                                    && !self.input_engine.drag_locked
+                                {
+                                    self.input_engine.set_left_button(false);
+                                }
+                            }
+                            TrackpadHit::ScrollStrip => {
+                                self.input_engine.scroll_stop();
+                            }
+                            TrackpadHit::MainPad => {
+                                let rem = tp
+                                    .touches
+                                    .values()
+                                    .filter(|p| p.zone == TrackpadHit::MainPad)
+                                    .count();
+                                if rem == 0 {
+                                    tp.touch_indicator = None;
+                                    tp.two_finger_gesture = false;
+                                    tp.two_finger_start = None;
+                                    tp.two_finger_last_center = None;
+                                    tp.two_finger_moved = 0.0;
+                                    if tp.double_tap_dragging {
+                                        tp.double_tap_dragging = false;
+                                        if !tp.btn_left_finger_held
+                                            && !self.input_engine.drag_locked
+                                        {
+                                            self.input_engine.set_left_button(false);
+                                        }
+                                    }
+                                    self.input_engine.scroll_stop();
+                                } else {
+                                    tp.two_finger_last_center = None;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if tp.touches.is_empty() {
+                        if (tp.btn_left_finger_held || tp.double_tap_dragging)
+                            && !self.input_engine.drag_locked
+                        {
+                            self.input_engine.set_left_button(false);
+                        }
+                        tp.btn_left_finger_held = false;
+                        tp.double_tap_dragging = false;
+                        tp.last_single_tap = None;
+                        tp.two_finger_gesture = false;
+                        tp.two_finger_start = None;
+                        tp.two_finger_last_center = None;
+                        tp.two_finger_moved = 0.0;
+                        tp.header_grab = None;
+                        tp.resize_grab = None;
+                        tp.touch_indicator = None;
+                        self.input_engine.scroll_stop();
+                    }
+                    tp.window.needs_redraw = true;
+                }
+            }
+            MacDirectTouchKind::Standard {
+                role: SurfaceRole::Keyboard,
+                ..
+            } => {
+                let aux_input = self
+                    .keyboard_state
+                    .as_ref()
+                    .map(|kb| kb.aux_config_input)
+                    .unwrap_or(false);
+                let route_to_config_text =
+                    aux_input || self.is_agent_config_editing() || self.is_settings_editing();
+                let mut sync_mods: Option<(u32, u32)> = None;
+                let mut release_key: Option<(u32, u32, u32)> = None;
+                let mut all_empty = false;
+
+                if let Some(kb) = &mut self.keyboard_state {
+                    if kb.repeat_state.is_some_and(|r| r.touch_id == tid) {
+                        kb.repeat_state = None;
+                    }
+                    if let Some(pt) = kb.touches.remove(&tid) {
+                        match pt.hit {
+                            KeyboardHit::HeaderDrag => kb.header_grab = None,
+                            KeyboardHit::ResizeHandle => kb.resize_grab = None,
+                            KeyboardHit::Key(k_idx) => {
+                                if let Some(spec) = KEYS_87.get(k_idx).copied() {
+                                    match spec.kind {
+                                        KeyKind::Modifier(mk) => {
+                                            kb.modifiers.on_mod_cancel(mk);
+                                            sync_mods = Some((
+                                                kb.modifiers.live_held_depressed_mask(),
+                                                kb.modifiers.locked_caps_mask(),
+                                            ));
+                                        }
+                                        KeyKind::CapsLock => {}
+                                        KeyKind::Alpha(_)
+                                        | KeyKind::Dual
+                                        | KeyKind::Function
+                                        | KeyKind::Action => {
+                                            if !route_to_config_text {
+                                                let still_held = kb.touches.values().any(|other| {
+                                                    if let KeyboardHit::Key(oi) = other.hit {
+                                                        KEYS_87
+                                                            .get(oi)
+                                                            .map(|os| os.keycode == spec.keycode)
+                                                            .unwrap_or(false)
+                                                    } else {
+                                                        false
+                                                    }
+                                                });
+                                                if !still_held {
+                                                    release_key = Some((
+                                                        kb.modifiers.live_held_depressed_mask(),
+                                                        kb.modifiers.locked_caps_mask(),
+                                                        spec.keycode,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if kb.touches.is_empty() {
+                        all_empty = true;
+                        kb.header_grab = None;
+                        kb.resize_grab = None;
+                        kb.repeat_state = None;
+                        kb.shortcut_flash = None;
+                        kb.modifiers.clear_held_on_cancel();
+                        sync_mods = Some((
+                            kb.modifiers.live_held_depressed_mask(),
+                            kb.modifiers.locked_caps_mask(),
+                        ));
+                    }
+                    kb.window.needs_redraw = true;
+                }
+                if !route_to_config_text {
+                    if let Some((dep, locked, keycode)) = release_key {
+                        self.input_engine.vk_key_up(dep, locked, keycode);
+                    }
+                    if let Some((dep, locked)) = sync_mods {
+                        self.input_engine.sync_vk_modifiers(dep, locked);
+                    }
+                    if all_empty && !self.input_engine.is_holding_chord() {
+                        let locked = self
+                            .keyboard_state
+                            .as_ref()
+                            .map(|kb| kb.modifiers.locked_caps_mask())
+                            .unwrap_or(0);
+                        if locked == 0 {
+                            self.input_engine.release_all_vk_keys();
+                        }
+                    }
+                }
+                if let Some(bw) = &mut self.ball_win {
+                    bw.needs_redraw = true;
+                }
+            }
+            MacDirectTouchKind::Standard {
+                role: SurfaceRole::NineGrid,
+                ..
+            } => {
+                let mut now_empty = false;
+                if let Some(ng) = &mut self.nine_grid_state {
+                    if let Some(pt) = ng.touches.remove(&tid) {
+                        if pt.hit == NineGridHit::HeaderDrag {
+                            ng.header_grab = None;
+                        } else if pt.hit == NineGridHit::ResizeHandle {
+                            ng.resize_grab = None;
+                        }
+                    }
+                    if ng.touches.is_empty() {
+                        now_empty = true;
+                    } else {
+                        ng.gesture.reset();
+                        if let Some(rem) = ng.touches.values().max_by_key(|t| t.stroke.down_at) {
+                            ng.gesture.pressed_hit = Some(rem.hit);
+                            ng.gesture.press_origin = (rem.stroke.start_lx, rem.stroke.start_ly);
+                            ng.gesture.last_pos = (rem.stroke.last_lx, rem.stroke.last_ly);
+                            ng.gesture.press_at = Some(rem.stroke.down_at);
+                        }
+                        ng.window.needs_redraw = true;
+                    }
+                }
+                if now_empty {
+                    self.on_nine_grid_touch_cancel();
+                }
+            }
+            MacDirectTouchKind::Standard {
+                role: SurfaceRole::Agent,
+                ..
+            } => {
+                let voice_owned = self
+                    .agent_state
+                    .as_ref()
+                    .is_some_and(|ag| ag.voice_touch_id == Some(tid));
+                if voice_owned {
+                    self.release_agent_voice(Some(conn));
+                }
+                let mut stop_scroll = false;
+                if let Some(ag) = &mut self.agent_state {
+                    if ag.repeat_state.as_ref().is_some_and(|r| r.touch_id == tid) {
+                        ag.repeat_state = None;
+                    }
+                    if let Some(pt) = ag.touches.remove(&tid) {
+                        match pt.hit {
+                            AgentHit::HeaderDrag => ag.header_grab = None,
+                            AgentHit::ResizeHandle => ag.resize_grab = None,
+                            AgentHit::ScrollStrip => {
+                                ag.scroll_indicator_y = None;
+                                ag.scroll_detent_acc = 0.0;
+                                stop_scroll = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if ag.touches.is_empty() {
+                        ag.header_grab = None;
+                        ag.resize_grab = None;
+                        ag.repeat_state = None;
+                        ag.card_flash = None;
+                        ag.scroll_indicator_y = None;
+                        ag.scroll_detent_acc = 0.0;
+                    }
+                    ag.window.needs_redraw = true;
+                }
+                if stop_scroll {
+                    self.input_engine.scroll_stop();
+                }
+            }
+            MacDirectTouchKind::Standard {
+                role: SurfaceRole::Settings,
+                ..
+            } => {
+                let mut now_empty = false;
+                if let Some(st) = &mut self.settings_state {
+                    if let Some(pt) = st.touches.remove(&tid) {
+                        if pt.hit == SettingsHit::HeaderDrag {
+                            st.header_grab = None;
+                        }
+                    }
+                    now_empty = st.touches.is_empty();
+                    st.window.needs_redraw = true;
+                }
+                if now_empty {
+                    self.on_settings_touch_cancel();
+                }
+            }
+            MacDirectTouchKind::Standard {
+                role: SurfaceRole::ContextBar,
+                ..
+            } => {
+                let mut release_voice = false;
+                let mut now_empty = false;
+                if let Some(cb) = &mut self.context_bar_state {
+                    if cb.voice_touch_id == Some(tid) {
+                        cb.voice_touch_id = None;
+                        release_voice = true;
+                    }
+                    cb.touches.remove(&tid);
+                    now_empty = cb.touches.is_empty();
+                    cb.window.needs_redraw = true;
+                }
+                if release_voice {
+                    release_voice_key(&mut self.input_engine, Some(conn));
+                }
+                if now_empty {
+                    self.on_context_bar_touch_cancel(conn);
+                }
+            }
+            MacDirectTouchKind::SelectionHandle { is_start } => {
+                let mut final_tip = None;
+                if let Some(sh) = &mut self.selection_handles_state {
+                    if sh.dragging_start == Some(is_start) {
+                        sh.dragging_start = None;
+                        let win = if is_start {
+                            sh.start_win.needs_redraw = true;
+                            &sh.start_win
+                        } else {
+                            sh.end_win.needs_redraw = true;
+                            &sh.end_win
+                        };
+                        final_tip = Some(selection_handle_tip_from_window(
+                            win.pos.target_x as f64,
+                            win.pos.target_y as f64,
+                            is_start,
+                        ));
+                    }
+                }
+                if let Some((tip_x, tip_y)) = final_tip {
+                    if !cfg!(test) {
+                        unsafe {
+                            crate::macos::gg_macos_selection_drag_end(
+                                tip_x,
+                                (tip_y - 9.0).max(4.0),
+                                is_start,
+                            );
+                        }
+                    }
+                }
+            }
+            MacDirectTouchKind::Standard {
+                role:
+                    SurfaceRole::Radial
+                    | SurfaceRole::SelHandleStart
+                    | SurfaceRole::SelHandleEnd
+                    | SurfaceRole::HomeBar
+                    | SurfaceRole::HomeBarHud,
+                ..
+            }
+            | MacDirectTouchKind::Ignored => {}
+        }
+    }
+
+    fn handle_macos_direct_touch_event(
+        &mut self,
+        ev: crate::macos::GgMacRawEvent,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        use crate::macos::{
+            GG_EV_MOUSE_DOWN, GG_EV_MOUSE_DRAGGED, GG_EV_MOUSE_UP, GG_EV_TOUCH_CANCEL,
+        };
+
+        match ev.kind {
+            GG_EV_TOUCH_CANCEL => {
+                if ev.touch_id > 0 {
+                    let matches_source = self
+                        .mac_direct_touches
+                        .get(&ev.touch_id)
+                        .is_some_and(|r| r.source_win_id == ev.win_id);
+                    if !matches_source {
+                        return;
+                    }
+                    if let Some(route) = self.mac_direct_touches.remove(&ev.touch_id) {
+                        self.cancel_mac_direct_touch_by_id(ev.touch_id, route, conn);
+                    }
+                } else {
+                    let mut matching: Vec<i32> = self
+                        .mac_direct_touches
+                        .iter()
+                        .filter_map(|(&tid, r)| (r.source_win_id == ev.win_id).then_some(tid))
+                        .collect();
+                    matching.sort_unstable();
+                    for tid in matching {
+                        if let Some(route) = self.mac_direct_touches.remove(&tid) {
+                            self.cancel_mac_direct_touch_by_id(tid, route, conn);
+                        }
+                    }
+                }
+                if self.mac_direct_touches.is_empty() && self.mac_pointer_grab.is_none() {
+                    self.mac_deferred_destroy_windows.clear();
+                }
+            }
+            GG_EV_MOUSE_DOWN => {
+                // 单指针鼠标拖拽进行中时，与直触保持互斥保护
+                if self.mac_pointer_grab.is_some() {
+                    return;
+                }
+                let tid = if ev.touch_id > 0 { ev.touch_id } else { 1 };
+                if self.mac_direct_touches.contains_key(&tid) {
+                    return;
+                }
+                let Some(role) = SurfaceRole::from_u32(ev.role) else {
+                    return;
+                };
+                let Some((wx, wy)) = self.mac_window_origin(role, ev.win_id) else {
+                    return;
+                };
+                if self.mac_direct_touches.is_empty() {
+                    self.mac_deferred_destroy_windows.clear();
+                }
+                let lx = ev.global_x - wx as f64;
+                let ly = ev.global_y - wy as f64;
+
+                match role {
+                    SurfaceRole::Ball => {
+                        if !matches!(self.ball_gesture, BallGesture::Idle) {
+                            self.mac_direct_touches.insert(
+                                tid,
+                                MacDirectTouchRoute {
+                                    source_win_id: ev.win_id,
+                                    kind: MacDirectTouchKind::Ignored,
+                                    grab_offset_x: 0.0,
+                                    grab_offset_y: 0.0,
+                                },
+                            );
+                            return;
+                        }
+                        self.mac_direct_touches.insert(
+                            tid,
+                            MacDirectTouchRoute {
+                                source_win_id: ev.win_id,
+                                kind: MacDirectTouchKind::Standard {
+                                    role,
+                                    win_id: ev.win_id,
+                                },
+                                grab_offset_x: 0.0,
+                                grab_offset_y: 0.0,
+                            },
+                        );
+                        self.on_ball_press(Some(tid), lx, ly);
+                    }
+                    SurfaceRole::Radial => {
+                        let radial_busy = !matches!(self.ball_gesture, BallGesture::Idle)
+                            || self.mac_direct_touches.values().any(|r| {
+                                matches!(
+                                    r.kind,
+                                    MacDirectTouchKind::Standard {
+                                        role: SurfaceRole::Radial,
+                                        ..
+                                    }
+                                )
+                            });
+                        self.mac_direct_touches.insert(
+                            tid,
+                            MacDirectTouchRoute {
+                                source_win_id: ev.win_id,
+                                kind: if radial_busy {
+                                    MacDirectTouchKind::Ignored
+                                } else {
+                                    MacDirectTouchKind::Standard {
+                                        role,
+                                        win_id: ev.win_id,
+                                    }
+                                },
+                                grab_offset_x: 0.0,
+                                grab_offset_y: 0.0,
+                            },
+                        );
+                        if !radial_busy {
+                            self.on_radial_tap(lx, ly, conn, qh);
+                        }
+                    }
+                    SurfaceRole::Trackpad => {
+                        let (hit, first_finger) = self
+                            .trackpad_state
+                            .as_ref()
+                            .map(|tp| (tp.zones.hit_test(lx, ly), tp.touches.is_empty()))
+                            .unwrap_or((TrackpadHit::Background, true));
+                        if first_finger {
+                            // NSTouch follows the finger independently of the cursor. Use
+                            // panel-local deltas, never a global drag tap or dissociation.
+                            self.input_engine.sync_direct_touch_target();
+                        }
+                        if hit == TrackpadHit::ScrollStrip {
+                            self.input_engine.warp_to_target();
+                        }
+                        self.mac_direct_touches.insert(
+                            tid,
+                            MacDirectTouchRoute {
+                                source_win_id: ev.win_id,
+                                kind: MacDirectTouchKind::Standard {
+                                    role,
+                                    win_id: ev.win_id,
+                                },
+                                grab_offset_x: 0.0,
+                                grab_offset_y: 0.0,
+                            },
+                        );
+                        self.on_trackpad_touch_down(tid, lx, ly, conn, qh);
+                    }
+                    SurfaceRole::Keyboard => {
+                        self.mac_direct_touches.insert(
+                            tid,
+                            MacDirectTouchRoute {
+                                source_win_id: ev.win_id,
+                                kind: MacDirectTouchKind::Standard {
+                                    role,
+                                    win_id: ev.win_id,
+                                },
+                                grab_offset_x: 0.0,
+                                grab_offset_y: 0.0,
+                            },
+                        );
+                        self.on_keyboard_touch_down(tid, lx, ly, conn, qh);
+                    }
+                    SurfaceRole::NineGrid => {
+                        self.mac_direct_touches.insert(
+                            tid,
+                            MacDirectTouchRoute {
+                                source_win_id: ev.win_id,
+                                kind: MacDirectTouchKind::Standard {
+                                    role,
+                                    win_id: ev.win_id,
+                                },
+                                grab_offset_x: 0.0,
+                                grab_offset_y: 0.0,
+                            },
+                        );
+                        self.on_nine_grid_touch_down(tid, lx, ly, conn, qh);
+                    }
+                    SurfaceRole::Agent => {
+                        let is_wheel_strip = self
+                            .agent_state
+                            .as_ref()
+                            .map(|ag| {
+                                ag.config_ui.is_none()
+                                    && ag.layout.hit_test(lx, ly) == AgentHit::ScrollStrip
+                                    && ag.layout.scroll_mode == ScrollStripMode::Wheel
+                            })
+                            .unwrap_or(false);
+                        if is_wheel_strip {
+                            self.input_engine.sync_direct_touch_target();
+                            self.input_engine.warp_to_target();
+                        }
+                        self.mac_direct_touches.insert(
+                            tid,
+                            MacDirectTouchRoute {
+                                source_win_id: ev.win_id,
+                                kind: MacDirectTouchKind::Standard {
+                                    role,
+                                    win_id: ev.win_id,
+                                },
+                                grab_offset_x: 0.0,
+                                grab_offset_y: 0.0,
+                            },
+                        );
+                        self.on_agent_touch_down(tid, lx, ly, conn, qh);
+                    }
+                    SurfaceRole::Settings => {
+                        self.mac_direct_touches.insert(
+                            tid,
+                            MacDirectTouchRoute {
+                                source_win_id: ev.win_id,
+                                kind: MacDirectTouchKind::Standard {
+                                    role,
+                                    win_id: ev.win_id,
+                                },
+                                grab_offset_x: 0.0,
+                                grab_offset_y: 0.0,
+                            },
+                        );
+                        self.on_settings_touch_down(tid, lx, ly);
+                    }
+                    SurfaceRole::ContextBar => {
+                        let (hit, is_ring) = self
+                            .context_bar_state
+                            .as_ref()
+                            .map(|cb| (Some(cb.layout.hit_test(lx, ly)), cb.layout.is_ring()))
+                            .unwrap_or((None, false));
+                        let in_ball_mode = (self.quick_ring_open
+                            && self.quick_ring_anchor.is_none()
+                            && !self.ball_hidden)
+                            || (!self.quick_ring_open
+                                && !self
+                                    .config
+                                    .smart_context
+                                    .position_mode
+                                    .eq_ignore_ascii_case("cursor"));
+                        if is_ring && hit == Some(RadialHit::Center) && in_ball_mode {
+                            if !matches!(self.ball_gesture, BallGesture::Idle) {
+                                self.mac_direct_touches.insert(
+                                    tid,
+                                    MacDirectTouchRoute {
+                                        source_win_id: ev.win_id,
+                                        kind: MacDirectTouchKind::Ignored,
+                                        grab_offset_x: 0.0,
+                                        grab_offset_y: 0.0,
+                                    },
+                                );
+                                return;
+                            }
+                            if let Some((bwid, bx, by)) = self
+                                .ball_win
+                                .as_ref()
+                                .map(|bw| (bw.win_id, bw.pos.active_x, bw.pos.active_y))
+                            {
+                                let blx = ev.global_x - bx as f64;
+                                let bly = ev.global_y - by as f64;
+                                self.mac_direct_touches.insert(
+                                    tid,
+                                    MacDirectTouchRoute {
+                                        source_win_id: ev.win_id,
+                                        kind: MacDirectTouchKind::Standard {
+                                            role: SurfaceRole::Ball,
+                                            win_id: bwid,
+                                        },
+                                        grab_offset_x: 0.0,
+                                        grab_offset_y: 0.0,
+                                    },
+                                );
+                                self.on_ball_press_ext(Some(tid), blx, bly, true);
+                            }
+                        } else {
+                            self.mac_direct_touches.insert(
+                                tid,
+                                MacDirectTouchRoute {
+                                    source_win_id: ev.win_id,
+                                    kind: MacDirectTouchKind::Standard {
+                                        role,
+                                        win_id: ev.win_id,
+                                    },
+                                    grab_offset_x: 0.0,
+                                    grab_offset_y: 0.0,
+                                },
+                            );
+                            self.on_context_bar_touch_down(tid, lx, ly, conn, qh);
+                        }
+                    }
+                    SurfaceRole::SelHandleStart | SurfaceRole::SelHandleEnd => {
+                        let already_dragging = self
+                            .selection_handles_state
+                            .as_ref()
+                            .is_some_and(|sh| sh.dragging_start.is_some())
+                            || self.mac_direct_touches.values().any(|r| {
+                                matches!(r.kind, MacDirectTouchKind::SelectionHandle { .. })
+                            });
+                        if already_dragging {
+                            self.mac_direct_touches.insert(
+                                tid,
+                                MacDirectTouchRoute {
+                                    source_win_id: ev.win_id,
+                                    kind: MacDirectTouchKind::Ignored,
+                                    grab_offset_x: 0.0,
+                                    grab_offset_y: 0.0,
+                                },
+                            );
+                            return;
+                        }
+                        let is_start = role == SurfaceRole::SelHandleStart;
+                        self.touch_activity();
+                        if let Some(sh) = &mut self.selection_handles_state {
+                            sh.dragging_start = Some(is_start);
+                            if is_start {
+                                sh.start_win.needs_redraw = true;
+                            } else {
+                                sh.end_win.needs_redraw = true;
+                            }
+                            let b = sh.bounds;
+                            let (anchor_x, anchor_y, target_x, target_y) = if is_start {
+                                (
+                                    (b.end_x - 2.0).max(2.0),
+                                    b.end_mid_y,
+                                    b.start_x,
+                                    b.start_mid_y,
+                                )
+                            } else {
+                                (
+                                    b.start_x + 2.0,
+                                    b.start_mid_y,
+                                    b.end_x,
+                                    b.end_mid_y,
+                                )
+                            };
+                            if !cfg!(test) {
+                                unsafe {
+                                    crate::macos::gg_macos_selection_drag_begin(
+                                        anchor_x,
+                                        anchor_y,
+                                        target_x,
+                                        target_y,
+                                        is_start,
+                                    );
+                                }
+                            }
+                            self.mac_direct_touches.insert(
+                                tid,
+                                MacDirectTouchRoute {
+                                    source_win_id: ev.win_id,
+                                    kind: MacDirectTouchKind::SelectionHandle { is_start },
+                                    grab_offset_x: lx,
+                                    grab_offset_y: ly,
+                                },
+                            );
+                        }
+                    }
+                    SurfaceRole::HomeBar | SurfaceRole::HomeBarHud => {}
+                }
+            }
+            GG_EV_MOUSE_DRAGGED => {
+                let tid = if ev.touch_id > 0 { ev.touch_id } else { 1 };
+                let Some(route) = self.mac_direct_touches.get(&tid).copied() else {
+                    return;
+                };
+                if route.source_win_id != ev.win_id {
+                    return;
+                }
+                if matches!(
+                    route.kind,
+                    MacDirectTouchKind::Standard {
+                        role: SurfaceRole::Ball,
+                        ..
+                    }
+                ) && matches!(
+                    self.ball_gesture,
+                    BallGesture::Pressed {
+                        touch_id: Some(btid),
+                        ..
+                    } if btid == tid
+                ) {
+                    self.advance_ball_long_press(Instant::now(), qh);
+                }
+
+                match route.kind {
+                    MacDirectTouchKind::Standard { role, win_id } => {
+                        let Some((wx, wy)) = self.mac_window_origin(role, win_id) else {
+                            return;
+                        };
+                        let lx = ev.global_x - wx as f64;
+                        let ly = ev.global_y - wy as f64;
+                        match role {
+                            SurfaceRole::Ball => self.on_ball_motion(Some(tid), lx, ly, conn, qh),
+                            SurfaceRole::Trackpad => {
+                                self.on_trackpad_touch_motion(tid, lx, ly, conn, qh)
+                            }
+                            SurfaceRole::Keyboard => {
+                                self.on_keyboard_touch_motion(tid, lx, ly, conn, qh)
+                            }
+                            SurfaceRole::NineGrid => {
+                                self.on_nine_grid_touch_motion(tid, lx, ly, conn, qh)
+                            }
+                            SurfaceRole::Agent => {
+                                self.on_agent_touch_motion(tid, lx, ly, conn, qh)
+                            }
+                            SurfaceRole::Settings => {
+                                self.on_settings_touch_motion(tid, lx, ly, conn, qh)
+                            }
+                            SurfaceRole::ContextBar => {
+                                self.on_context_bar_touch_motion(tid, lx, ly)
+                            }
+                            SurfaceRole::Radial
+                            | SurfaceRole::SelHandleStart
+                            | SurfaceRole::SelHandleEnd
+                            | SurfaceRole::HomeBar
+                            | SurfaceRole::HomeBarHud => {}
+                        }
+                    }
+                    MacDirectTouchKind::SelectionHandle { is_start } => {
+                        let raw_wx = (ev.global_x - route.grab_offset_x).round() as i32;
+                        let raw_wy = (ev.global_y - route.grab_offset_y).round() as i32;
+                        let (cx, cy) = self.clamp_handle_origin(raw_wx, raw_wy);
+                        if let Some(sh) = &mut self.selection_handles_state {
+                            if is_start {
+                                sh.start_win.request_move(cx, cy, conn, qh);
+                            } else {
+                                sh.end_win.request_move(cx, cy, conn, qh);
+                            }
+                        }
+                        let (tip_x, tip_y) =
+                            selection_handle_tip_from_window(cx as f64, cy as f64, is_start);
+                        let text_y = (tip_y - 9.0).max(4.0);
+                        if !cfg!(test) {
+                            unsafe {
+                                crate::macos::gg_macos_selection_drag_move(
+                                    tip_x, text_y, is_start,
+                                );
+                            }
+                        }
+                    }
+                    MacDirectTouchKind::Ignored => {}
+                }
+            }
+            GG_EV_MOUSE_UP => {
+                let tid = if ev.touch_id > 0 { ev.touch_id } else { 1 };
+                let matches_source = self
+                    .mac_direct_touches
+                    .get(&tid)
+                    .is_some_and(|r| r.source_win_id == ev.win_id);
+                if !matches_source {
+                    return;
+                }
+                let Some(route) = self.mac_direct_touches.remove(&tid) else {
+                    return;
+                };
+                if matches!(
+                    route.kind,
+                    MacDirectTouchKind::Standard {
+                        role: SurfaceRole::Ball,
+                        ..
+                    }
+                ) && matches!(
+                    self.ball_gesture,
+                    BallGesture::Pressed {
+                        touch_id: Some(btid),
+                        ..
+                    } if btid == tid
+                ) {
+                    self.advance_ball_long_press(Instant::now(), qh);
+                }
+
+                match route.kind {
+                    MacDirectTouchKind::Standard { role, .. } => match role {
+                        SurfaceRole::Ball => {
+                            if matches!(
+                                self.ball_gesture,
+                                BallGesture::RadialHold {
+                                    touch_id: Some(btid),
+                                    ..
+                                } if btid == tid
+                            ) {
+                                if let Some(bw) = &self.ball_win {
+                                    let lx = ev.global_x - bw.pos.active_x as f64;
+                                    let ly = ev.global_y - bw.pos.active_y as f64;
+                                    self.on_ball_motion(Some(tid), lx, ly, conn, qh);
+                                }
+                            }
+                            self.on_ball_release(Some(tid), conn, qh);
+                        }
+                        SurfaceRole::Trackpad => {
+                            let coalesced = self.trackpad_state.as_ref().and_then(|tp| {
+                                let p = tp.touches.get(&tid)?;
+                                if !(p.zone.is_shortcut()
+                                    || matches!(
+                                        p.zone,
+                                        TrackpadHit::MainPad | TrackpadHit::ScrollStrip
+                                    ))
+                                {
+                                    return None;
+                                }
+                                let lx = ev.global_x - tp.window.pos.active_x as f64;
+                                let ly = ev.global_y - tp.window.pos.active_y as f64;
+                                if (lx - p.last_lx).abs() > 1e-6 || (ly - p.last_ly).abs() > 1e-6 {
+                                    Some((lx, ly))
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some((lx, ly)) = coalesced {
+                                self.on_trackpad_touch_motion(tid, lx, ly, conn, qh);
+                            }
+                            self.on_trackpad_touch_up(tid, conn, qh);
+                        }
+                        SurfaceRole::Keyboard => self.on_keyboard_touch_up(tid, qh),
+                        SurfaceRole::NineGrid => self.on_nine_grid_touch_up(tid, conn, qh),
+                        SurfaceRole::Agent => self.on_agent_touch_up(tid, conn, qh),
+                        SurfaceRole::Settings => self.on_settings_touch_up(tid, conn, qh),
+                        SurfaceRole::ContextBar => self.on_context_bar_touch_up(tid, conn, qh),
+                        SurfaceRole::Radial
+                        | SurfaceRole::SelHandleStart
+                        | SurfaceRole::SelHandleEnd
+                        | SurfaceRole::HomeBar
+                        | SurfaceRole::HomeBarHud => {}
+                    },
+                    MacDirectTouchKind::SelectionHandle { is_start } => {
+                        let mut final_tip = None;
+                        if let Some(sh) = &mut self.selection_handles_state {
+                            sh.dragging_start = None;
+                            let win = if is_start {
+                                sh.start_win.needs_redraw = true;
+                                &sh.start_win
+                            } else {
+                                sh.end_win.needs_redraw = true;
+                                &sh.end_win
+                            };
+                            final_tip = Some(selection_handle_tip_from_window(
+                                win.pos.target_x as f64,
+                                win.pos.target_y as f64,
+                                is_start,
+                            ));
+                        }
+                        if let Some((tip_x, tip_y)) = final_tip {
+                            if !cfg!(test) {
+                                unsafe {
+                                    crate::macos::gg_macos_selection_drag_end(
+                                        tip_x,
+                                        (tip_y - 9.0).max(4.0),
+                                        is_start,
+                                    );
+                                }
+                            }
+                        }
+                        self.refresh_platform_context(qh);
+                        self.pending_context_refresh_at =
+                            Some(Instant::now() + Duration::from_millis(85));
+                    }
+                    MacDirectTouchKind::Ignored => {}
+                }
+
+                if self.mac_direct_touches.is_empty() && self.mac_pointer_grab.is_none() {
+                    self.mac_deferred_destroy_windows.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn handle_macos_event(
         &mut self,
         ev: crate::macos::GgMacRawEvent,
@@ -10958,28 +12081,49 @@ impl AppState {
         qh: &QueueHandle<Self>,
     ) {
         use crate::macos::{
-            GG_EDGE_ROLE_BOTTOM_HORIZ, GG_EDGE_ROLE_BOTTOM_UP, GG_EDGE_ROLE_FS_WAKE_HINT,
-            GG_EV_CONTEXT_CHANGED, GG_EV_EDGE_GESTURE_BEGIN, GG_EV_EDGE_GESTURE_CANCEL,
-            GG_EV_EDGE_GESTURE_END, GG_EV_EDGE_GESTURE_HOLD, GG_EV_EDGE_GESTURE_UPDATE,
-            GG_EV_EXTERNAL_MOUSE_DOWN, GG_EV_KEY_CAPTURED, GG_EV_MOUSE_DOWN, GG_EV_MOUSE_DRAGGED,
-            GG_EV_MOUSE_MOVED, GG_EV_MOUSE_UP, GG_EV_RIGHT_MOUSE_DOWN, GG_EV_SCREEN_CHANGED,
-            GG_EV_SCROLL_WHEEL, GG_EV_TOUCH_SELECT_FINISHED, GG_EV_TRAY_CHECK_UPDATE,
+            GG_DIRECT_TOUCH, GG_EDGE_ROLE_BOTTOM_HORIZ, GG_EDGE_ROLE_BOTTOM_UP,
+            GG_EDGE_ROLE_FS_WAKE_HINT, GG_EV_CONTEXT_CHANGED, GG_EV_EDGE_GESTURE_BEGIN,
+            GG_EV_EDGE_GESTURE_CANCEL, GG_EV_EDGE_GESTURE_END, GG_EV_EDGE_GESTURE_HOLD,
+            GG_EV_EDGE_GESTURE_UPDATE, GG_EV_EXTERNAL_MOUSE_DOWN, GG_EV_KEYBOARD_BOUNDS,
+            GG_EV_KEY_CAPTURED, GG_EV_MOUSE_DOWN, GG_EV_MOUSE_DRAGGED, GG_EV_MOUSE_MOVED,
+            GG_EV_MOUSE_UP, GG_EV_RIGHT_MOUSE_DOWN, GG_EV_SCREEN_CHANGED, GG_EV_SCROLL_WHEEL,
+            GG_EV_TOUCH_CANCEL, GG_EV_TOUCH_SELECT_FINISHED, GG_EV_TRAY_CHECK_UPDATE,
             GG_EV_TRAY_MISSION_CONTROL, GG_EV_TRAY_OPEN_AGENT_CONFIG,
             GG_EV_TRAY_OPEN_CONTEXT_CONFIG, GG_EV_TRAY_OPEN_EDGE_SETTINGS,
             GG_EV_TRAY_OPEN_SETTINGS, GG_EV_TRAY_RESET_POS, GG_EV_TRAY_TOGGLE_HIDE_BALL,
-            GG_EV_TRAY_TOGGLE_PANEL, GG_DIRECT_TOUCH, GG_EV_KEYBOARD_BOUNDS, GG_EV_TOUCH_CANCEL,
+            GG_EV_TRAY_TOGGLE_PANEL,
         };
 
         let direct = ev.flags & GG_DIRECT_TOUCH != 0;
-        if matches!(ev.kind, GG_EV_MOUSE_DRAGGED | GG_EV_MOUSE_UP | GG_EV_TOUCH_CANCEL)
-            && self.mac_direct_window != direct.then_some(ev.win_id)
+        if direct {
+            if matches!(
+                ev.kind,
+                GG_EV_MOUSE_DOWN | GG_EV_MOUSE_DRAGGED | GG_EV_MOUSE_UP | GG_EV_TOUCH_CANCEL
+            ) {
+                self.handle_macos_direct_touch_event(ev, conn, qh);
+            }
+            return;
+        }
+        if matches!(ev.kind, GG_EV_TOUCH_CANCEL) {
+            return;
+        }
+        // 直触活动期间屏蔽合成或并发的非直触鼠标事件，防止双触发或误释放
+        if !self.mac_direct_touches.is_empty()
+            && matches!(
+                ev.kind,
+                GG_EV_MOUSE_DOWN
+                    | GG_EV_MOUSE_DRAGGED
+                    | GG_EV_MOUSE_UP
+                    | GG_EV_RIGHT_MOUSE_DOWN
+                    | GG_EV_SCROLL_WHEEL
+            )
         {
             return;
         }
         // A busy AppKit queue can deliver the first outward motion after the
         // deadline but before the next render tick. Resolve the hold first.
         if matches!(ev.kind, GG_EV_MOUSE_DRAGGED | GG_EV_MOUSE_UP)
-            && matches!(self.ball_gesture, BallGesture::Pressed { .. })
+            && matches!(self.ball_gesture, BallGesture::Pressed { touch_id: None, .. })
         {
             self.advance_ball_long_press(Instant::now(), qh);
         }
@@ -10991,43 +12135,6 @@ impl AppState {
                     width: ev.width as i32,
                     height: ev.height as i32,
                 };
-            }
-            GG_EV_TOUCH_CANCEL => {
-                self.mac_direct_window = None;
-                self.mac_deferred_destroy_windows.clear();
-                match self.mac_pointer_grab.take() {
-                    Some(MacPointerGrab::Standard { role: SurfaceRole::Ball, .. }) => {
-                        self.ball_gesture = BallGesture::Idle;
-                        self.ball_press_from_ring_hub = false;
-                        self.close_radial_menu();
-                        if let Some(bw) = &mut self.ball_win {
-                            bw.needs_redraw = true;
-                        }
-                    }
-                    Some(MacPointerGrab::Standard { role: SurfaceRole::ContextBar, .. }) => {
-                        self.on_context_bar_touch_cancel(conn);
-                    }
-                    Some(MacPointerGrab::Standard { role: SurfaceRole::Trackpad, .. }) => {
-                        self.release_trackpad_voice(Some(conn));
-                        if let Some(tp) = &mut self.trackpad_state {
-                            if (tp.btn_left_finger_held || tp.double_tap_dragging)
-                                && !self.input_engine.drag_locked
-                            {
-                                self.input_engine.set_left_button(false);
-                            }
-                            tp.touches.remove(&-100);
-                            tp.btn_left_finger_held = false;
-                            tp.double_tap_dragging = false;
-                            tp.last_single_tap = None;
-                            tp.header_grab = None;
-                            tp.resize_grab = None;
-                            tp.touch_indicator = None;
-                            tp.window.needs_redraw = true;
-                            self.input_engine.scroll_stop();
-                        }
-                    }
-                    _ => {}
-                }
             }
             GG_EV_TRAY_TOGGLE_PANEL => {
                 if self.ball_hidden {
@@ -11092,7 +12199,10 @@ impl AppState {
                 self.reset_all_positions(conn, qh);
             }
             GG_EV_EXTERNAL_MOUSE_DOWN => {
-                if !self.input_engine.drag_locked && self.mac_pointer_grab.is_none() {
+                if !self.input_engine.drag_locked
+                    && self.mac_pointer_grab.is_none()
+                    && !self.has_active_trackpad_direct_touch()
+                {
                     self.input_engine.set_external_target(ev.global_x, ev.global_y);
                 }
                 if self.radial_state.as_ref().map(|r| r.sticky).unwrap_or(false) {
@@ -11661,7 +12771,7 @@ impl AppState {
                 }
             }
             GG_EV_MOUSE_DOWN => {
-                if self.mac_direct_window.is_some() || (direct && self.mac_pointer_grab.is_some()) {
+                if self.mac_pointer_grab.is_some() {
                     return;
                 }
                 let Some(role) = SurfaceRole::from_u32(ev.role) else {
@@ -11671,7 +12781,6 @@ impl AppState {
                     return;
                 };
                 self.mac_deferred_destroy_windows.clear();
-                self.mac_direct_window = direct.then_some(ev.win_id);
                 let lx = ev.global_x - wx as f64;
                 let ly = ev.global_y - wy as f64;
 
@@ -11693,18 +12802,6 @@ impl AppState {
                             .map(|tp| tp.zones.hit_test(lx, ly))
                             .unwrap_or(TrackpadHit::Background);
                         match hit {
-                            _ if direct => {
-                                // NSTouch follows the finger independently of the cursor. Use
-                                // panel-local deltas, never a global drag tap or dissociation.
-                                self.input_engine.sync_direct_touch_target();
-                                if hit == TrackpadHit::ScrollStrip {
-                                    self.input_engine.warp_to_target();
-                                }
-                                self.mac_pointer_grab = Some(MacPointerGrab::Standard {
-                                    role,
-                                    win_id: ev.win_id,
-                                });
-                            }
                             TrackpadHit::MainPad => {
                                 let _ = self.input_engine.begin_trackpad_capture(
                                     role as u32,
@@ -11865,14 +12962,16 @@ impl AppState {
                                     b.end_mid_y,
                                 )
                             };
-                            unsafe {
-                                crate::macos::gg_macos_selection_drag_begin(
-                                    anchor_x,
-                                    anchor_y,
-                                    target_x,
-                                    target_y,
-                                    is_start,
-                                );
+                            if !cfg!(test) {
+                                unsafe {
+                                    crate::macos::gg_macos_selection_drag_begin(
+                                        anchor_x,
+                                        anchor_y,
+                                        target_x,
+                                        target_y,
+                                        is_start,
+                                    );
+                                }
                             }
                             self.mac_pointer_grab = Some(MacPointerGrab::SelectionHandle {
                                 is_start,
@@ -12006,20 +13105,27 @@ impl AppState {
                         let (tip_x, tip_y) =
                             selection_handle_tip_from_window(cx as f64, cy as f64, is_start);
                         let text_y = (tip_y - 9.0).max(4.0);
-                        unsafe {
-                            crate::macos::gg_macos_selection_drag_move(tip_x, text_y, is_start);
+                        if !cfg!(test) {
+                            unsafe {
+                                crate::macos::gg_macos_selection_drag_move(
+                                    tip_x, text_y, is_start,
+                                );
+                            }
                         }
                     }
                     None => {}
                 }
             }
             GG_EV_MOUSE_UP => {
-                self.mac_direct_window = None;
-                let grab = self.mac_pointer_grab.take();
-                self.mac_deferred_destroy_windows.clear();
+                let Some(grab) = self.mac_pointer_grab.take() else {
+                    return;
+                };
+                if self.mac_direct_touches.is_empty() {
+                    self.mac_deferred_destroy_windows.clear();
+                }
                 self.input_engine.end_trackpad_capture();
                 match grab {
-                    Some(MacPointerGrab::Standard { role, .. }) => match role {
+                    MacPointerGrab::Standard { role, .. } => match role {
                         SurfaceRole::Ball => {
                             // AppKit may coalesce the last drag, especially on a fast flick.
                             if matches!(self.ball_gesture, BallGesture::RadialHold { .. }) {
@@ -12034,14 +13140,11 @@ impl AppState {
                         SurfaceRole::Trackpad => {
                             if let Some(tp) = &self.trackpad_state {
                                 // AppKit 可能合并最后一次移动，松手坐标也要检查是否滑出快捷键。
-                                if tp.touches.get(&-100).is_some_and(|p| {
-                                    p.zone.is_shortcut()
-                                        || (direct
-                                            && matches!(
-                                                p.zone,
-                                                TrackpadHit::MainPad | TrackpadHit::ScrollStrip
-                                            ))
-                                }) {
+                                if tp
+                                    .touches
+                                    .get(&-100)
+                                    .is_some_and(|p| p.zone.is_shortcut())
+                                {
                                     let lx = ev.global_x - tp.window.pos.active_x as f64;
                                     let ly = ev.global_y - tp.window.pos.active_y as f64;
                                     self.on_trackpad_touch_motion(-100, lx, ly, conn, qh);
@@ -12060,15 +13163,15 @@ impl AppState {
                         | SurfaceRole::HomeBar
                         | SurfaceRole::HomeBarHud => {}
                     },
-                    Some(MacPointerGrab::TrackpadMainPad { .. }) => {
+                    MacPointerGrab::TrackpadMainPad { .. } => {
                         self.on_trackpad_touch_up(-100, conn, qh);
                     }
-                    Some(MacPointerGrab::ScrollStrip {
+                    MacPointerGrab::ScrollStrip {
                         role,
                         return_cursor,
                         warped,
                         ..
-                    }) => {
+                    } => {
                         match role {
                             SurfaceRole::Trackpad => self.on_trackpad_touch_up(-100, conn, qh),
                             SurfaceRole::Agent => self.on_agent_touch_up(-100, conn, qh),
@@ -12078,7 +13181,7 @@ impl AppState {
                             self.input_engine.warp_to(return_cursor.0, return_cursor.1);
                         }
                     }
-                    Some(MacPointerGrab::SelectionHandle { is_start, .. }) => {
+                    MacPointerGrab::SelectionHandle { is_start, .. } => {
                         let mut final_tip = None;
                         if let Some(sh) = &mut self.selection_handles_state {
                             sh.dragging_start = None;
@@ -12096,19 +13199,20 @@ impl AppState {
                             ));
                         }
                         if let Some((tip_x, tip_y)) = final_tip {
-                            unsafe {
-                                crate::macos::gg_macos_selection_drag_end(
-                                    tip_x,
-                                    (tip_y - 9.0).max(4.0),
-                                    is_start,
-                                );
+                            if !cfg!(test) {
+                                unsafe {
+                                    crate::macos::gg_macos_selection_drag_end(
+                                        tip_x,
+                                        (tip_y - 9.0).max(4.0),
+                                        is_start,
+                                    );
+                                }
                             }
                         }
                         self.refresh_platform_context(qh);
                         self.pending_context_refresh_at =
                             Some(Instant::now() + Duration::from_millis(85));
                     }
-                    None => {}
                 }
             }
             _ => {}
@@ -13503,6 +14607,7 @@ mod tests {
                 width: 0,
                 height: 0,
                 scale: 2,
+                touch_id: 0,
                 flags: 0,
             },
             &conn,
@@ -13587,6 +14692,7 @@ mod tests {
                 width: 0,
                 height: 0,
                 scale: 2,
+                touch_id: 0,
                 flags: 0,
             },
             &conn,
@@ -13612,6 +14718,7 @@ mod tests {
                 width: 0,
                 height: 0,
                 scale: 2,
+                touch_id: 0,
                 flags: 0,
             },
             &conn,
