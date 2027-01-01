@@ -98,6 +98,8 @@ use crate::render::{
 };
 use crate::updater::UpdaterHandle;
 
+const PANEL_GAP: i32 = 12;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SurfaceRole {
     Ball = 0,
@@ -831,6 +833,16 @@ struct TrackpadState {
     voice_flash_until: Option<Instant>,
     touch_indicator: Option<(f32, f32)>,
     last_resize_tap_at: Option<Instant>,
+}
+
+impl TrackpadState {
+    fn placement(&self) -> PanelPlacement {
+        PanelPlacement {
+            x: self.window.pos.target_x,
+            y: self.window.pos.target_y,
+            scale: self.zones.scale as f32,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3000,7 +3012,7 @@ impl AppState {
     /// 为任意单面板或多面板组合生成首次打开时的零重叠自动平铺布局
     pub fn compute_default_layout_geometry(&self, panels: &[ModeId]) -> SavedLayoutGeometry {
         let canon = canonical_panels(panels);
-        let gap = 12i32;
+        let gap = PANEL_GAP;
         let margin_bottom = 18i32;
         let mut geom = SavedLayoutGeometry::default();
 
@@ -3246,6 +3258,47 @@ impl AppState {
         }
     }
 
+    /// 优先保留输入台原位，重叠时只移动输入台。四周都放不下才缩小它。
+    fn place_deck_around_trackpad(
+        &self,
+        mode: ModeId,
+        preferred: PanelPlacement,
+        pad: (i32, i32, u32, u32),
+    ) -> PanelPlacement {
+        let (left, top, pw, ph) = pad;
+        let (right, bottom) = (left + pw as i32, top + ph as i32);
+        let min_scale = Self::min_panel_scale(mode);
+        let mut desired = preferred.scale;
+        loop {
+            let (scale, w, h) = self.measure_panel_size(mode, desired);
+            let (w, h) = (w as i32, h as i32);
+            let (x, y) = self.clamp_rect_pos(preferred.x, preferred.y, w, h);
+            let overlap = |px: i32, py: i32| {
+                ((px + w).min(right) - px.max(left)).max(0)
+                    * ((py + h).min(bottom) - py.max(top)).max(0)
+            };
+            if overlap(x, y) == 0 {
+                return PanelPlacement { x, y, scale };
+            }
+
+            // 最小缩放下仍放不下时，选择遮挡面积最小的位置。
+            let (x, y) = [
+                (left - w - PANEL_GAP, y),
+                (right + PANEL_GAP, y),
+                (x, top - h - PANEL_GAP),
+                (x, bottom + PANEL_GAP),
+            ]
+            .into_iter()
+            .map(|(px, py)| self.clamp_rect_pos(px, py, w, h))
+            .min_by_key(|&(px, py)| (overlap(px, py), (px - x).abs() + (py - y).abs()))
+            .unwrap();
+            if overlap(x, y) == 0 || scale <= min_scale {
+                return PanelPlacement { x, y, scale };
+            }
+            desired = (scale - 0.05).max(min_scale);
+        }
+    }
+
     /// 将当前打开面板的坐标与缩放持久化到当前激活布局键下（各布局独立记忆互不覆盖）
     fn save_current_layout_geometry(&mut self) {
         let open = self.open_panels();
@@ -3259,11 +3312,7 @@ impl AppState {
         let entry = self.persist.layouts.entry(key).or_default();
 
         if let Some(tp) = &self.trackpad_state {
-            let p = PanelPlacement {
-                x: tp.window.pos.target_x,
-                y: tp.window.pos.target_y,
-                scale: tp.zones.scale as f32,
-            };
+            let p = tp.placement();
             entry.set(ModeId::Mouse, p);
             if open.as_slice() == [ModeId::Mouse] {
                 self.persist.trackpad_x = Some(p.x);
@@ -3377,6 +3426,21 @@ impl AppState {
         requested_panels: &[ModeId],
         qh: &QueueHandle<Self>,
     ) {
+        self.apply_layout_inner(layout_key, requested_panels, false, qh);
+    }
+
+    /// 开关或切换输入台时，复用仍在屏幕上的触控板。显式选择布局、重排仍走 apply_layout。
+    fn apply_panel_change(&mut self, panels: &[ModeId], qh: &QueueHandle<Self>) {
+        self.apply_layout_inner("", panels, true, qh);
+    }
+
+    fn apply_layout_inner(
+        &mut self,
+        layout_key: &str,
+        requested_panels: &[ModeId],
+        keep_trackpad: bool,
+        qh: &QueueHandle<Self>,
+    ) {
         let target_panels: Vec<ModeId> = canonical_panels(requested_panels)
             .into_iter()
             .filter(|m| self.modes.contains(*m))
@@ -3439,8 +3503,25 @@ impl AppState {
         let default_geom = self.compute_default_layout_geometry(&target_panels);
         let mut resolved_geom = saved_geom.unwrap_or_default();
 
+        // 多个输入台同时展开时仍按整套布局平铺。不要给保留的触控板发送任何移窗请求，
+        // 包括 macOS 正在临时避让外部屏幕键盘、显示位置不同于保存位置的情况。
+        let pinned = self
+            .trackpad_state
+            .as_ref()
+            .filter(|_| keep_trackpad && target_panels.len() <= 2);
+        let pad_rect = pinned.map(|tp| {
+            let w = &tp.window;
+            (w.pos.active_x, w.pos.active_y, w.logical_w, w.logical_h)
+        });
+        let preserve_saved = pinned.is_some() && resolved_geom.trackpad.is_some();
+        if let Some(tp) = pinned {
+            resolved_geom.trackpad.get_or_insert_with(|| tp.placement());
+        }
         for &panel in &target_panels {
-            let placement = resolved_geom
+            if panel == ModeId::Mouse && pad_rect.is_some() {
+                continue;
+            }
+            let mut placement = resolved_geom
                 .get(panel)
                 .or_else(|| default_geom.get(panel))
                 .unwrap_or(PanelPlacement {
@@ -3448,6 +3529,9 @@ impl AppState {
                     y: 40,
                     scale: self.configured_base_scale(panel),
                 });
+            if let Some(rect) = pad_rect {
+                placement = self.place_deck_around_trackpad(panel, placement, rect);
+            }
             let applied = match panel {
                 ModeId::Mouse => self.ensure_trackpad_window(placement, qh),
                 ModeId::Keyboard => self.ensure_keyboard_window(placement, qh),
@@ -3455,7 +3539,10 @@ impl AppState {
                 ModeId::Agent => self.ensure_agent_window(placement, qh),
                 ModeId::Ball => placement,
             };
-            resolved_geom.set(panel, applied);
+            // 临时避让不覆盖用户为显式布局保存的位置与缩放。
+            if !preserve_saved || resolved_geom.get(panel).is_none() {
+                resolved_geom.set(panel, applied);
+            }
         }
 
         self.active_layout_key = Some(clean_key.clone());
@@ -3543,27 +3630,19 @@ impl AppState {
                     }
                 })
             });
-        let cur_mouse_placement = self.trackpad_state.as_ref().map(|tp| PanelPlacement {
-            x: tp.window.pos.target_x,
-            y: tp.window.pos.target_y,
-            scale: tp.zones.scale as f32,
-        });
-
         let mut next = Vec::with_capacity(2);
         if self.is_panel_open(ModeId::Mouse) {
             next.push(ModeId::Mouse);
         }
         next.push(target);
-        let next = canonical_panels(&next);
-        let key = canonical_layout_key(&next);
-        let target_base_scale = self.configured_base_scale(target);
 
         if let Some((dx, dy)) = cur_deck_origin {
+            let target_base_scale = self.configured_base_scale(target);
             let entry = self
                 .persist
                 .layouts
-                .entry(key.clone())
-                .or_insert_with(SavedLayoutGeometry::default);
+                .entry(canonical_layout_key(&next))
+                .or_default();
             if entry.get(target).is_none() {
                 entry.set(
                     target,
@@ -3574,14 +3653,9 @@ impl AppState {
                     },
                 );
             }
-            if let Some(mp) = cur_mouse_placement {
-                if entry.get(ModeId::Mouse).is_none() {
-                    entry.set(ModeId::Mouse, mp);
-                }
-            }
         }
 
-        self.apply_layout(&key, &next, qh);
+        self.apply_panel_change(&next, qh);
     }
 
     /// 虚拟触控板顶栏 `[⌨]` 按钮：同屏一键展开或收起上次使用的三合一输入台
@@ -3592,7 +3666,7 @@ impl AppState {
             .any(|m| matches!(m, ModeId::Agent | ModeId::NineGrid | ModeId::Keyboard));
         if any_deck_open {
             if self.is_panel_open(ModeId::Mouse) {
-                self.apply_layout("mouse", &[ModeId::Mouse], qh);
+                self.apply_panel_change(&[ModeId::Mouse], qh);
             } else {
                 self.collapse_all_panels();
             }
@@ -3658,25 +3732,14 @@ impl AppState {
         } else {
             next.push(panel);
         }
-        let next = canonical_panels(&next);
-        if next.is_empty() {
-            self.collapse_all_panels();
-        } else {
-            let key = canonical_layout_key(&next);
-            self.apply_layout(&key, &next, qh);
-        }
+        self.apply_panel_change(&next, qh);
     }
 
     /// 单个面板右上角 `×`：仅关闭该面板；若还有其他并排面板则平滑切到剩余面板布局，若是最后一个面板则收起回悬浮球
     pub fn close_single_panel(&mut self, panel: ModeId, qh: &QueueHandle<Self>) {
         let mut next = self.open_panels();
         next.retain(|&m| m != panel);
-        if next.is_empty() {
-            self.collapse_all_panels();
-        } else {
-            let key = canonical_layout_key(&next);
-            self.apply_layout(&key, &next, qh);
-        }
+        self.apply_panel_change(&next, qh);
     }
 
     /// 重置当前激活布局的手动拖拽记忆，重新执行零重叠自动平铺
@@ -12632,6 +12695,26 @@ mod tests {
         let b_right = b.0 + b.2 as i32;
         let b_bottom = b.1 + b.3 as i32;
         a.0 < b_right && a_right > b.0 && a.1 < b_bottom && a_bottom > b.1
+    }
+
+    #[test]
+    fn keyboard_fits_around_a_centered_trackpad_on_a_small_screen() {
+        let mut app = AppState::new(AppConfig::default(), false, Default::default());
+        app.screen_w = 1280;
+        app.screen_h = 800;
+        let pad = (452, 254, 376, 292);
+        let preferred = PanelPlacement {
+            x: 200,
+            y: 240,
+            scale: 1.0,
+        };
+        let p = app.place_deck_around_trackpad(ModeId::Keyboard, preferred, pad);
+        let (_, w, h) = app.measure_panel_size(ModeId::Keyboard, p.scale);
+        assert!((KB_MIN_SCALE..preferred.scale).contains(&p.scale));
+        assert!(!rects_overlap(pad, (p.x, p.y, w, h)));
+        assert!(p.x >= 6 && p.y >= 6);
+        assert!(p.x + w as i32 <= app.screen_w as i32 - 6);
+        assert!(p.y + h as i32 <= app.screen_h as i32 - 6);
     }
 
     #[test]

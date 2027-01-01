@@ -39,6 +39,132 @@ fn finger(w: &LayerWindow, x: f64, y: f64) -> GgMacRawEvent {
     }
 }
 
+fn tap(app: &mut AppState, mut ev: GgMacRawEvent) {
+    send(app, ev);
+    ev.kind = GG_EV_MOUSE_UP;
+    send(app, ev);
+}
+
+#[test]
+fn trackpad_keyboard_button_keeps_the_same_touch_target_on_open_and_close() {
+    let mut app = fixture();
+    let qh = PlatformQh::new();
+    app.persist = PersistentState::default();
+    app.last_input_deck_mode = ModeId::Keyboard;
+    let solo = PanelPlacement {
+        x: 989,
+        y: 708,
+        scale: 1.0,
+    };
+    let paired = PanelPlacement {
+        x: 1001,
+        y: 622,
+        scale: 0.85,
+    };
+    let keyboard = PanelPlacement {
+        x: 121,
+        y: 692,
+        scale: 1.0,
+    };
+    app.persist
+        .layouts
+        .entry("mouse".into())
+        .or_default()
+        .trackpad = Some(solo);
+    app.persist.layouts.insert(
+        "mouse+keyboard".into(),
+        SavedLayoutGeometry {
+            trackpad: Some(paired),
+            keyboard: Some(keyboard),
+            ..Default::default()
+        },
+    );
+    app.apply_layout("mouse", &[ModeId::Mouse], &qh);
+    let tp = app.trackpad_state.as_ref().unwrap();
+    let (x, y, w, h) = tp.zones.switch_agent_btn.unwrap();
+    let button = finger(
+        &tp.window,
+        solo.x as f64 + x + w / 2.0,
+        solo.y as f64 + y + h / 2.0,
+    );
+
+    // 两次点击同一屏幕坐标，第二次必须仍然命中原来的键盘按钮。
+    for open in [true, false] {
+        tap(&mut app, button);
+        app.commit_mac_panel_positions(&qh);
+        assert_eq!(app.is_panel_open(ModeId::Keyboard), open);
+        let tp = app.trackpad_state.as_ref().unwrap();
+        assert_eq!(tp.window.win_id, button.win_id);
+        assert_eq!(
+            (tp.window.pos.active_x, tp.window.pos.active_y),
+            (solo.x, solo.y)
+        );
+        assert_eq!(tp.placement(), solo);
+        if let Some(kb) = &app.keyboard_state {
+            assert_eq!(
+                (kb.window.pos.active_x, kb.window.pos.active_y),
+                (keyboard.x, keyboard.y)
+            );
+        }
+    }
+
+    // 显式选择组合布局仍恢复它自己的位置和缩放。
+    app.apply_layout("mouse+keyboard", &[ModeId::Mouse, ModeId::Keyboard], &qh);
+    assert_eq!(app.trackpad_state.as_ref().unwrap().placement(), paired);
+    let kb = app.keyboard_state.as_ref().unwrap();
+    let (x, y, w, h) = kb.layout.close_btn;
+    let close = finger(
+        &kb.window,
+        keyboard.x as f64 + x + w / 2.0,
+        keyboard.y as f64 + y + h / 2.0,
+    );
+    tap(&mut app, close);
+    assert!(!app.is_panel_open(ModeId::Keyboard));
+    assert_eq!(app.trackpad_state.as_ref().unwrap().placement(), paired);
+}
+
+#[test]
+fn first_open_and_deck_switches_keep_a_resized_trackpad_accessible() {
+    let mut app = fixture();
+    let qh = PlatformQh::new();
+    app.persist = PersistentState::default();
+    let pad = app.ensure_trackpad_window(
+        PanelPlacement {
+            x: 200,
+            y: 650,
+            scale: 1.15,
+        },
+        &qh,
+    );
+    app.toggle_input_deck_from_trackpad(&qh);
+    for mode in [ModeId::Agent, ModeId::NineGrid, ModeId::Keyboard] {
+        if mode != ModeId::Agent {
+            app.switch_input_deck_mode(mode, &qh);
+        }
+        let tp = app.trackpad_state.as_ref().unwrap();
+        assert_eq!(tp.placement(), pad);
+        let deck = match mode {
+            ModeId::Agent => &app.agent_state.as_ref().unwrap().window,
+            ModeId::NineGrid => &app.nine_grid_state.as_ref().unwrap().window,
+            ModeId::Keyboard => &app.keyboard_state.as_ref().unwrap().window,
+            _ => unreachable!(),
+        };
+        assert!(
+            deck.pos.active_x + deck.logical_w as i32 <= pad.x
+                || deck.pos.active_y + deck.logical_h as i32 <= pad.y
+                || deck.pos.active_x >= pad.x + tp.window.logical_w as i32
+                || deck.pos.active_y >= pad.y + tp.window.logical_h as i32,
+            "{mode:?} covers the trackpad"
+        );
+    }
+    app.retile_current_layout(&qh);
+    let tiled = app.compute_default_layout_geometry(&[ModeId::Mouse, ModeId::Keyboard]);
+    assert_eq!(
+        app.trackpad_state.as_ref().unwrap().placement(),
+        tiled.trackpad.unwrap()
+    );
+}
+
 #[test]
 fn screen_change_forces_ball_frame_refresh_when_logical_position_is_unchanged() {
     let mut app = fixture();
