@@ -1238,6 +1238,7 @@ pub struct ContextSnapshot {
     pub is_desktop_surface: bool,
     pub is_terminal: bool,
     pub is_editable_input: bool,
+    pub is_secure_input: bool,
     pub has_selected_text: bool,
     pub clipboard_has_files: bool,
     pub clipboard_has_text: bool,
@@ -1271,6 +1272,7 @@ impl Default for ContextSnapshot {
             is_desktop_surface: false,
             is_terminal: false,
             is_editable_input: false,
+            is_secure_input: false,
             has_selected_text: false,
             clipboard_has_files: false,
             clipboard_has_text: false,
@@ -1526,12 +1528,13 @@ impl ContextEngine {
     fn content_signature(snap: &ContextSnapshot) -> String {
         let first_path = snap.selected_paths.first().map(String::as_str).unwrap_or("");
         format!(
-            "{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
             snap.ax_trusted,
             snap.front_pid,
             snap.is_finder,
             snap.is_desktop_surface,
             snap.is_editable_input,
+            snap.is_secure_input,
             snap.has_selected_text,
             snap.selected_file_count,
             first_path,
@@ -1540,7 +1543,8 @@ impl ContextEngine {
     }
 
     fn has_underlying_content(&self, snap: &ContextSnapshot) -> bool {
-        snap.is_editable_input
+        snap.is_secure_input
+            || snap.is_editable_input
             || snap.has_selected_text
             || (snap.is_finder
                 && (!snap.is_desktop_surface
@@ -1569,8 +1573,8 @@ impl ContextEngine {
             None
         };
 
-        // 0. 辅助功能权限未就绪时：明确提示一键前往开启授权，绝不静默失效
-        if !snap.ax_trusted {
+        // 0. 辅助功能权限未就绪时：明确提示一键前往开启授权，绝不静默失效（系统级安全输入激活时优先进入密码护盾态）
+        if !snap.ax_trusted && !snap.is_secure_input {
             self.immediate_shield = true;
             let orb = BallOrbVisual {
                 center_icon: Some('!'),
@@ -1678,7 +1682,7 @@ impl ContextEngine {
         }
 
         // 3.5 触屏单次划词就绪态：圆环保持收起不遮挡网页正文，悬浮球自身亮起翡翠绿光圈与 `🖍` 图标
-        if snap.touch_select_armed {
+        if snap.touch_select_armed && !snap.is_secure_input {
             self.orb_visual = BallOrbVisual {
                 center_icon: Some('🖍'),
                 tint: Some(ContextThemeTint::MultiSelect),
@@ -1794,7 +1798,7 @@ impl ContextEngine {
     ) -> Vec<RingSectorItem> {
         let snap = &self.last_snapshot;
         let mut items = Vec::with_capacity((radial_items.len() + 3).max(7));
-        if !cfg.enabled {
+        if !cfg.enabled || snap.is_secure_input {
             return items;
         }
 
@@ -1934,7 +1938,9 @@ impl ContextEngine {
 
         for r in radial_items {
             let act_trim = r.action.trim();
-            if act_trim.is_empty() {
+            if act_trim.is_empty()
+                || (snap.is_secure_input && is_forbidden_in_secure_input(act_trim))
+            {
                 continue;
             }
             let lower = act_trim.to_ascii_lowercase();
@@ -2078,7 +2084,11 @@ impl ContextEngine {
                     label = "↗ 打开链接".into();
                 }
             }
-            "key:ENTER" if scene == Some(ContextSceneId::TextInput) && snap.is_finder => {
+            "key:ENTER"
+                if scene == Some(ContextSceneId::TextInput)
+                    && snap.is_finder
+                    && !snap.is_secure_input =>
+            {
                 if label == "✓ 回车" {
                     label = "✓ 完成".into();
                 }
@@ -2162,6 +2172,60 @@ impl ContextEngine {
         }
     }
 
+    fn build_secure_input_sectors(
+        snap: &ContextSnapshot,
+        cfg: &SmartContextConfig,
+        keyboard_open: bool,
+    ) -> Vec<RingSectorItem> {
+        let configured = resolved_builtin_scene_items(cfg, ContextSceneId::TextInput);
+        let mut out: Vec<RingSectorItem> = configured
+            .iter()
+            .filter(|it| !is_forbidden_in_secure_input(&it.action))
+            .filter_map(|it| {
+                Self::materialize_item(
+                    Some(ContextSceneId::TextInput),
+                    it,
+                    snap,
+                    keyboard_open,
+                    false,
+                )
+            })
+            .collect();
+
+        const REQUIRED_SECURE_ACTIONS: &[(&str, &str, &str)] = &[
+            ("📋 粘贴", "paste", "primary"),
+            ("⌨ 87键", "ctx:toggle_keyboard", "normal"),
+            ("✓ 回车", "key:ENTER", "success"),
+            ("全选", "select_all", "normal"),
+            ("清空", "clear_input", "danger"),
+        ];
+        for &(label, action, style) in REQUIRED_SECURE_ACTIONS {
+            let exists = out.iter().any(|it| {
+                it.action.trim().eq_ignore_ascii_case(action)
+                    || (action == "key:ENTER"
+                        && it
+                            .action
+                            .trim()
+                            .strip_prefix("key:")
+                            .and_then(crate::action::parse_key_chord)
+                            == Some((0, crate::input::KEY_ENTER)))
+            });
+            if !exists {
+                let fallback = ContextActionItemConfig::new(label, action, style);
+                if let Some(sector) = Self::materialize_item(
+                    Some(ContextSceneId::TextInput),
+                    &fallback,
+                    snap,
+                    keyboard_open,
+                    false,
+                ) {
+                    out.push(sector);
+                }
+            }
+        }
+        out
+    }
+
     fn build_content_ring(
         snap: &ContextSnapshot,
         cfg: &SmartContextConfig,
@@ -2170,6 +2234,25 @@ impl ContextEngine {
         anchor: Option<(f64, f64)>,
         desktop_expanded: bool,
     ) -> Option<(BallOrbVisual, ContextRingModel)> {
+        // 0. 密码框与系统级 SecureEventInput 安全护盾态（含终端 sudo/ssh 等 is_editable_input 为 false 的场景）
+        if snap.is_secure_input {
+            let items = Self::build_secure_input_sectors(snap, cfg, keyboard_open);
+            let orb = BallOrbVisual {
+                center_icon: Some('🔒'),
+                tint: Some(ContextThemeTint::UndoShield),
+                badge_text: None,
+                badge_clickable_to_expand: false,
+            };
+            let ring = ContextRingModel {
+                center_icon: '🔒',
+                tag: "密码".into(),
+                tint: ContextThemeTint::UndoShield,
+                items,
+                anchor_click: anchor,
+            };
+            return Some((orb, ring));
+        }
+
         // 1. 可编辑文本输入框聚焦态
         if snap.is_editable_input && is_builtin_scene_enabled(cfg, ContextSceneId::TextInput) {
             let tag = if snap.is_finder {
@@ -2373,6 +2456,57 @@ impl ContextEngine {
     }
 }
 
+pub fn is_forbidden_in_secure_input(action: &str) -> bool {
+    let trimmed = action.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "voice"
+            | "voice_input"
+            | "copy"
+            | "cut"
+            | "ctx:toggle_nine_grid"
+            | "ctx:touch_select"
+            | "ctx:web_search"
+            | "ctx:send_to_agent"
+    ) {
+        return true;
+    }
+    if crate::action::is_action_blocked_in_secure_input(trimmed) {
+        return true;
+    }
+    if let Some(seq_body) = lower.strip_prefix("seq:") {
+        if seq_body
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(is_forbidden_in_secure_input)
+        {
+            return true;
+        }
+    }
+    if let Some(crate::modes::LayoutAction::Apply { panels, .. }) =
+        crate::modes::parse_layout_action(trimmed)
+    {
+        if panels.contains(&crate::modes::ModeId::NineGrid) {
+            return true;
+        }
+    }
+    if lower.starts_with("key:") {
+        if let Some((mods, key)) = crate::action::parse_key_chord(&trimmed[4..]) {
+            if mods == crate::input::MOD_SUPER
+                && (key == crate::input::KEY_C || key == crate::input::KEY_X)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// 从 macOS 底层桥接采集一次当前上下文快照（Linux 下返回默认空快照）
 #[cfg(target_os = "macos")]
 pub fn poll_platform_context() -> ContextSnapshot {
@@ -2414,6 +2548,7 @@ pub fn poll_platform_context() -> ContextSnapshot {
         is_desktop_surface: raw.is_desktop_surface != 0,
         is_terminal: raw.is_terminal != 0,
         is_editable_input: raw.is_editable_input != 0,
+        is_secure_input: raw.is_secure_input != 0,
         has_selected_text: raw.has_selected_text != 0,
         clipboard_has_files: raw.clipboard_has_files != 0,
         clipboard_has_text: raw.clipboard_has_text != 0,
@@ -2847,5 +2982,123 @@ mod tests {
         assert!(engine.ring.is_none());
         assert_eq!(engine.orb_visual.center_icon, Some('🖍'));
         assert_eq!(engine.orb_visual.tint, Some(ContextThemeTint::MultiSelect));
+    }
+
+    #[test]
+    fn secure_input_shows_amber_password_shield_and_filters_sensitive_sectors() {
+        let mut cfg = SmartContextConfig::default();
+        let mut engine = ContextEngine::new();
+        let t0 = Instant::now();
+
+        // 1. 浏览器 / 原生 AXSecureTextField 密码框：琥珀警示色调 + 🔒 密码标签 + 过滤敏感动作
+        let web_pwd_snap = ContextSnapshot {
+            front_pid: 610,
+            window_hash: 0x7711,
+            click_seq: 1,
+            ax_trusted: true,
+            bundle_id: "com.apple.Safari".into(),
+            app_name: "Safari".into(),
+            has_window: true,
+            is_editable_input: true,
+            is_secure_input: true,
+            display_count: 1,
+            ..ContextSnapshot::default()
+        };
+        engine.evaluate(web_pwd_snap.clone(), &cfg, false, t0);
+        assert!(!engine.immediate_shield);
+        assert_eq!(engine.orb_visual.center_icon, Some('🔒'));
+        assert_eq!(engine.orb_visual.tint, Some(ContextThemeTint::UndoShield));
+
+        let ring = engine.ring.as_ref().expect("secure password ring");
+        assert_eq!(ring.center_icon, '🔒');
+        assert_eq!(ring.tag, "密码");
+        assert_eq!(ring.tint, ContextThemeTint::UndoShield);
+
+        let actions: Vec<&str> = ring.items.iter().map(|i| i.action.as_str()).collect();
+        for required in [
+            "paste",
+            "ctx:toggle_keyboard",
+            "key:ENTER",
+            "select_all",
+            "clear_input",
+        ] {
+            assert!(
+                actions.contains(&required),
+                "secure ring must retain {required}, got {actions:?}"
+            );
+        }
+        for forbidden in ["voice", "voice_input", "ctx:toggle_nine_grid", "copy", "cut"] {
+            assert!(
+                !actions.contains(&forbidden),
+                "secure ring must filter out {forbidden}, got {actions:?}"
+            );
+        }
+
+        // 87 键全键盘已展开时，`ctx:toggle_keyboard` 扇区应呈激活高亮态
+        engine.evaluate(web_pwd_snap, &cfg, true, t0);
+        let kb_sector = engine
+            .ring
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .find(|i| i.action == "ctx:toggle_keyboard")
+            .unwrap();
+        assert_eq!(kb_sector.style, CapsuleActionStyle::ActiveToggle);
+
+        // 2. 终端 sudo / ssh 等待密码（is_editable_input = false, is_secure_input = true），
+        // 且用户自定义了含复制/剪切/语音/九宫格/文本注入的输入框与终端场景时：仍强制进入 🔒 密码态并补齐核心动作
+        cfg.scene_items.insert(
+            ContextSceneId::TextInput.config_key().into(),
+            vec![
+                ContextActionItemConfig::new("🎤 语音", "voice", "accent"),
+                ContextActionItemConfig::new("⌨ 九宫格", "ctx:toggle_nine_grid", "primary"),
+                ContextActionItemConfig::new("📋 复制", "copy", "normal"),
+                ContextActionItemConfig::new("✂ 剪切", "cut", "normal"),
+                ContextActionItemConfig::new("快捷键复制", "key:CMD+C", "normal"),
+                ContextActionItemConfig::new("灌入命令", "submit:ls -la", "normal"),
+            ],
+        );
+        cfg.app_scenes.push(CustomAppSceneConfig {
+            name: "Ghostty".into(),
+            app_match: "com.mitchellh.ghostty".into(),
+            enabled: true,
+            icon: "✦".into(),
+            items: vec![
+                ContextActionItemConfig::new("🎤 语音", "voice", "accent"),
+                ContextActionItemConfig::new("灌入提示词", "submit:git status", "primary"),
+            ],
+        });
+
+        let sudo_snap = ContextSnapshot {
+            front_pid: 612,
+            window_hash: 0x7722,
+            click_seq: 2,
+            ax_trusted: true,
+            bundle_id: "com.mitchellh.ghostty".into(),
+            app_name: "Ghostty".into(),
+            has_window: true,
+            is_terminal: true,
+            is_editable_input: false,
+            is_secure_input: true,
+            display_count: 1,
+            ..ContextSnapshot::default()
+        };
+        engine.evaluate(sudo_snap, &cfg, false, t0);
+        let sudo_ring = engine.ring.as_ref().expect("terminal sudo secure ring");
+        assert_eq!(sudo_ring.center_icon, '🔒');
+        assert_eq!(sudo_ring.tag, "密码");
+        assert_eq!(sudo_ring.tint, ContextThemeTint::UndoShield);
+        let sudo_actions: Vec<&str> = sudo_ring.items.iter().map(|i| i.action.as_str()).collect();
+        assert_eq!(
+            sudo_actions,
+            vec![
+                "paste",
+                "ctx:toggle_keyboard",
+                "key:ENTER",
+                "select_all",
+                "clear_input"
+            ]
+        );
     }
 }

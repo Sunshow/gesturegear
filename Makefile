@@ -22,7 +22,7 @@ build:
 test:
 	cargo $(CARGO_ARGS) test
 ifeq ($(UNAME_S),Darwin)
-	clang -fobjc-arc -Wno-deprecated-declarations -framework AppKit -framework ApplicationServices \
+	clang -fobjc-arc -Wno-deprecated-declarations -framework AppKit -framework Carbon -framework ApplicationServices \
 		-framework QuartzCore -framework CoreGraphics -framework Foundation macos/test_direct_touch.m \
 		-o "$(TARGET_DIR)/test_direct_touch"
 	"$(TARGET_DIR)/test_direct_touch"

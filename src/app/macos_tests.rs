@@ -842,3 +842,345 @@ fn settings_edge_page_toggles_trackpad_voice_pill_live_and_persists_config() {
 
     let _ = std::fs::remove_file(&tmp_cfg);
 }
+
+#[test]
+fn secure_input_auto_switches_nine_grid_and_trackpad_combo_preserves_last_layout_and_survives_ax_timeout() {
+    let mut app = fixture();
+    let qh = PlatformQh::new();
+    app.persist = PersistentState::default();
+
+    // 1. 单开 T9 九宫格并带有未上屏拼音缓冲 -> 聚焦密码框：清空缓冲（不上屏）并无缝切换为 87 键全键盘
+    app.apply_layout("nine_grid", &[ModeId::NineGrid], &qh);
+    assert_eq!(app.open_panels(), vec![ModeId::NineGrid]);
+    assert_eq!(app.persist.last_layout.as_deref(), Some("nine_grid"));
+    assert_eq!(app.persist.last_panels, vec![ModeId::NineGrid]);
+    assert_eq!(app.last_input_deck_mode, ModeId::NineGrid);
+
+    let now = Instant::now();
+    app.ensure_t9_engine().on_digit_key(6, now);
+    app.ensure_t9_engine().on_digit_key(4, now);
+    assert!(app.ensure_t9_engine().is_composing());
+
+    let secure_snap = ContextSnapshot {
+        front_pid: 777,
+        window_hash: 0x4411,
+        click_seq: 1,
+        ax_trusted: true,
+        bundle_id: "com.google.Chrome".into(),
+        app_name: "Google Chrome".into(),
+        has_window: true,
+        is_editable_input: true,
+        is_secure_input: true,
+        display_count: 1,
+        ..ContextSnapshot::default()
+    };
+    assert!(app.ingest_context_snapshot(secure_snap.clone()));
+    assert!(!app.ensure_t9_engine().is_composing());
+    assert!(
+        app.input_engine.test_committed_texts.is_empty(),
+        "uncommitted T9 pinyin must be discarded without pasting on password focus"
+    );
+    assert_eq!(app.open_panels(), vec![ModeId::Keyboard]);
+    assert!(app.secure_auto_switched_from_nine_grid);
+    // 持久化的 last_layout / last_panels / last_input_deck_mode 不被临时密码切换污染
+    assert_eq!(app.persist.last_layout.as_deref(), Some("nine_grid"));
+    assert_eq!(app.persist.last_panels, vec![ModeId::NineGrid]);
+    assert_eq!(app.last_input_deck_mode, ModeId::NineGrid);
+
+    let ring = app.context_engine.ring.as_ref().expect("secure ring");
+    assert_eq!(ring.tag, "密码");
+    assert_eq!(ring.tint, ContextThemeTint::UndoShield);
+    assert_eq!(
+        ring.items
+            .iter()
+            .find(|i| i.action == "ctx:toggle_keyboard")
+            .map(|i| i.style),
+        Some(crate::context::CapsuleActionStyle::ActiveToggle)
+    );
+
+    // 2. 密码框停留期间发生瞬时 ax_busy_timeout：保持 87 键全键盘与 🔒 密码稳态，绝不来回抖动跳切
+    let busy_snap = ContextSnapshot {
+        front_pid: 777,
+        window_hash: 0x4411,
+        click_seq: 1,
+        ax_trusted: true,
+        bundle_id: "com.google.Chrome".into(),
+        app_name: "Google Chrome".into(),
+        has_window: true,
+        is_editable_input: false,
+        is_secure_input: false,
+        ax_busy_timeout: true,
+        display_count: 1,
+        ..ContextSnapshot::default()
+    };
+    assert!(!app.ingest_context_snapshot(busy_snap.clone()));
+    assert!(!app.ingest_context_snapshot(busy_snap));
+    assert_eq!(app.open_panels(), vec![ModeId::Keyboard]);
+    assert!(app.secure_auto_switched_from_nine_grid);
+    assert_eq!(
+        app.context_engine.ring.as_ref().map(|r| r.tag.as_str()),
+        Some("密码")
+    );
+
+    // 3. 焦点离开密码框 -> 自动无缝恢复为 T9 九宫格并重置标志
+    let normal_snap = ContextSnapshot {
+        is_secure_input: false,
+        click_seq: 2,
+        ..secure_snap.clone()
+    };
+    assert!(app.ingest_context_snapshot(normal_snap.clone()));
+    assert_eq!(app.open_panels(), vec![ModeId::NineGrid]);
+    assert!(!app.secure_auto_switched_from_nine_grid);
+    assert_eq!(app.persist.last_layout.as_deref(), Some("nine_grid"));
+
+    // 4. 同屏组合 `Mouse + NineGrid` -> `Mouse + Keyboard` -> `Mouse + NineGrid`（保持触控板原位且不污染 last_layout）
+    app.apply_layout("mouse+nine_grid", &[ModeId::Mouse, ModeId::NineGrid], &qh);
+    assert_eq!(app.open_panels(), vec![ModeId::Mouse, ModeId::NineGrid]);
+    assert_eq!(app.persist.last_layout.as_deref(), Some("mouse+nine_grid"));
+    let pad_before = app.trackpad_state.as_ref().unwrap().placement();
+
+    assert!(app.ingest_context_snapshot(secure_snap.clone()));
+    assert_eq!(app.open_panels(), vec![ModeId::Mouse, ModeId::Keyboard]);
+    assert!(app.secure_auto_switched_from_nine_grid);
+    assert_eq!(app.trackpad_state.as_ref().unwrap().placement(), pad_before);
+    assert_eq!(app.persist.last_layout.as_deref(), Some("mouse+nine_grid"));
+
+    assert!(app.ingest_context_snapshot(normal_snap.clone()));
+    assert_eq!(app.open_panels(), vec![ModeId::Mouse, ModeId::NineGrid]);
+    assert!(!app.secure_auto_switched_from_nine_grid);
+    assert_eq!(app.trackpad_state.as_ref().unwrap().placement(), pad_before);
+    assert_eq!(app.persist.last_layout.as_deref(), Some("mouse+nine_grid"));
+
+    // 5. 用户在密码框期间主动手动关掉 87 键键盘或手动切换形态 -> 清除标志，失焦后不再乱跳
+    app.apply_layout("nine_grid", &[ModeId::NineGrid], &qh);
+    assert!(app.ingest_context_snapshot(secure_snap.clone()));
+    assert_eq!(app.open_panels(), vec![ModeId::Keyboard]);
+    app.close_single_panel(ModeId::Keyboard, &qh);
+    assert!(!app.secure_auto_switched_from_nine_grid);
+    assert!(app.open_panels().is_empty());
+    assert_eq!(app.persist.last_layout.as_deref(), Some("nine_grid"));
+    assert!(app.ingest_context_snapshot(normal_snap.clone()));
+    assert!(
+        app.open_panels().is_empty(),
+        "leaving password box after manual close must not reopen NineGrid"
+    );
+
+    app.apply_layout("nine_grid", &[ModeId::NineGrid], &qh);
+    assert!(app.ingest_context_snapshot(secure_snap.clone()));
+    assert_eq!(app.open_panels(), vec![ModeId::Keyboard]);
+    app.switch_input_deck_mode(ModeId::Agent, &qh);
+    assert!(!app.secure_auto_switched_from_nine_grid);
+    assert_eq!(app.open_panels(), vec![ModeId::Agent]);
+    assert!(app.ingest_context_snapshot(normal_snap));
+    assert_eq!(
+        app.open_panels(),
+        vec![ModeId::Agent],
+        "leaving password box after manual switch to Agent must keep Agent"
+    );
+
+    // 6. GestureGear 自身设置中心内部文本编辑不受外部 is_secure_input 抢断，退出编辑后若外部仍处于安全态再平滑切换
+    app.apply_layout("nine_grid", &[ModeId::NineGrid], &qh);
+    app.open_settings_at_nav(&qh, SettingsNavTarget::GlobalRing, true);
+    app.start_settings_field_edit(
+        SettingsEditField::ItemLabel,
+        Some("初始".into()),
+        &PlatformConn,
+        &qh,
+    );
+    assert!(app.is_settings_editing());
+    assert!(app.ingest_context_snapshot(secure_snap));
+    assert_eq!(
+        app.open_panels(),
+        vec![ModeId::NineGrid],
+        "internal settings editing must keep NineGrid active even if background secure input is set"
+    );
+    app.dispatch_t9_output(T9Output::CommitText("标签".into()), &PlatformConn, &qh);
+    assert_eq!(
+        app.settings_state
+            .as_ref()
+            .and_then(|st| st.view.editing.as_ref().map(|(_, s)| s.as_str())),
+        Some("初始标签")
+    );
+    assert!(app.input_engine.test_committed_texts.is_empty());
+
+    app.finish_settings_text_edit();
+    assert!(!app.is_settings_editing());
+    assert_eq!(
+        app.open_panels(),
+        vec![ModeId::Keyboard],
+        "finishing internal settings edit while external secure input remains active should switch to 87-key Keyboard"
+    );
+    assert!(app.secure_auto_switched_from_nine_grid);
+}
+
+#[test]
+fn secure_input_releases_active_voice_blocks_agent_text_injection_and_blocks_clipboard_and_user_dict() {
+    let mut app = fixture();
+    let conn = PlatformConn;
+    let qh = PlatformQh::new();
+
+    let normal_term = ContextSnapshot {
+        front_pid: 815,
+        window_hash: 0x9100,
+        click_seq: 1,
+        ax_trusted: true,
+        bundle_id: "com.mitchellh.ghostty".into(),
+        app_name: "Ghostty".into(),
+        has_window: true,
+        is_terminal: true,
+        is_secure_input: false,
+        display_count: 1,
+        ..ContextSnapshot::default()
+    };
+    let sudo_term = ContextSnapshot {
+        is_secure_input: true,
+        click_seq: 2,
+        ..normal_term.clone()
+    };
+
+    // 1. Hold 语音模式：按住触控板语音胶囊录音中 -> 进入 sudo 安全态立即自动释放语音按键，且安全态下拒绝触发语音
+    app.apply_layout("mouse+agent", &[ModeId::Mouse, ModeId::Agent], &qh);
+    assert!(app.ingest_context_snapshot(normal_term.clone()));
+    let (tp_win, tp_vx, tp_vy) = {
+        let tp = app.trackpad_state.as_ref().unwrap();
+        let vr = tp.zones.voice_btn.expect("trackpad voice btn");
+        (
+            tp.window.win_id,
+            tp.window.pos.active_x as f64 + vr.0 + vr.2 * 0.5,
+            tp.window.pos.active_y as f64 + vr.1 + vr.3 * 0.5,
+        )
+    };
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_DOWN,
+            role: SurfaceRole::Trackpad as u32,
+            win_id: tp_win,
+            global_x: tp_vx,
+            global_y: tp_vy,
+            flags: GG_DIRECT_TOUCH | 1,
+            ..Default::default()
+        },
+    );
+    assert!(app.input_engine.is_holding_chord());
+    assert!(app.trackpad_state.as_ref().unwrap().voice_touch_id.is_some());
+
+    // 进入终端 sudo 安全态 -> 立即释放按住的语音键
+    assert!(app.ingest_context_snapshot(sudo_term.clone()));
+    assert!(!app.input_engine.is_holding_chord());
+    assert!(app.trackpad_state.as_ref().unwrap().voice_touch_id.is_none());
+    // 清理上一轮手指抓持后在安全态下再次尝试触发语音 -> 严禁触发
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_TOUCH_CANCEL,
+            role: SurfaceRole::Trackpad as u32,
+            win_id: tp_win,
+            flags: GG_DIRECT_TOUCH | 1,
+            ..Default::default()
+        },
+    );
+    assert!(!app.trigger_voice_down(&conn, &qh));
+    assert!(!app.input_engine.is_holding_chord());
+
+    // 2. Tap 语音模式：点按开启持续录音态 -> 进入 sudo 安全态立即发送停止并退出录音高亮
+    assert!(app.ingest_context_snapshot(normal_term.clone()));
+    app.config.agent.voice_mode = "tap".into();
+    app.input_engine.test_key_chords.clear();
+    let _ = app.trigger_voice_down(&conn, &qh);
+    assert!(app.voice_tap_recording);
+    assert_eq!(app.input_engine.test_key_chords.len(), 1);
+
+    assert!(app.ingest_context_snapshot(sudo_term.clone()));
+    assert!(!app.voice_tap_recording);
+    assert!(!app.context_engine.voice_recording_active);
+    assert_eq!(
+        app.input_engine.test_key_chords.len(),
+        2,
+        "entering secure input during tap-to-talk must emit stop key tap"
+    );
+    assert!(!app.trigger_voice_down(&conn, &qh));
+    assert!(!app.voice_tap_recording);
+    assert_eq!(app.input_engine.test_key_chords.len(), 2);
+
+    // 3. Agent 操控台卡片点击：安全态下严禁执行 submit: / draft: 文本注入，但保留普通控制键（如 Ctrl+C / Enter）
+    app.config.agent.profiles[0].zones[0].items[0].action = "submit:claude --dangerously-skip".into();
+    app.config.agent.profiles[0].zones[0].items[1].action = "draft:long prompt text".into();
+    app.refresh_agent_layout();
+    app.input_engine.test_injected_texts.clear();
+
+    let (ag_win, c0_pt, c1_pt) = {
+        let ag = app.agent_state.as_ref().unwrap();
+        let left_n = app.config.agent.profiles[0].left_zone.items.len();
+        let r0 = ag.layout.cards[left_n].rect;
+        let r1 = ag.layout.cards[left_n + 1].rect;
+        let ox = ag.window.pos.active_x as f64;
+        let oy = ag.window.pos.active_y as f64;
+        (
+            ag.window.win_id,
+            (ox + r0.0 + r0.2 * 0.5, oy + r0.1 + r0.3 * 0.5),
+            (ox + r1.0 + r1.2 * 0.5, oy + r1.1 + r1.3 * 0.5),
+        )
+    };
+    for (gx, gy) in [c0_pt, c1_pt] {
+        tap(
+            &mut app,
+            GgMacRawEvent {
+                kind: GG_EV_MOUSE_DOWN,
+                role: SurfaceRole::Agent as u32,
+                win_id: ag_win,
+                global_x: gx,
+                global_y: gy,
+                flags: GG_DIRECT_TOUCH | 1,
+                ..Default::default()
+            },
+        );
+    }
+    assert!(
+        app.input_engine.test_injected_texts.is_empty(),
+        "Agent submit: and draft: cards must be blocked while terminal sudo secure input is active"
+    );
+
+    // 4. 外部安全态下严禁 T9 文本写剪贴板（gg_macos_commit_text_utf8）且严禁写入 t9_user.tsv
+    let tmp_tsv = std::env::temp_dir().join(format!(
+        "gesturegear-test-app-t9-secure-{}.tsv",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp_tsv);
+    {
+        let eng = app.ensure_t9_engine();
+        eng.user_dict = crate::t9_engine::UserT9Dict::new_in_memory();
+        assert!(eng.suppress_user_dict_learning);
+        let t0 = Instant::now();
+        for d in [6, 4, 4, 2, 6] {
+            eng.on_digit_key(d, t0);
+        }
+        let out = eng.commit_candidate(0);
+        assert_eq!(eng.user_dict.boost_for_word("你好"), 0);
+        app.dispatch_t9_output(out, &conn, &qh);
+    }
+    assert!(
+        app.input_engine.test_committed_texts.is_empty(),
+        "external T9 text commit via pasteboard must be blocked in secure input"
+    );
+    assert!(!tmp_tsv.exists());
+
+    // 5. 退出 sudo 安全态后，点击同一张 Agent submit: 卡片恢复正常注入
+    assert!(app.ingest_context_snapshot(normal_term));
+    tap(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_DOWN,
+            role: SurfaceRole::Agent as u32,
+            win_id: ag_win,
+            global_x: c0_pt.0,
+            global_y: c0_pt.1,
+            flags: GG_DIRECT_TOUCH | 1,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        app.input_engine.test_injected_texts,
+        vec![("claude --dangerously-skip".into(), true)]
+    );
+}

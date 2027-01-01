@@ -28,6 +28,18 @@ int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+
+        // Verify Carbon SecureEventInput linkage and C-level pasteboard firewall under secure input.
+        (void)gg_macos_is_secure_event_input_enabled();
+        NSInteger before_cc = [NSPasteboard generalPasteboard].changeCount;
+        g_last_queried_secure_input = true;
+        bool pasted_under_secure = gg_macos_commit_text_utf8((const uint8_t *)"secret", 6);
+        g_last_queried_secure_input = false;
+        if (pasted_under_secure || [NSPasteboard generalPasteboard].changeCount != before_cc) {
+            fprintf(stderr, "gg_macos_commit_text_utf8 must reject pasteboard writes during secure input\n");
+            return 1;
+        }
+
         GGView *view = [[GGView alloc] initWithFrame:NSMakeRect(0, 0, 68, 68)];
         GGDirectTouch *recognizer = [[GGDirectTouch alloc] initWithTarget:nil action:nil];
         recognizer.allowedTouchTypes = NSTouchTypeMaskDirect;
