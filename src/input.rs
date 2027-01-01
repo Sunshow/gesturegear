@@ -1222,6 +1222,8 @@ pub struct VirtualInputEngine {
     pub has_external_target: bool,
     mouse_dissociated: bool,
     last_click: Option<(Instant, u32, f64, f64, i64)>,
+    #[cfg(test)]
+    pub(crate) key_events: Vec<(u16, bool, u64)>,
     scroll_acc_x: f64,
     scroll_acc_y: f64,
     vk_down_keys: Vec<u32>,
@@ -1245,6 +1247,8 @@ impl VirtualInputEngine {
             has_external_target: false,
             mouse_dissociated: false,
             last_click: None,
+            #[cfg(test)]
+            key_events: Vec::new(),
             scroll_acc_x: 0.0,
             scroll_acc_y: 0.0,
             vk_down_keys: Vec::new(),
@@ -1395,14 +1399,19 @@ impl VirtualInputEngine {
         flags
     }
 
-    fn emit_key(&self, keycode: u32, down: bool, is_repeat: bool) {
+    fn emit_key(&mut self, keycode: u32, down: bool, is_repeat: bool) {
         let Some(cg_kc) = evdev_to_macos_keycode(keycode) else {
             return;
         };
         let is_mod = is_macos_modifier_key(keycode);
         let flags = self.compute_cg_flags();
-        unsafe {
-            crate::macos::gg_macos_key_event(cg_kc, down, is_repeat, is_mod, flags);
+        // 单元测试在系统注入边界记录事件，避免按键发送到开发者的前台应用。
+        #[cfg(test)]
+        self.key_events.push((cg_kc, down, flags));
+        if !cfg!(test) {
+            unsafe {
+                crate::macos::gg_macos_key_event(cg_kc, down, is_repeat, is_mod, flags);
+            }
         }
     }
 

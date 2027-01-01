@@ -94,7 +94,7 @@ impl Default for EdgeGestureConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextActionItemConfig {
-    /// 环状扇区显示短名称（如 "👁 预览"、"打开 Cursor"、"隐藏文件"）
+    /// 圆环扇区或触控板快捷键的显示短名称
     pub label: String,
     /// 触发动作（支持内置 "ctx:*"、"copy"/"paste"、"key:CMD+SHIFT+."、"submit:..."、"draft:..."、"exec:..."、"seq:..."）
     pub action: String,
@@ -432,6 +432,10 @@ pub struct TrackpadConfig {
     /// 是否在虚拟触控板顶栏显示语音输入胶囊按键（默认 true，可在偏好设置「触控与小白条」中关闭）
     #[serde(default = "default_true")]
     pub show_voice_button: bool,
+    /// 关闭时保留已配置的按键和顺序。
+    pub show_shortcut_bar: bool,
+    /// 触控板顶栏下方的独立快捷键，留空时不占空间。
+    pub shortcuts: Vec<ContextActionItemConfig>,
     /// 右侧单指滚轮条宽度（逻辑像素）
     pub scroll_strip_width: f64,
     /// 虚拟触控板初始缩放倍率 (0.55 ~ 1.90)
@@ -801,6 +805,14 @@ impl Default for AppConfig {
     }
 }
 
+pub const DEFAULT_TRACKPAD_SHORTCUTS: [(&str, &str, &str); 5] = [
+    ("Esc", "key:ESC", "normal"),
+    ("复制", "copy", "normal"),
+    ("粘贴", "paste", "normal"),
+    ("截图", "screenshot", "normal"),
+    ("回车", "key:ENTER", "primary"),
+];
+
 impl Default for TrackpadConfig {
     fn default() -> Self {
         Self {
@@ -811,6 +823,11 @@ impl Default for TrackpadConfig {
             scroll_speed: 1.0,
             natural_scroll: true,
             show_voice_button: true,
+            show_shortcut_bar: true,
+            shortcuts: DEFAULT_TRACKPAD_SHORTCUTS
+                .into_iter()
+                .map(|(label, action, style)| ContextActionItemConfig::new(label, action, style))
+                .collect(),
             scroll_strip_width: 38.0,
             scale: 1.0,
             scale_step: 0.10,
@@ -1892,6 +1909,48 @@ mod tests {
             let restored: AppConfig = toml::from_str(&dumped).expect("deserialize config");
             assert_eq!(restored.radial.normalized_text_direction(), expected);
         }
+    }
+
+    #[test]
+    fn trackpad_shortcuts_default_for_legacy_configs_and_round_trip_independently() {
+        let legacy: AppConfig =
+            toml::from_str("[trackpad]\nsensitivity = 1.5\nshow_voice_button = false").unwrap();
+        assert!(legacy.trackpad.show_shortcut_bar);
+        assert_eq!(legacy.trackpad.sensitivity, 1.5);
+        assert!(!legacy.trackpad.show_voice_button);
+        assert_eq!(
+            legacy
+                .trackpad
+                .shortcuts
+                .iter()
+                .map(|item| item.action.as_str())
+                .collect::<Vec<_>>(),
+            ["key:ESC", "copy", "paste", "screenshot", "key:ENTER"]
+        );
+
+        let mut cfg: AppConfig = toml::from_str(
+            r#"
+            [trackpad]
+            show_shortcut_bar = false
+            shortcuts = [
+                { label = "撤销", action = "undo" },
+                { label = "发送", action = "key:CMD+ENTER", style = "success" },
+            ]
+        "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.trackpad.shortcuts[0].style, "normal");
+        let restored: AppConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert!(!restored.trackpad.show_shortcut_bar);
+        assert_eq!(restored.trackpad.shortcuts, cfg.trackpad.shortcuts);
+        assert_eq!(
+            restored.keyboard.shortcuts.len(),
+            legacy.keyboard.shortcuts.len()
+        );
+
+        cfg.trackpad.shortcuts.clear();
+        let empty: AppConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert!(empty.trackpad.shortcuts.is_empty());
     }
 
     #[test]

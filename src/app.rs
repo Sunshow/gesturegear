@@ -94,7 +94,7 @@ use crate::render::{
     HomeBarVisualState, RadialHit, RadialLayout, SettingsCenterViewState, SettingsEditField,
     SettingsHit, SettingsNavTarget, SettingsRightTab, SettingsUiLayout, TrackpadHit, TrackpadZones,
     HOME_BAR_GRAB_H, HOME_BAR_GRAB_W, HOME_BAR_WIN_H, HOME_BAR_WIN_W, SEL_HANDLE_H, SEL_HANDLE_W,
-    SETTINGS_ACTION_TEMPLATES, SETTINGS_ITEM_STYLES, THEME_PRESETS, TRACKPAD_MIN_SCALE,
+    SETTINGS_ITEM_STYLES, THEME_PRESETS, TRACKPAD_MIN_SCALE,
 };
 use crate::updater::UpdaterHandle;
 
@@ -2125,6 +2125,12 @@ impl AppState {
             }
             if tp.window.needs_redraw && tp.window.configured && !tp.window.configure_inflight {
                 let zones = tp.zones;
+                let shortcuts = &self.config.trackpad.shortcuts;
+                let pressed = tp
+                    .touches
+                    .values()
+                    .map(|p| p.zone)
+                    .find(|hit| hit.is_shortcut());
                 let left_held = self.input_engine.left_pressed;
                 let drag_locked = self.input_engine.drag_locked;
                 let right_flash = tp.right_flash_until.is_some();
@@ -2143,6 +2149,8 @@ impl AppState {
                         pixmap,
                         s,
                         &zones,
+                        shortcuts,
+                        pressed,
                         left_held,
                         drag_locked,
                         right_flash,
@@ -5250,9 +5258,6 @@ impl AppState {
             "en" | "english"
         );
         let t9_flick = self.config.nine_grid.flick_up_number;
-        let tp_sens = self.config.trackpad.sensitivity;
-        let tp_nat = self.config.trackpad.natural_scroll;
-        let tp_voice = self.config.trackpad.show_voice_button;
         if let Some(st) = &mut self.settings_state {
             st.view.voice_key_short = short_key;
             st.view.voice_mode_tap = mode_tap;
@@ -5267,9 +5272,7 @@ impl AppState {
             st.view.radial_text_direction = radial_text_dir;
             st.view.t9_default_en = t9_en;
             st.view.t9_flick_num = t9_flick;
-            st.view.tp_sensitivity = tp_sens;
-            st.view.tp_natural_scroll = tp_nat;
-            st.view.tp_show_voice_btn = tp_voice;
+            st.view.trackpad.clone_from(&self.config.trackpad);
             st.window.needs_redraw = true;
         }
     }
@@ -5370,22 +5373,18 @@ impl AppState {
         }
     }
 
-    fn refresh_trackpad_zones(&mut self) {
-        let show_kb_switch = self.modes.contains(ModeId::Keyboard);
-        let show_nine_grid_switch = self.modes.contains(ModeId::NineGrid);
-        let nine_grid_active = self.nine_grid_state.is_some();
-        let show_agent_switch = self.modes.contains(ModeId::Agent);
-        if let Some(tp) = &mut self.trackpad_state {
-            tp.zones = TrackpadZones::compute_all_switches(
-                &self.config.trackpad,
-                tp.zones.scale as f32,
-                show_kb_switch,
-                show_nine_grid_switch,
-                nine_grid_active,
-                show_agent_switch,
-            );
-            tp.window.needs_redraw = true;
-        }
+    fn refresh_trackpad_zones(&mut self, qh: &QueueHandle<Self>) {
+        let Some(tp) = &self.trackpad_state else {
+            return;
+        };
+        // 快捷栏向上展开，尽量保持手势区和底部鼠标键的屏幕位置。
+        let (scale, _, h) = self.measure_panel_size(ModeId::Mouse, tp.zones.scale as f32);
+        let placement = PanelPlacement {
+            x: tp.window.pos.target_x,
+            y: tp.window.pos.target_y + tp.zones.height.round() as i32 - h as i32,
+            scale,
+        };
+        self.ensure_trackpad_window(placement, qh);
     }
 
     fn release_agent_voice(&mut self, conn: Option<&Connection>) {
@@ -5689,7 +5688,7 @@ impl AppState {
             self.screen_w,
             self.screen_h,
         );
-        let zones = TrackpadZones::compute_all_switches(
+        let mut zones = TrackpadZones::compute_all_switches(
             &self.config.trackpad,
             init_scale,
             show_kb_switch,
@@ -5702,6 +5701,9 @@ impl AppState {
         let (tx, ty) = self.clamp_rect_pos(placement.x, placement.y, tw as i32, th as i32);
 
         if let Some(tp) = &mut self.trackpad_state {
+            // 布局或动作更新期间按住的旧按键不能触发同一位置的新动作。
+            tp.touches.retain(|_, p| !p.zone.is_shortcut());
+            zones.preserve_shortcut_page(&tp.zones);
             tp.zones = zones;
             tp.window.request_resize_and_move(tw, th, tx, ty);
             tp.window.needs_redraw = true;
@@ -5770,7 +5772,7 @@ impl AppState {
             return;
         }
 
-        let new_zones = TrackpadZones::compute_all_switches(
+        let mut new_zones = TrackpadZones::compute_all_switches(
             &self.config.trackpad,
             clamped_scale,
             show_kb_switch,
@@ -5786,6 +5788,8 @@ impl AppState {
             self.clamp_rect_pos(cur_x, cur_y, nw as i32, nh as i32);
 
         if let Some(tp) = &mut self.trackpad_state {
+            tp.touches.retain(|_, p| !p.zone.is_shortcut());
+            new_zones.preserve_shortcut_page(&tp.zones);
             tp.zones = new_zones;
             tp.window.request_resize_and_move(nw, nh, nx, ny);
             tp.window.needs_redraw = true;
@@ -5893,6 +5897,9 @@ impl AppState {
         desired_nav: SettingsNavTarget,
         force_switch_nav: bool,
     ) {
+        if force_switch_nav && self.is_settings_editing() {
+            self.close_config_text_keyboard();
+        }
         if let Some(st) = &mut self.settings_state {
             if force_switch_nav {
                 st.view.editing = None;
@@ -5939,9 +5946,7 @@ impl AppState {
             radial_text_direction: self.config.radial.normalized_text_direction(),
             t9_default_en: t9_en,
             t9_flick_num: self.config.nine_grid.flick_up_number,
-            tp_sensitivity: self.config.trackpad.sensitivity,
-            tp_natural_scroll: self.config.trackpad.natural_scroll,
-            tp_show_voice_btn: self.config.trackpad.show_voice_button,
+            trackpad: self.config.trackpad.clone(),
             ..SettingsCenterViewState::default()
         };
         view.clamp_for_config(&self.config.smart_context);
@@ -6052,6 +6057,16 @@ impl AppState {
     }
 
     fn read_settings_field_value(&self, nav: SettingsNavTarget, sel_idx: usize, field: SettingsEditField) -> String {
+        if nav == SettingsNavTarget::TrackpadShortcuts {
+            let Some(item) = self.config.trackpad.shortcuts.get(sel_idx) else {
+                return String::new();
+            };
+            return match field {
+                SettingsEditField::ItemLabel => item.label.clone(),
+                SettingsEditField::ItemAction => item.action.clone(),
+                _ => String::new(),
+            };
+        }
         match field {
             SettingsEditField::ItemLabel => {
                 if nav == SettingsNavTarget::GlobalRing {
@@ -6115,6 +6130,19 @@ impl AppState {
             | SettingsNavTarget::InputDeck
             | SettingsNavTarget::EdgeGestures
             | SettingsNavTarget::Updates => false,
+            SettingsNavTarget::TrackpadShortcuts => {
+                let changed = f(&mut self.config.trackpad.shortcuts);
+                if changed {
+                    // 添加动作后选中并滚动到新行时，需要使用最新的列表长度。
+                    if let Some(st) = &mut self.settings_state {
+                        st.view
+                            .trackpad
+                            .shortcuts
+                            .clone_from(&self.config.trackpad.shortcuts);
+                    }
+                }
+                changed
+            }
             SettingsNavTarget::GlobalRing => {
                 let mut list: Vec<ContextActionItemConfig> = self
                     .config
@@ -6285,7 +6313,11 @@ impl AppState {
         if mutated {
             self.save_config_file();
             self.flash_settings_saved();
-            self.reevaluate_cached_context(qh);
+            if nav == SettingsNavTarget::TrackpadShortcuts {
+                self.refresh_trackpad_zones(qh);
+            } else {
+                self.reevaluate_cached_context(qh);
+            }
         }
         if finish {
             self.close_config_text_keyboard();
@@ -6668,7 +6700,7 @@ impl AppState {
                     if !self.config.trackpad.show_voice_button {
                         self.release_trackpad_voice(Some(conn));
                     }
-                    self.refresh_trackpad_zones();
+                    self.refresh_trackpad_zones(qh);
                     config_changed = true;
                 }
                 SettingsHit::NavScrollPrev => {
@@ -7065,6 +7097,11 @@ impl AppState {
                     }
                 }
                 SettingsHit::ToggleSceneEnabled => match cur_nav {
+                    SettingsNavTarget::TrackpadShortcuts => {
+                        self.config.trackpad.show_shortcut_bar =
+                            !self.config.trackpad.show_shortcut_bar;
+                        config_changed = true;
+                    }
                     SettingsNavTarget::BuiltinScene(idx) => {
                         let sc = ALL_CONTEXT_SCENES[idx.min(ALL_CONTEXT_SCENES.len() - 1)];
                         let next = !is_builtin_scene_enabled(&self.config.smart_context, sc);
@@ -7086,14 +7123,22 @@ impl AppState {
                     | SettingsNavTarget::Updates => {}
                 },
                 SettingsHit::ResetCurrentScene => {
-                    if cur_nav == SettingsNavTarget::GlobalRing {
-                        self.config.radial.items = crate::config::RadialConfig::default().items;
+                    if matches!(
+                        cur_nav,
+                        SettingsNavTarget::TrackpadShortcuts | SettingsNavTarget::GlobalRing
+                    ) {
+                        if cur_nav == SettingsNavTarget::TrackpadShortcuts {
+                            self.config.trackpad.shortcuts =
+                                crate::config::TrackpadConfig::default().shortcuts;
+                        } else {
+                            self.config.radial.items = crate::config::RadialConfig::default().items;
+                            context_changed = true;
+                        }
                         if let Some(st) = &mut self.settings_state {
                             st.view.selected_item_idx = 0;
                             st.view.active_scroll = 0;
                         }
                         config_changed = true;
-                        context_changed = true;
                     } else if let SettingsNavTarget::BuiltinScene(idx) = cur_nav {
                         let sc = ALL_CONTEXT_SCENES[idx.min(ALL_CONTEXT_SCENES.len() - 1)];
                         let key = sc.config_key();
@@ -7230,9 +7275,14 @@ impl AppState {
                 SettingsHit::AddCustomItem => {
                     let mut added_idx = 0usize;
                     if self.mutate_nav_scene_items(cur_nav, |list| {
+                        let initial = if cur_nav == SettingsNavTarget::TrackpadShortcuts {
+                            "key:"
+                        } else {
+                            "key:CMD+R"
+                        };
                         list.push(ContextActionItemConfig::new(
                             "自定义动作",
-                            "key:CMD+R",
+                            initial,
                             "primary",
                         ));
                         added_idx = list.len() - 1;
@@ -7301,7 +7351,10 @@ impl AppState {
                     }
                 }
                 SettingsHit::ApplyActionTemplate(t_idx) => {
-                    if let Some(&(tlbl, tact, open_kb)) = SETTINGS_ACTION_TEMPLATES.get(t_idx) {
+                    if let Some(&(tlbl, tact, open_kb)) = cur_nav.action_templates().get(t_idx) {
+                        if !open_kb && self.is_settings_editing() {
+                            self.finish_settings_text_edit();
+                        }
                         let mut changed_any = self.write_settings_field_value(
                             cur_nav,
                             cur_sel,
@@ -7314,7 +7367,12 @@ impl AppState {
                                 cur_sel,
                                 SettingsEditField::ItemLabel,
                             );
-                            if cur_lbl == "自定义动作" || cur_lbl.trim().is_empty() {
+                            let preset_label = cur_nav == SettingsNavTarget::TrackpadShortcuts
+                                && settings_library_for_nav(cur_nav)
+                                    .iter()
+                                    .any(|c| c.label == cur_lbl);
+                            if preset_label || cur_lbl == "自定义动作" || cur_lbl.trim().is_empty()
+                            {
                                 changed_any |= self.write_settings_field_value(
                                     cur_nav,
                                     cur_sel,
@@ -7378,7 +7436,9 @@ impl AppState {
                 self.save_config_file();
                 self.flash_settings_saved();
             }
-            if context_changed {
+            if config_changed && cur_nav == SettingsNavTarget::TrackpadShortcuts {
+                self.refresh_trackpad_zones(qh);
+            } else if context_changed {
                 self.reevaluate_cached_context(qh);
             }
             self.recompute_settings_layout();
@@ -7719,6 +7779,10 @@ impl AppState {
         let now = Instant::now();
 
         match zone {
+            TrackpadHit::Shortcut(_) | TrackpadHit::NextShortcutPage => {
+                tp.last_single_tap = None;
+                tp.window.needs_redraw = true;
+            }
             TrackpadHit::HeaderDrag => {
                 tp.header_grab = Some((tp.window.pos.active_x, tp.window.pos.active_y, lx, ly));
             }
@@ -7811,7 +7875,7 @@ impl AppState {
             .filter(|p| p.zone == TrackpadHit::MainPad)
             .map(|p| (p.last_lx, p.last_ly))
             .collect();
-        if pad_fingers.len() == 2 {
+        if zone == TrackpadHit::MainPad && pad_fingers.len() == 2 {
             if tp.double_tap_dragging {
                 tp.double_tap_dragging = false;
                 if !self.input_engine.drag_locked && !tp.btn_left_finger_held {
@@ -7867,6 +7931,13 @@ impl AppState {
         }
 
         match zone {
+            TrackpadHit::Shortcut(_) | TrackpadHit::NextShortcutPage => {
+                // 滑出按键即取消，后续移动不能变成触控板手势或触发邻键。
+                if tp.zones.hit_test(lx, ly) != zone {
+                    pt.zone = TrackpadHit::Background;
+                    tp.window.needs_redraw = true;
+                }
+            }
             TrackpadHit::HeaderDrag => {
                 if let Some((orig_x, orig_y, ox, oy)) = tp.header_grab {
                     let (base_x, base_y) = if id >= 0 {
@@ -7977,6 +8048,7 @@ impl AppState {
     fn on_trackpad_touch_up(&mut self, id: i32, conn: &Connection, qh: &QueueHandle<Self>) {
         self.touch_activity();
         let mut should_close_trackpad = false;
+        let mut shortcut = None;
         let mut toggle_panel: Option<ModeId> = None;
         let mut scale_request: Option<f32> = None;
         let mut should_save_geom = false;
@@ -7999,6 +8071,24 @@ impl AppState {
             let elapsed = now.duration_since(pt.down_at);
 
             match pt.zone {
+                TrackpadHit::Shortcut(idx) => {
+                    tp.window.needs_redraw = true;
+                    if tp.zones.hit_test(pt.last_lx, pt.last_ly) == pt.zone {
+                        shortcut = self
+                            .config
+                            .trackpad
+                            .shortcuts
+                            .get(idx)
+                            .map(|item| item.action.clone());
+                    }
+                }
+                TrackpadHit::NextShortcutPage => {
+                    if tp.zones.hit_test(pt.last_lx, pt.last_ly) == pt.zone {
+                        tp.zones.next_shortcut_page();
+                        tp.touches.retain(|_, p| !p.zone.is_shortcut());
+                    }
+                    tp.window.needs_redraw = true;
+                }
                 TrackpadHit::CloseBtn => {
                     if pt.max_move < 18.0 {
                         should_close_trackpad = true;
@@ -8128,6 +8218,9 @@ impl AppState {
             self.release_trackpad_voice(Some(conn));
         }
 
+        if let Some(action) = shortcut {
+            self.dispatch_radial_action(&action, conn, qh);
+        }
         if let Some(sc) = scale_request {
             self.apply_trackpad_scale(sc, true);
         }
@@ -8135,7 +8228,7 @@ impl AppState {
             self.save_current_layout_geometry();
         }
         if open_settings {
-            self.open_settings_window(qh);
+            self.open_settings_at_nav(qh, SettingsNavTarget::EdgeGestures, true);
         }
         if let Some(panel) = toggle_panel {
             if panel == ModeId::Agent {
@@ -11120,7 +11213,7 @@ impl AppState {
                                             st.view.notes_scroll.saturating_sub((-steps) as usize);
                                     }
                                     scrolled = true;
-                                } else if st.view.nav.is_context_family()
+                                } else if st.view.nav.has_action_editor()
                                     && lx >= st.layout.right_pane_x
                                 {
                                     if lx < st.layout.detail_col_x {
@@ -11530,15 +11623,19 @@ impl AppState {
                             self.on_ball_release(None, conn, qh);
                         }
                         SurfaceRole::Trackpad => {
-                            if direct {
-                                if let Some(tp) = &self.trackpad_state {
+                            if let Some(tp) = &self.trackpad_state {
+                                // AppKit 可能合并最后一次移动，松手坐标也要检查是否滑出快捷键。
+                                if tp.touches.get(&-100).is_some_and(|p| {
+                                    p.zone.is_shortcut()
+                                        || (direct
+                                            && matches!(
+                                                p.zone,
+                                                TrackpadHit::MainPad | TrackpadHit::ScrollStrip
+                                            ))
+                                }) {
                                     let lx = ev.global_x - tp.window.pos.active_x as f64;
                                     let ly = ev.global_y - tp.window.pos.active_y as f64;
-                                    if tp.touches.get(&-100).is_some_and(|p| {
-                                        matches!(p.zone, TrackpadHit::MainPad | TrackpadHit::ScrollStrip)
-                                    }) {
-                                        self.on_trackpad_touch_motion(-100, lx, ly, conn, qh);
-                                    }
+                                    self.on_trackpad_touch_motion(-100, lx, ly, conn, qh);
                                 }
                             }
                             self.on_trackpad_touch_up(-100, conn, qh);
