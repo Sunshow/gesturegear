@@ -5,6 +5,7 @@
 #import <Foundation/Foundation.h>
 #import <IOKit/hidsystem/IOLLEvent.h>
 #import <QuartzCore/QuartzCore.h>
+#import <ServiceManagement/ServiceManagement.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <signal.h>
@@ -57,6 +58,7 @@ enum {
     GG_EV_TOUCH_CANCEL = 26,
     GG_EV_KEYBOARD_BOUNDS = 27,
     GG_EV_FUNCTION_KEYS_CHANGED = 28,
+    GG_EV_TRAY_TOGGLE_AUTOSTART = 29,
 };
 
 enum {
@@ -115,6 +117,7 @@ typedef struct {
 
 extern void gg_rust_push_macos_event(GgMacRawEvent ev);
 extern void gg_rust_request_stop(void);
+extern bool gg_rust_is_autostart_enabled(void);
 
 static double gg_primary_screen_height(void) {
     NSArray<NSScreen *> *screens = [NSScreen screens];
@@ -688,6 +691,7 @@ static CGEventSourceRef g_event_source = NULL;
 static NSStatusItem *g_status_item = nil;
 static NSMenuItem *g_update_menu_item = nil;
 static NSMenuItem *g_hide_ball_menu_item = nil;
+static NSMenuItem *g_autostart_menu_item = nil;
 
 // 智能上下文感知与触屏多选全局状态（均在主线程 RunLoop 访问）
 static NSHashTable<NSWindow *> *g_live_panels = nil;
@@ -1025,10 +1029,11 @@ static CGEventRef gg_multiselect_tap_cb(CGEventTapProxy proxy, CGEventType type,
     return event;
 }
 
-@interface GGTrayTarget : NSObject
+@interface GGTrayTarget : NSObject <NSMenuDelegate>
 - (void)onTogglePanel:(id)sender;
 - (void)onOpenMissionControl:(id)sender;
 - (void)onToggleHideBall:(id)sender;
+- (void)onToggleAutostart:(id)sender;
 - (void)onOpenSettings:(id)sender;
 - (void)onOpenEdgeSettings:(id)sender;
 - (void)onOpenContextConfig:(id)sender;
@@ -1059,6 +1064,20 @@ static CGEventRef gg_multiselect_tap_cb(CGEventTapProxy proxy, CGEventType type,
     ev.kind = GG_EV_TRAY_TOGGLE_HIDE_BALL;
     gg_rust_push_macos_event(ev);
     gg_post_wakeup_event();
+}
+- (void)onToggleAutostart:(id)sender {
+    (void)sender;
+    GgMacRawEvent ev = {0};
+    ev.kind = GG_EV_TRAY_TOGGLE_AUTOSTART;
+    gg_rust_push_macos_event(ev);
+    gg_post_wakeup_event();
+}
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    (void)menu;
+    if (g_autostart_menu_item != nil) {
+        g_autostart_menu_item.state =
+            gg_rust_is_autostart_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
+    }
 }
 - (void)onOpenSettings:(id)sender {
     (void)sender;
@@ -1145,6 +1164,7 @@ static void gg_setup_status_bar_item(void) {
     }
 
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"GestureGear"];
+    menu.delegate = g_tray_target;
 
     NSMenuItem *toggleItem = [[NSMenuItem alloc] initWithTitle:@"展开 / 收起工作台"
                                                         action:@selector(onTogglePanel:)
@@ -1159,6 +1179,14 @@ static void gg_setup_status_bar_item(void) {
     [menu addItem:g_hide_ball_menu_item];
 
     [menu addItem:[NSMenuItem separatorItem]];
+
+    g_autostart_menu_item = [[NSMenuItem alloc] initWithTitle:@"开机自动启动"
+                                                       action:@selector(onToggleAutostart:)
+                                                keyEquivalent:@""];
+    g_autostart_menu_item.target = g_tray_target;
+    g_autostart_menu_item.state =
+        gg_rust_is_autostart_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:g_autostart_menu_item];
 
     NSMenuItem *settingsItem = [[NSMenuItem alloc] initWithTitle:@"偏好设置…"
                                                           action:@selector(onOpenSettings:)
@@ -3873,6 +3901,95 @@ void gg_macos_set_tray_ball_hidden(bool hidden) {
                 hidden ? NSControlStateValueOn : NSControlStateValueOff;
         }
     });
+}
+
+void gg_macos_set_tray_autostart_enabled(bool enabled) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_autostart_menu_item != nil) {
+            g_autostart_menu_item.state =
+                enabled ? NSControlStateValueOn : NSControlStateValueOff;
+        }
+    });
+}
+
+static bool gg_is_running_in_app_bundle(void) {
+    NSBundle *bundle = [NSBundle mainBundle];
+    if (bundle == nil) return false;
+    NSString *bundlePath = bundle.bundlePath;
+    if (bundlePath == nil || ![bundlePath.pathExtension.lowercaseString isEqualToString:@"app"]) {
+        return false;
+    }
+    NSString *bundleId = bundle.bundleIdentifier;
+    return (bundleId != nil && bundleId.length > 0);
+}
+
+int32_t gg_macos_smapp_autostart_status(void) {
+    @autoreleasepool {
+        if (!gg_is_running_in_app_bundle()) {
+            return 3;
+        }
+        if (@available(macOS 13.0, *)) {
+            SMAppService *service = [SMAppService mainAppService];
+            if (service == nil) {
+                return 3;
+            }
+            switch (service.status) {
+                case SMAppServiceStatusEnabled:
+                    return 1;
+                case SMAppServiceStatusRequiresApproval:
+                    return 2;
+                case SMAppServiceStatusNotRegistered:
+                case SMAppServiceStatusNotFound:
+                default:
+                    return 0;
+            }
+        }
+        return 3;
+    }
+}
+
+int32_t gg_macos_smapp_set_autostart(bool enabled) {
+    @autoreleasepool {
+        if (!gg_is_running_in_app_bundle()) {
+            return -1;
+        }
+        if (@available(macOS 13.0, *)) {
+            SMAppService *service = [SMAppService mainAppService];
+            if (service == nil) {
+                return -1;
+            }
+            if (enabled) {
+                if (service.status == SMAppServiceStatusEnabled) {
+                    return 1;
+                }
+                NSError *err = nil;
+                BOOL ok = [service registerAndReturnError:&err];
+                SMAppServiceStatus st = service.status;
+                if (ok && st == SMAppServiceStatusEnabled) {
+                    return 1;
+                }
+                if (st == SMAppServiceStatusRequiresApproval) {
+                    [SMAppService openSystemSettingsLoginItems];
+                    return 2;
+                }
+                return -1;
+            } else {
+                SMAppServiceStatus st = service.status;
+                if (st == SMAppServiceStatusNotRegistered || st == SMAppServiceStatusNotFound) {
+                    return 0;
+                }
+                NSError *err = nil;
+                BOOL ok = [service unregisterAndReturnError:&err];
+                SMAppServiceStatus after = service.status;
+                if (ok || after == SMAppServiceStatusNotRegistered ||
+                    after == SMAppServiceStatusNotFound) {
+                    return 0;
+                }
+                return -1;
+            }
+        }
+        return -1;
+    }
 }
 
 static bool gg_send_core_dock_expose_notification(CFStringRef name) {

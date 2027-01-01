@@ -16,6 +16,7 @@ use tiny_skia::{
 };
 
 use crate::agent_pad::{AgentCardStyle, AgentPadLayout};
+use crate::autostart::AutostartState;
 use crate::config_ui::{
     ConfigField, ConfigHit, ConfigUiLayout, ConfigUiState, ACTION_PRESETS, CARD_STYLES,
     VOICE_KEY_PRESETS,
@@ -5998,6 +5999,8 @@ pub struct SettingsCenterViewState {
     pub voice_mode_tap: bool,
     pub capturing_voice_key: bool,
     pub ball_hidden: bool,
+    pub autostart_state: AutostartState,
+    pub autostart_error: Option<String>,
     pub nine_grid_open: bool,
     pub edge_cfg: EdgeGestureConfig,
     // GestureGear 2.0 新增扁平化视图绑定状态
@@ -6032,6 +6035,8 @@ impl Default for SettingsCenterViewState {
             voice_mode_tap: false,
             capturing_voice_key: false,
             ball_hidden: false,
+            autostart_state: AutostartState::Disabled,
+            autostart_error: None,
             nine_grid_open: false,
             edge_cfg: EdgeGestureConfig::default(),
             theme_preset: "auto".into(),
@@ -6234,6 +6239,8 @@ pub enum SettingsHit {
     ToggleKeyboardPanel,
     ToggleAgentPanel,
     RetileLayout,
+    AutostartOn,
+    AutostartOff,
     RestoreOn,
     RestoreOff,
     TapRing,
@@ -6363,6 +6370,8 @@ pub struct SettingsUiLayout {
     pub toggle_kb: (f64, f64, f64, f64),
     pub toggle_agent: (f64, f64, f64, f64),
     pub retile_btn: (f64, f64, f64, f64),
+    pub autostart_on: (f64, f64, f64, f64),
+    pub autostart_off: (f64, f64, f64, f64),
     pub restore_on: (f64, f64, f64, f64),
     pub restore_off: (f64, f64, f64, f64),
     pub tap_ring: (f64, f64, f64, f64),
@@ -6545,7 +6554,7 @@ impl SettingsUiLayout {
 
         // 外观与输入页底部预留一行提示。触控页用满八行。
         let (row_count, footer_h) = match view.nav {
-            SettingsNavTarget::General => (7.0, 40.0 * s),
+            SettingsNavTarget::General => (8.0, 28.0 * s),
             SettingsNavTarget::InputDeck => (6.0, 40.0 * s),
             _ => (8.0, 0.0),
         };
@@ -6643,22 +6652,30 @@ impl SettingsUiLayout {
         );
 
         let w74 = (74.0 * s).max(44.0);
-        let restore_off = (gen_right - w74, gen_rows_y[4], w74, gen_btn_h);
-        let restore_on = (
-            restore_off.0 - gap_std - w74,
+        let autostart_off = (gen_right - w74, gen_rows_y[4], w74, gen_btn_h);
+        let autostart_on = (
+            autostart_off.0 - gap_std - w74,
             gen_rows_y[4],
             w74,
             gen_btn_h,
         );
 
-        let tap_cycle = (gen_right - w74, gen_rows_y[5], w74, gen_btn_h);
-        let tap_last = (tap_cycle.0 - gap - w74, gen_rows_y[5], w74, gen_btn_h);
-        let tap_ring = (tap_last.0 - gap - w74, gen_rows_y[5], w74, gen_btn_h);
+        let restore_off = (gen_right - w74, gen_rows_y[5], w74, gen_btn_h);
+        let restore_on = (
+            restore_off.0 - gap_std - w74,
+            gen_rows_y[5],
+            w74,
+            gen_btn_h,
+        );
+
+        let tap_cycle = (gen_right - w74, gen_rows_y[6], w74, gen_btn_h);
+        let tap_last = (tap_cycle.0 - gap - w74, gen_rows_y[6], w74, gen_btn_h);
+        let tap_ring = (tap_last.0 - gap - w74, gen_rows_y[6], w74, gen_btn_h);
 
         let w92 = (92.0 * s).max(54.0);
-        let quit_btn = (gen_right - w92, gen_rows_y[6], w92, gen_btn_h);
-        let reset_pos_btn = (quit_btn.0 - gap - w92, gen_rows_y[6], w92, gen_btn_h);
-        let hide_ball_btn = (reset_pos_btn.0 - gap - w92, gen_rows_y[6], w92, gen_btn_h);
+        let quit_btn = (gen_right - w92, gen_rows_y[7], w92, gen_btn_h);
+        let reset_pos_btn = (quit_btn.0 - gap - w92, gen_rows_y[7], w92, gen_btn_h);
+        let hide_ball_btn = (reset_pos_btn.0 - gap - w92, gen_rows_y[7], w92, gen_btn_h);
 
         // 2B. 输入与 Agent 页（InputDeck）
         let w84 = (84.0 * s).max(50.0);
@@ -7355,6 +7372,8 @@ impl SettingsUiLayout {
             toggle_kb,
             toggle_agent,
             retile_btn,
+            autostart_on,
+            autostart_off,
             restore_on,
             restore_off,
             tap_ring,
@@ -7546,6 +7565,12 @@ impl SettingsUiLayout {
                 }
                 if point_in_rect(lx, ly, self.retile_btn) {
                     return SettingsHit::RetileLayout;
+                }
+                if point_in_rect(lx, ly, self.autostart_on) {
+                    return SettingsHit::AutostartOn;
+                }
+                if point_in_rect(lx, ly, self.autostart_off) {
+                    return SettingsHit::AutostartOff;
                 }
                 if point_in_rect(lx, ly, self.restore_on) {
                     return SettingsHit::RestoreOn;
@@ -8455,6 +8480,49 @@ pub fn draw_settings(
                 "重排",
                 SETTINGS_CONTROL * hs * out_scale,
                 false,
+                palette,
+                font,
+            );
+
+            let autostart_sub = if let Some(err) = view.autostart_error.as_deref() {
+                err
+            } else if view.autostart_state == AutostartState::RequiresApproval {
+                "需在「系统设置 → 通用 → 登录项与扩展」中允许开启"
+            } else if cfg!(target_os = "macos") {
+                "登录 macOS 时在后台自动启动，也可从顶部菜单栏随时切换"
+            } else {
+                "登录桌面时通过 ~/.config/autostart 自动启动"
+            };
+            draw_settings_row(
+                pixmap,
+                out_scale,
+                layout,
+                layout.autostart_on,
+                "开机自动启动",
+                autostart_sub,
+                font,
+                palette,
+            );
+            let autostart_enabled = view.autostart_state.is_enabled();
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.autostart_on,
+                "开启",
+                SETTINGS_CONTROL * hs * out_scale,
+                autostart_enabled,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.autostart_off,
+                "关闭",
+                SETTINGS_CONTROL * hs * out_scale,
+                !autostart_enabled,
                 palette,
                 font,
             );
@@ -11250,6 +11318,11 @@ mod tests {
             }
             let (rx, _, rw, _) = layout.transparency_reset_btn;
             assert_eq!(hit(rx + rw / 2.0), SettingsHit::ResetTransparency);
+            assert!(layout.toggle_mouse.1 + height < layout.autostart_on.1);
+            assert!(layout.autostart_on.1 + height < layout.restore_on.1);
+            assert!(layout.restore_on.1 + height < layout.tap_ring.1);
+            assert!(layout.tap_ring.1 + height < layout.hide_ball_btn.1);
+            assert!(layout.hide_ball_btn.1 + height < layout.gen_note_y);
         }
     }
 
@@ -11785,6 +11858,30 @@ mod tests {
         assert_eq!(
             l.hit_test(l.retile_btn.0 + 5.0, l.retile_btn.1 + 5.0, &view, false, &upd),
             SettingsHit::RetileLayout
+        );
+        assert_eq!(
+            l.hit_test(
+                l.autostart_on.0 + 5.0,
+                l.autostart_on.1 + 5.0,
+                &view,
+                false,
+                &upd
+            ),
+            SettingsHit::AutostartOn
+        );
+        assert_eq!(
+            l.hit_test(
+                l.autostart_off.0 + 5.0,
+                l.autostart_off.1 + 5.0,
+                &view,
+                false,
+                &upd
+            ),
+            SettingsHit::AutostartOff
+        );
+        assert_eq!(
+            l.hit_test(l.restore_on.0 + 5.0, l.restore_on.1 + 5.0, &view, false, &upd),
+            SettingsHit::RestoreOn
         );
         assert_eq!(
             l.hit_test(l.tap_ring.0 + 5.0, l.tap_ring.1 + 5.0, &view, false, &upd),

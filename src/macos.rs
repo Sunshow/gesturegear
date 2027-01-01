@@ -50,6 +50,7 @@ pub const GG_EV_TRAY_OPEN_EDGE_SETTINGS: u32 = 25;
 pub const GG_EV_TOUCH_CANCEL: u32 = 26;
 pub const GG_EV_KEYBOARD_BOUNDS: u32 = 27;
 pub const GG_EV_FUNCTION_KEYS_CHANGED: u32 = 28;
+pub const GG_EV_TRAY_TOGGLE_AUTOSTART: u32 = 29;
 pub const GG_DIRECT_TOUCH: u8 = 2;
 
 pub const GG_EDGE_ROLE_BOTTOM_UP: u32 = 1;
@@ -128,6 +129,11 @@ pub extern "C" fn gg_rust_push_macos_event(ev: GgMacRawEvent) {
 #[no_mangle]
 pub extern "C" fn gg_rust_request_stop() {
     crate::request_stop();
+}
+
+#[no_mangle]
+pub extern "C" fn gg_rust_is_autostart_enabled() -> bool {
+    crate::autostart::query_state().is_enabled()
 }
 
 pub fn pop_event() -> Option<GgMacRawEvent> {
@@ -250,6 +256,9 @@ extern "C" {
     pub fn gg_macos_post_wakeup();
     pub fn gg_macos_set_tray_update_label(utf8_ptr: *const u8, utf8_len: usize);
     pub fn gg_macos_set_tray_ball_hidden(hidden: bool);
+    pub fn gg_macos_set_tray_autostart_enabled(enabled: bool);
+    pub fn gg_macos_smapp_autostart_status() -> i32;
+    pub fn gg_macos_smapp_set_autostart(enabled: bool) -> i32;
     pub fn gg_macos_open_mission_control();
     pub fn gg_macos_open_app_expose();
     pub fn gg_macos_show_desktop();
