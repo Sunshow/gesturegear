@@ -1,8 +1,8 @@
 use super::*;
 use crate::macos::{
-    GgMacRawEvent, PlatformConn, PlatformQh, GG_DIRECT_TOUCH, GG_EV_KEYBOARD_BOUNDS,
-    GG_EV_MOUSE_DOWN, GG_EV_MOUSE_DRAGGED, GG_EV_MOUSE_UP, GG_EV_RIGHT_MOUSE_DOWN,
-    GG_EV_SCREEN_CHANGED, GG_EV_TOUCH_CANCEL,
+    GgMacRawEvent, PlatformConn, PlatformQh, GG_DIRECT_TOUCH, GG_EV_FUNCTION_KEYS_CHANGED,
+    GG_EV_KEYBOARD_BOUNDS, GG_EV_MOUSE_DOWN, GG_EV_MOUSE_DRAGGED, GG_EV_MOUSE_UP,
+    GG_EV_RIGHT_MOUSE_DOWN, GG_EV_SCREEN_CHANGED, GG_EV_TOUCH_CANCEL,
 };
 
 fn fixture() -> AppState {
@@ -1507,6 +1507,14 @@ fn keyboard_finger(kb: &KeyboardState, id: i32, keycode: u32) -> GgMacRawEvent {
     finger_id_on(id, &kb.window, kb.layout.key_rects[idx])
 }
 
+fn set_standard_function_keys(app: &mut AppState, enabled: bool) {
+    send(app, GgMacRawEvent {
+        kind: GG_EV_FUNCTION_KEYS_CHANGED,
+        flags: u8::from(enabled),
+        ..Default::default()
+    });
+}
+
 #[test]
 fn keyboard_taps_and_chords_preserve_mac_modifier_keycodes_and_device_flags() {
     use crate::input::{
@@ -1545,14 +1553,186 @@ fn keyboard_taps_and_chords_preserve_mac_modifier_keycodes_and_device_flags() {
 
         // 单击释放后，下一键应重新按下原先的那一侧。
         tap(&mut app, modifier);
-        assert_eq!(
-            std::mem::take(&mut app.input_engine.key_events),
-            [(cg, true, flags), (cg, false, 0)]
-        );
+        if keycode == KEY_FN {
+            // 单独点按 fn 只切换键层，不触发系统的地球键快捷操作。
+            assert!(app.input_engine.key_events.is_empty());
+        } else {
+            assert_eq!(
+                std::mem::take(&mut app.input_engine.key_events),
+                [(cg, true, flags), (cg, false, 0)]
+            );
+        }
         tap(&mut app, a);
         assert_eq!(std::mem::take(&mut app.input_engine.key_events), expected);
         assert!(!app.keyboard_state.as_ref().unwrap().modifiers.has_any_active());
     }
+}
+
+#[test]
+fn keyboard_mac_function_row_follows_system_preference_and_held_fn() {
+    use crate::input::KEY_FN;
+
+    let mut app = fixture();
+    app.apply_layout("keyboard", &[ModeId::Keyboard], &PlatformQh::new());
+    let function = keyboard_finger(app.keyboard_state.as_ref().unwrap(), 1, KEY_FN);
+    // F1–F15 的 CGKeyCode；系统层 F3–F6 使用专用虚拟键，其余为 NX_KEYTYPE。
+    let standard = [
+        0x7a, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6d, 0x67, 0x6f,
+        0x69, 0x6b, 0x71,
+    ];
+    let system = [3, 2, 0xa0, 0xb1, 0xb0, 0xb2, 18, 16, 17, 7, 1, 0];
+    for preference in [false, true] {
+        app.keyboard_state.as_mut().unwrap().window.needs_redraw = false;
+        set_standard_function_keys(&mut app, preference);
+        assert!(app.keyboard_state.as_ref().unwrap().window.needs_redraw);
+        for held in [false, true] {
+            if held {
+                send(&mut app, function);
+            }
+            for (i, &cg) in standard.iter().enumerate() {
+                let kb = app.keyboard_state.as_ref().unwrap();
+                let key = keyboard_finger(kb, 2, KEYS_87[i + 1].keycode);
+                send(&mut app, key);
+                let action = preference == held && i < system.len();
+                let repeat = action && matches!(i, 0 | 1 | 10 | 11);
+                assert_eq!(app.keyboard_state.as_ref().unwrap().repeat_state.is_some(), repeat);
+                send(&mut app, GgMacRawEvent { kind: GG_EV_MOUSE_UP, ..key });
+                let keys = std::mem::take(&mut app.input_engine.key_events);
+                let media = std::mem::take(&mut app.input_engine.media_events);
+                if action && !(2..=5).contains(&i) {
+                    let nx = system[i];
+                    assert_eq!(media, [(nx, true, false, 0), (nx, false, false, 0)]);
+                    assert!(keys.is_empty());
+                } else {
+                    let (code, flags) = if action { (system[i], 0x0080_0000) } else { (cg, 0) };
+                    assert_eq!(keys, [(code, true, flags), (code, false, flags)]);
+                    assert!(media.is_empty());
+                }
+            }
+            if held {
+                send(&mut app, GgMacRawEvent { kind: GG_EV_MOUSE_UP, ..function });
+            }
+            assert!(!app.keyboard_state.as_ref().unwrap().modifiers.has_any_active());
+        }
+    }
+}
+
+#[test]
+fn keyboard_fn_one_shot_lock_and_unlock_do_not_trigger_globe() {
+    use crate::input::{KEY_F8, KEY_FN};
+
+    let mut app = fixture();
+    app.apply_layout("keyboard", &[ModeId::Keyboard], &PlatformQh::new());
+    let kb = app.keyboard_state.as_ref().unwrap();
+    let function = keyboard_finger(kb, 1, KEY_FN);
+    let f8 = keyboard_finger(kb, 2, KEY_F8);
+    tap(&mut app, function);
+    tap(&mut app, f8);
+    tap(&mut app, f8);
+    let standard = [(0x64, true, 0), (0x64, false, 0)];
+    let play = [(16, true, false, 0), (16, false, false, 0)];
+    assert_eq!(std::mem::take(&mut app.input_engine.key_events), standard);
+    assert_eq!(std::mem::take(&mut app.input_engine.media_events), play);
+
+    tap(&mut app, function);
+    tap(&mut app, function);
+    tap(&mut app, f8);
+    tap(&mut app, f8);
+    assert_eq!(std::mem::take(&mut app.input_engine.key_events), standard.repeat(2));
+    assert!(app.input_engine.media_events.is_empty());
+    tap(&mut app, function);
+    tap(&mut app, f8);
+    assert!(app.input_engine.key_events.is_empty());
+    assert_eq!(app.input_engine.media_events, play);
+}
+
+#[test]
+fn keyboard_fn_navigation_releases_the_resolved_key_after_fn_lifts_or_cancels() {
+    use crate::input::{KEY_BACKSPACE, KEY_DOWN, KEY_FN, KEY_LEFT, KEY_RIGHT, KEY_UP};
+
+    let mut app = fixture();
+    app.apply_layout("keyboard", &[ModeId::Keyboard], &PlatformQh::new());
+    let function = keyboard_finger(app.keyboard_state.as_ref().unwrap(), 1, KEY_FN);
+    for kind in [GG_EV_MOUSE_UP, GG_EV_TOUCH_CANCEL] {
+        set_standard_function_keys(&mut app, kind == GG_EV_TOUCH_CANCEL);
+        for (code, cg) in [
+            (KEY_BACKSPACE, 0x75), (KEY_LEFT, 0x73), (KEY_RIGHT, 0x77),
+            (KEY_UP, 0x74), (KEY_DOWN, 0x79),
+        ] {
+            let nav = keyboard_finger(app.keyboard_state.as_ref().unwrap(), 2, code);
+            send(&mut app, function);
+            send(&mut app, nav);
+            send(&mut app, GgMacRawEvent { kind, ..function });
+            send(&mut app, GgMacRawEvent { kind, ..nav });
+            assert_eq!(
+                std::mem::take(&mut app.input_engine.key_events),
+                [(cg, true, 0), (cg, false, 0)]
+            );
+            let kb = app.keyboard_state.as_ref().unwrap();
+            assert!(kb.repeat_state.is_none());
+            assert!(!kb.modifiers.has_any_active());
+        }
+    }
+}
+
+#[test]
+fn keyboard_preference_change_during_press_keeps_the_two_outputs_independent() {
+    use crate::input::KEY_F1;
+
+    let mut app = fixture();
+    app.apply_layout("keyboard", &[ModeId::Keyboard], &PlatformQh::new());
+    let kb = app.keyboard_state.as_ref().unwrap();
+    let brightness = keyboard_finger(kb, 1, KEY_F1);
+    let f1 = keyboard_finger(kb, 2, KEY_F1);
+    send(&mut app, brightness);
+    set_standard_function_keys(&mut app, true);
+    send(&mut app, f1);
+    send(&mut app, GgMacRawEvent { kind: GG_EV_MOUSE_UP, ..brightness });
+    assert_eq!(app.input_engine.media_events, [(3, true, false, 0), (3, false, false, 0)]);
+    assert_eq!(app.input_engine.key_events, [(0x7a, true, 0)]);
+    send(&mut app, GgMacRawEvent { kind: GG_EV_MOUSE_UP, ..f1 });
+    assert_eq!(app.input_engine.key_events, [(0x7a, true, 0), (0x7a, false, 0)]);
+}
+
+#[test]
+fn keyboard_media_repeat_and_cancel_keep_the_key_down_mapping() {
+    use crate::input::{KEY_F12, KEY_FN};
+
+    let mut app = fixture();
+    let qh = PlatformQh::new();
+    app.apply_layout("keyboard", &[ModeId::Keyboard], &qh);
+    let kb = app.keyboard_state.as_ref().unwrap();
+    let volume = keyboard_finger(kb, 1, KEY_F12);
+    let function = keyboard_finger(kb, 2, KEY_FN);
+    send(&mut app, volume);
+    send(&mut app, function);
+    let kb = app.keyboard_state.as_mut().unwrap();
+    kb.repeat_state.as_mut().unwrap().next_fire_at = Instant::now();
+    app.tick_timers_and_render(&PlatformConn, &qh);
+    send(&mut app, GgMacRawEvent { kind: GG_EV_TOUCH_CANCEL, ..volume });
+    assert!(app.keyboard_state.as_ref().unwrap().repeat_state.is_none());
+    send(&mut app, GgMacRawEvent { kind: GG_EV_TOUCH_CANCEL, ..function });
+    assert_eq!(app.input_engine.media_events, [
+        (0, true, false, 0), (0, true, true, 0), (0, false, false, 0),
+    ]);
+    assert!(app.input_engine.key_events.is_empty());
+}
+
+#[test]
+fn keyboard_secure_input_blocks_dictation_but_keeps_standard_f5() {
+    use crate::input::{KEY_F5, KEY_FN};
+
+    let mut app = fixture();
+    app.apply_layout("keyboard", &[ModeId::Keyboard], &PlatformQh::new());
+    app.context_engine.last_snapshot.is_secure_input = true;
+    let kb = app.keyboard_state.as_ref().unwrap();
+    let function = keyboard_finger(kb, 1, KEY_FN);
+    let f5 = keyboard_finger(kb, 2, KEY_F5);
+    tap(&mut app, f5);
+    assert!(app.input_engine.key_events.is_empty());
+    tap(&mut app, function);
+    tap(&mut app, f5);
+    assert_eq!(app.input_engine.key_events, [(0x60, true, 0), (0x60, false, 0)]);
 }
 
 #[test]

@@ -49,6 +49,7 @@ pub const GG_EV_EDGE_GESTURE_CANCEL: u32 = 24;
 pub const GG_EV_TRAY_OPEN_EDGE_SETTINGS: u32 = 25;
 pub const GG_EV_TOUCH_CANCEL: u32 = 26;
 pub const GG_EV_KEYBOARD_BOUNDS: u32 = 27;
+pub const GG_EV_FUNCTION_KEYS_CHANGED: u32 = 28;
 pub const GG_DIRECT_TOUCH: u8 = 2;
 
 pub const GG_EDGE_ROLE_BOTTOM_UP: u32 = 1;
@@ -210,6 +211,8 @@ extern "C" {
         cg_flags: u64,
     );
     pub fn gg_macos_scroll_pixel(wheel_y: i32, wheel_x: i32, cg_flags: u64);
+    pub fn gg_macos_standard_function_keys() -> bool;
+    pub fn gg_macos_media_key_event(key: u16, down: bool, is_repeat: bool, cg_flags: u64);
     pub fn gg_macos_key_event(
         cg_keycode: u16,
         down: bool,

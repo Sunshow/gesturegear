@@ -1,3 +1,6 @@
+#[cfg(target_os = "macos")]
+mod mac_function_keys;
+
 use std::borrow::Cow;
 use std::env;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
@@ -4281,6 +4284,8 @@ pub fn draw_keyboard(
     let key_r = (6.5 * layout.scale.clamp(0.70, 1.35)) * out_scale;
 
     for (idx, spec) in KEYS_87.iter().enumerate() {
+        #[cfg(target_os = "macos")]
+        let spec = modifiers.resolved_key(*spec);
         let (kx, ky, kw, kh) = scale_rect(layout.key_rects[idx], out_scale);
         let is_pressed = pressed_keys[idx];
 
@@ -4413,6 +4418,31 @@ pub fn draw_keyboard(
                 );
             }
             KeyKind::Function => {
+                #[cfg(target_os = "macos")]
+                {
+                    let show_number = layout.scale >= 0.8;
+                    if mac_function_keys::draw(
+                        pixmap,
+                        spec.keycode,
+                        kx + kw * 0.5,
+                        ky + y_off + kh * if show_number { 0.35 } else { 0.50 },
+                        kh * if show_number { 0.58 } else { 0.76 },
+                        primary_fg,
+                    ) {
+                        if show_number {
+                            font.draw_text_fitted(
+                                &mut pixmap.as_mut(),
+                                spec.primary,
+                                kx + kw * 0.5,
+                                ky + y_off + kh * 0.80,
+                                9.0 * ks,
+                                kw * 0.84,
+                                if is_pressed { primary_fg } else { palette.fg_secondary },
+                            );
+                        }
+                        continue;
+                    }
+                }
                 font.draw_text_fitted(
                     &mut pixmap.as_mut(),
                     spec.primary,
@@ -12081,6 +12111,23 @@ mod tests {
             &font,
         );
         assert!(sec_px.data().chunks_exact(4).any(|p| p[3] > 0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keyboard_only_draws_system_icons_for_the_twelve_mac_actions() {
+        let color = crate::config::AppConfig::default().resolve_palette().fg;
+        let mut mods = ModifierBank::default();
+        for standard in [false, true] {
+            mods.standard_function_keys = standard;
+            for (i, &spec) in KEYS_87[..16].iter().enumerate() {
+                let mut px = Pixmap::new(32, 32).unwrap();
+                let code = mods.resolved_key(spec).keycode;
+                let drawn = mac_function_keys::draw(&mut px, code, 16.0, 16.0, 22.0, color);
+                assert_eq!(drawn, !standard && (1..=12).contains(&i), "{}", spec.primary);
+                assert_eq!(drawn, px.data().chunks_exact(4).any(|p| p[3] > 0));
+            }
+        }
     }
 
     #[test]

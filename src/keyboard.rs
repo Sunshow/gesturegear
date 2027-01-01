@@ -77,9 +77,21 @@ impl ModSlot {
 pub struct ModifierBank {
     slots: [ModSlot; ModKey::ALL.len()],
     pub caps_locked: bool,
+    #[cfg(target_os = "macos")]
+    pub standard_function_keys: bool,
+    #[cfg(target_os = "macos")]
+    fn_pressed_at: Option<Instant>,
 }
 
 impl ModifierBank {
+    pub fn with_system_settings() -> Self {
+        Self {
+            #[cfg(all(target_os = "macos", not(test)))]
+            standard_function_keys: unsafe { crate::macos::gg_macos_standard_function_keys() },
+            ..Self::default()
+        }
+    }
+
     pub fn visual_state(&self, key: ModKey) -> (bool, StickyState) {
         let s = &self.slots[key as usize];
         (s.held_count > 0, s.sticky)
@@ -90,6 +102,62 @@ impl ModifierBank {
             || self.slots[ModKey::RightShift as usize].is_active()
     }
 
+    /// 键帽和触点都从同一份物理键定义解析，避免单次 fn 消耗后按键变义。
+    #[cfg(target_os = "macos")]
+    pub fn resolved_key(&self, mut key: KeySpec) -> KeySpec {
+        use mac_keys::*;
+
+        let fn_active = self.slots[ModKey::Fn as usize].is_active();
+        let use_standard = self.standard_function_keys ^ fn_active;
+        if key.kind == KeyKind::Function && !use_standard {
+            key.keycode = match key.keycode {
+                KEY_F1 => KEY_BRIGHTNESSDOWN,
+                KEY_F2 => KEY_BRIGHTNESSUP,
+                KEY_F3 => KEY_SCALE,
+                KEY_F4 => KEY_SEARCH,
+                KEY_F5 => KEY_DICTATE,
+                KEY_F6 => KEY_DO_NOT_DISTURB,
+                KEY_F7 => KEY_PREVIOUSSONG,
+                KEY_F8 => KEY_PLAYPAUSE,
+                KEY_F9 => KEY_NEXTSONG,
+                KEY_F10 => KEY_MUTE,
+                KEY_F11 => KEY_VOLUMEDOWN,
+                KEY_F12 => KEY_VOLUMEUP,
+                _ => return key,
+            };
+            key.repeatable = matches!(
+                key.keycode,
+                KEY_BRIGHTNESSDOWN | KEY_BRIGHTNESSUP | KEY_VOLUMEDOWN | KEY_VOLUMEUP
+            );
+        } else if fn_active {
+            (key.keycode, key.primary) = match key.keycode {
+                KEY_BACKSPACE => (KEY_DELETE, "⌦ Del"),
+                KEY_LEFT => (KEY_HOME, "Home"),
+                KEY_RIGHT => (KEY_END, "End"),
+                KEY_UP => (KEY_PAGEUP, "PgUp"),
+                KEY_DOWN => (KEY_PAGEDOWN, "PgDn"),
+                _ => return key,
+            };
+        }
+        key
+    }
+
+    pub fn key_press(&self, key: KeySpec) -> (VkModifiers, KeySpec) {
+        let mods = self.effective_modifiers();
+        #[cfg(target_os = "macos")]
+        {
+            let resolved = self.resolved_key(key);
+            let mut mods = mods;
+            // 已转成系统功能、标准 F 键或导航键的组合无需再次送出独立 fn。
+            if key.kind == KeyKind::Function || key.keycode != resolved.keycode {
+                mods.active[ModKey::Fn as usize] = false;
+            }
+            (mods, resolved)
+        }
+        #[cfg(target_os = "linux")]
+        (mods, key)
+    }
+
     pub fn has_any_active(&self) -> bool {
         self.caps_locked || self.slots.iter().any(ModSlot::is_active)
     }
@@ -97,7 +165,14 @@ impl ModifierBank {
     /// 实时同步按住的键，供 Shift+点击等跨面板操作使用。
     pub fn held_modifiers(&self) -> VkModifiers {
         VkModifiers {
-            active: std::array::from_fn(|i| self.slots[i].held_count > 0),
+            active: std::array::from_fn(|i| {
+                // 单击/双击 fn 只切换本地键层，避免触发地球键或听写快捷键。
+                #[cfg(target_os = "macos")]
+                if i == ModKey::Fn as usize {
+                    return false;
+                }
+                self.slots[i].held_count > 0
+            }),
             locked: self.locked_caps_mask(),
         }
     }
@@ -123,6 +198,10 @@ impl ModifierBank {
         s.held_count = s.held_count.saturating_add(1);
         if s.held_count == 1 {
             s.used_while_held = false;
+            #[cfg(target_os = "macos")]
+            if key == ModKey::Fn {
+                self.fn_pressed_at = Some(Instant::now());
+            }
         }
     }
 
@@ -130,6 +209,16 @@ impl ModifierBank {
         let s = &mut self.slots[key as usize];
         s.held_count = s.held_count.saturating_sub(1);
         if s.held_count > 0 {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if key == ModKey::Fn
+            && self.fn_pressed_at.take().is_some_and(|start| {
+                now.saturating_duration_since(start) >= Duration::from_millis(480)
+            })
+            && !s.used_while_held
+        {
+            // 长按只预览键层，松开后恢复。
             return;
         }
         if s.used_while_held {
@@ -866,6 +955,30 @@ mod tests {
             bank.on_mod_press(right);
             bank.on_mod_release(right, now + Duration::from_millis(200));
             assert!(!bank.has_any_active());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keyboard_holding_fn_to_preview_does_not_latch_it() {
+        let mut bank = ModifierBank::default();
+        let f1 = KEYS_87[1];
+        bank.on_mod_press(ModKey::Fn);
+        assert_eq!(bank.resolved_key(f1).keycode, KEY_F1);
+        bank.on_mod_release(ModKey::Fn, Instant::now() + Duration::from_secs(1));
+        assert!(!bank.has_any_active());
+        assert_eq!(bank.resolved_key(f1).keycode, mac_keys::KEY_BRIGHTNESSDOWN);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keyboard_linux_function_row_sends_original_keys() {
+        let bank = ModifierBank::default();
+        for &key in KEYS_87.iter().filter(|key| key.kind == KeyKind::Function) {
+            let (mods, output) = bank.key_press(key);
+            assert_eq!(output.keycode, key.keycode);
+            assert_eq!(mods.depressed_mask(), 0);
+            assert!(!output.repeatable);
         }
     }
 

@@ -56,6 +56,7 @@ enum {
     GG_EV_TRAY_OPEN_EDGE_SETTINGS = 25,
     GG_EV_TOUCH_CANCEL = 26,
     GG_EV_KEYBOARD_BOUNDS = 27,
+    GG_EV_FUNCTION_KEYS_CHANGED = 28,
 };
 
 enum {
@@ -1355,6 +1356,15 @@ static void gg_watch_keyboard(NSRunningApplication *app) {
     timer.tolerance = 0.06;
 }
 
+bool gg_macos_standard_function_keys(void) {
+    // 未设置时遵循 Apple 键盘默认的系统功能层，兼容旧的独立键盘偏好域。
+    Boolean valid = false;
+    Boolean standard = CFPreferencesGetAppBooleanValue(
+        CFSTR("com.apple.keyboard.fnState"), kCFPreferencesCurrentApplication, &valid);
+    return valid ? standard : CFPreferencesGetAppBooleanValue(
+        CFSTR("fnState"), CFSTR("com.apple.keyboard"), NULL);
+}
+
 void gg_macos_init(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -1517,6 +1527,20 @@ void gg_macos_init(void) {
                         ev.width = sw;
                         ev.height = sh;
                         ev.scale = sc;
+                        gg_rust_push_macos_event(ev);
+                        gg_post_wakeup_event();
+                    }];
+
+        // 系统切换标准功能键偏好时通知已打开的键盘，无需在每帧查询偏好。
+        [[NSDistributedNotificationCenter defaultCenter]
+            addObserverForName:@"com.apple.keyboard.fnstatedidchange"
+                        object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        GgMacRawEvent ev = {0};
+                        ev.kind = GG_EV_FUNCTION_KEYS_CHANGED;
+                        ev.flags = gg_macos_standard_function_keys() ? 1 : 0;
                         gg_rust_push_macos_event(ev);
                         gg_post_wakeup_event();
                     }];
@@ -2129,6 +2153,32 @@ void gg_macos_scroll_pixel(int32_t wheel_y, int32_t wheel_x, uint64_t cg_flags) 
         }
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
+    }
+}
+
+static CGEventRef gg_media_key_event(uint16_t key, bool down, bool is_repeat, uint64_t cg_flags) {
+    // NX_SUBTYPE_AUX_CONTROL_BUTTONS 的 data1 高 16 位为 NX_KEYTYPE，低位为按键状态和连发位。
+    NSInteger state = ((down ? NX_KEYDOWN : NX_KEYUP) << 8) | (down && is_repeat ? 1 : 0);
+    NSEventModifierFlags mods = cg_flags & (NSEventModifierFlagShift | NSEventModifierFlagControl |
+                                           NSEventModifierFlagOption | NSEventModifierFlagCommand);
+    NSEvent *event = [NSEvent otherEventWithType:NSEventTypeSystemDefined
+                                        location:NSZeroPoint
+                                   modifierFlags:mods | state
+                                       timestamp:NSProcessInfo.processInfo.systemUptime
+                                    windowNumber:0
+                                         context:nil
+                                         subtype:NX_SUBTYPE_AUX_CONTROL_BUTTONS
+                                           data1:((NSInteger)key << 16) | state
+                                           data2:-1];
+    CGEventRef cg = event.CGEvent;
+    if (cg) CGEventSetSource(cg, gg_get_event_source());
+    return cg;
+}
+
+void gg_macos_media_key_event(uint16_t key, bool down, bool is_repeat, uint64_t cg_flags) {
+    @autoreleasepool {
+        CGEventRef cg = gg_media_key_event(key, down, is_repeat, cg_flags);
+        if (cg) CGEventPost(kCGHIDEventTap, cg);
     }
 }
 
