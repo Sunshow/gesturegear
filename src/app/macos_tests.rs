@@ -495,6 +495,270 @@ fn keyboard_avoids_ball_ring_and_trackpad_without_changing_saved_positions() {
     );
 }
 
+fn shortcut_fixture() -> AppState {
+    let mut app = fixture();
+    app.ensure_trackpad_window(
+        PanelPlacement {
+            x: 900,
+            y: 60,
+            scale: 1.0,
+        },
+        &PlatformQh::new(),
+    );
+    app
+}
+
+fn finger_on(w: &LayerWindow, (x, y, width, height): (f64, f64, f64, f64)) -> GgMacRawEvent {
+    finger(
+        w,
+        w.pos.active_x as f64 + x + width * 0.5,
+        w.pos.active_y as f64 + y + height * 0.5,
+    )
+}
+
+fn tap_control(app: &mut AppState, mut ev: GgMacRawEvent) {
+    send(app, ev);
+    ev.kind = GG_EV_MOUSE_UP;
+    send(app, ev);
+}
+
+#[test]
+fn floating_shortcuts_leave_the_gap_inert_and_the_title_draggable() {
+    let mut app = shortcut_fixture();
+    let tp = app.trackpad_state.as_ref().unwrap();
+    let (x, y) = (tp.window.pos.active_x, tp.window.pos.active_y);
+    let header_y = y as f64 + tp.zones.header_y;
+    let gap = finger(&tp.window, x as f64 + 45.0, header_y - 2.0);
+    let title = finger(&tp.window, gap.global_x, header_y + tp.zones.header_h * 0.5);
+    for (mut ev, draggable) in [(gap, false), (title, true)] {
+        send(&mut app, ev);
+        ev.kind = GG_EV_MOUSE_DRAGGED;
+        ev.global_x += 28.0;
+        ev.global_y += 20.0;
+        send(&mut app, ev);
+        let tp = app.trackpad_state.as_ref().unwrap();
+        assert_eq!(tp.header_grab.is_some(), draggable);
+        let expected = if draggable { (x + 28, y + 20) } else { (x, y) };
+        assert_eq!((tp.window.pos.target_x, tp.window.pos.target_y), expected);
+        assert!(tp.touch_indicator.is_none());
+        ev.kind = if draggable {
+            GG_EV_TOUCH_CANCEL
+        } else {
+            GG_EV_MOUSE_UP
+        };
+        send(&mut app, ev);
+    }
+    assert!(app.input_engine.key_events.is_empty());
+    assert_eq!(app.input_engine.target_cursor, (700.0, 400.0));
+}
+
+#[test]
+fn trackpad_shortcuts_send_one_chord_on_release_and_cancel_outside() {
+    let mut app = shortcut_fixture();
+    let tp = app.trackpad_state.as_ref().unwrap();
+    let events: Vec<_> = tp
+        .zones
+        .shortcut_buttons()
+        .map(|(_, rect)| finger_on(&tp.window, rect))
+        .collect();
+    let enter = events[4];
+    let release = GgMacRawEvent {
+        kind: GG_EV_MOUSE_UP,
+        ..enter
+    };
+    // 最后一次移动被合并到松手事件、滑出后滑回，以及系统取消。
+    send(&mut app, enter);
+    send(
+        &mut app,
+        GgMacRawEvent {
+            global_x: events[3].global_x,
+            ..release
+        },
+    );
+    send(&mut app, enter);
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_DRAGGED,
+            global_y: 200.0,
+            ..enter
+        },
+    );
+    send(&mut app, release);
+    send(&mut app, enter);
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_TOUCH_CANCEL,
+            ..enter
+        },
+    );
+    assert!(app.input_engine.key_events.is_empty());
+
+    // CoreGraphics 键码和修饰键掩码。鼠标与直接触摸共用同一条动作路径。
+    const CMD: u64 = 0x0010_0000;
+    const SHIFT: u64 = 0x0002_0000;
+    let expected = [
+        (0x35, 0),
+        (0x08, CMD),
+        (0x09, CMD),
+        (0x15, SHIFT | CMD),
+        (0x24, 0),
+    ];
+    assert_eq!(events.len(), expected.len());
+    for (mut ev, (key, mods)) in events.into_iter().zip(expected) {
+        if key == 0x08 {
+            ev.flags = 0;
+        }
+        send(&mut app, ev);
+        assert!(app.input_engine.key_events.is_empty());
+        assert!(app
+            .trackpad_state
+            .as_ref()
+            .unwrap()
+            .touch_indicator
+            .is_none());
+        ev.kind = GG_EV_MOUSE_UP;
+        send(&mut app, ev);
+        let keys = std::mem::take(&mut app.input_engine.key_events);
+        let mut ordinary = keys.iter().filter(|(k, _, _)| !matches!(k, 0x37 | 0x38));
+        let down = ordinary.next().unwrap();
+        let up = ordinary.next().unwrap();
+        assert_eq!((down.0, down.1, down.2 & 0xffff_0000), (key, true, mods));
+        assert_eq!((up.0, up.1), (key, false));
+        assert!(ordinary.next().is_none());
+        assert_eq!(keys.last().unwrap().2, 0);
+    }
+    assert_eq!(app.input_engine.target_cursor, (700.0, 400.0));
+    assert!(!app.input_engine.left_pressed && !app.input_engine.drag_locked);
+    assert!(app.trackpad_state.as_ref().unwrap().touches.is_empty());
+    assert!(app.keyboard_state.is_none());
+}
+
+#[test]
+fn trackpad_shortcut_paging_cancels_old_touches_and_survives_resize() {
+    let mut app = shortcut_fixture();
+    let qh = PlatformQh::new();
+    app.config.trackpad.shortcuts.extend([
+        ContextActionItemConfig::new("Tab", "key:TAB", "normal"),
+        ContextActionItemConfig::new("退格", "key:BACKSPACE", "normal"),
+    ]);
+    app.refresh_trackpad_zones(&qh);
+    let down = |app: &mut AppState, id, hit| {
+        let pad = &app.trackpad_state.as_ref().unwrap().zones;
+        let (_, (x, y, w, h)) = pad.shortcut_buttons().find(|(k, _)| *k == hit).unwrap();
+        app.on_trackpad_touch_down(id, x + w * 0.5, y + h * 0.5, &PlatformConn, &qh);
+    };
+    down(&mut app, 1, TrackpadHit::Shortcut(0));
+    down(&mut app, 2, TrackpadHit::NextShortcutPage);
+    app.on_trackpad_touch_up(2, &PlatformConn, &qh);
+    app.on_trackpad_touch_up(1, &PlatformConn, &qh);
+    assert!(app.input_engine.key_events.is_empty());
+
+    app.apply_trackpad_scale(0.75, false);
+    down(&mut app, 3, TrackpadHit::Shortcut(5));
+    app.on_trackpad_touch_up(3, &PlatformConn, &qh);
+    assert_eq!(
+        app.input_engine.key_events,
+        [(0x30, true, 0), (0x30, false, 0)]
+    );
+
+    down(&mut app, 4, TrackpadHit::Shortcut(6));
+    app.config.trackpad.shortcuts.truncate(5);
+    app.refresh_trackpad_zones(&qh);
+    app.on_trackpad_touch_up(4, &PlatformConn, &qh);
+    assert_eq!(app.input_engine.key_events.len(), 2);
+    let pad = &app.trackpad_state.as_ref().unwrap().zones;
+    assert_eq!(
+        pad.shortcut_buttons().next().unwrap().0,
+        TrackpadHit::Shortcut(0)
+    );
+}
+
+#[test]
+fn trackpad_shortcut_editor_reorders_edits_hides_and_restores_live() {
+    let mut app = shortcut_fixture();
+    let qh = PlatformQh::new();
+    app.config_path = std::env::temp_dir().join(format!(
+        "gesturegear-test-trackpad-shortcuts-{}.toml",
+        std::process::id()
+    ));
+    let tap = |app: &mut AppState, rect: fn(&SettingsUiLayout) -> (f64, f64, f64, f64)| {
+        let st = app.settings_state.as_ref().unwrap();
+        let ev = finger_on(&st.window, rect(&st.layout));
+        tap_control(app, ev);
+    };
+    let tp = app.trackpad_state.as_ref().unwrap();
+    let original_h = tp.window.logical_h;
+    let gear = finger_on(&tp.window, tp.zones.settings_btn);
+    tap_control(&mut app, gear);
+    assert_eq!(
+        app.settings_state.as_ref().unwrap().view.nav,
+        SettingsNavTarget::EdgeGestures
+    );
+    tap(&mut app, |l| l.tp_shortcuts_btn);
+    assert_eq!(
+        app.settings_state.as_ref().unwrap().view.nav,
+        SettingsNavTarget::TrackpadShortcuts
+    );
+    let defaults = app.config.trackpad.shortcuts.clone();
+    tap(&mut app, |l| l.active_slots[0].down_rect);
+    assert_eq!(app.config.trackpad.shortcuts[0].action, "copy");
+    tap(&mut app, |l| l.active_slots[1].remove_rect);
+    assert_eq!(app.config.trackpad.shortcuts.len(), 4);
+    tap(&mut app, |l| l.lib_rows[5].1);
+    assert_eq!(app.config.trackpad.shortcuts[4].action, "undo");
+    tap(&mut app, |l| l.active_slots[4].row_rect);
+    tap(&mut app, |l| l.item_label_field);
+    tap(&mut app, |l| l.editor_clear_btn);
+    app.apply_settings_text_op(TextOp::Push("返回".into()), &qh);
+    tap(&mut app, |l| l.item_action_field);
+    tap(&mut app, |l| l.editor_clear_btn);
+    app.apply_settings_text_op(TextOp::Push("key:ESC".into()), &qh);
+    tap(&mut app, |l| l.editor_finish_btn);
+    tap(&mut app, |l| l.style_btns[3]);
+    assert_eq!(
+        app.config.trackpad.shortcuts[4],
+        ContextActionItemConfig::new("返回", "key:ESC", "success")
+    );
+    tap(&mut app, |l| l.scene_enable_btn);
+    let hidden = app.trackpad_state.as_ref().unwrap();
+    assert!(hidden.window.logical_h < original_h);
+    assert_eq!(
+        hidden.window.pos.target_y + hidden.window.logical_h as i32,
+        60 + original_h as i32
+    );
+    assert_eq!(hidden.zones.shortcut_buttons().count(), 0);
+    let saved: AppConfig =
+        toml::from_str(&std::fs::read_to_string(&app.config_path).unwrap()).unwrap();
+    assert!(!saved.trackpad.show_shortcut_bar);
+    assert_eq!(saved.trackpad.shortcuts, app.config.trackpad.shortcuts);
+    tap(&mut app, |l| l.scene_enable_btn);
+    let tp = app.trackpad_state.as_ref().unwrap();
+    assert_eq!(tp.window.logical_h, original_h);
+    let (_, rect) = tp.zones.shortcut_buttons().last().unwrap();
+    let key = finger_on(&tp.window, rect);
+    tap_control(&mut app, key);
+    assert_eq!(
+        app.input_engine.key_events,
+        [(0x35, true, 0), (0x35, false, 0)]
+    );
+    tap(&mut app, |l| l.add_custom_item_btn);
+    assert!(app.is_settings_editing());
+    tap(&mut app, |l| l.template_btns[5]);
+    assert!(!app.is_settings_editing());
+    assert_eq!(app.config.trackpad.shortcuts[5].label, "Tab");
+    assert_eq!(app.config.trackpad.shortcuts[5].action, "key:TAB");
+    tap(&mut app, |l| l.scene_reset_or_del_btn);
+    assert_eq!(app.config.trackpad.shortcuts, defaults);
+    tap(&mut app, |l| l.tp_shortcuts_btn);
+    assert_eq!(
+        app.settings_state.as_ref().unwrap().view.nav,
+        SettingsNavTarget::EdgeGestures
+    );
+    std::fs::remove_file(&app.config_path).unwrap();
+}
+
 #[test]
 fn settings_edge_page_toggles_trackpad_voice_pill_live_and_persists_config() {
     let mut app = fixture();
@@ -527,7 +791,7 @@ fn settings_edge_page_toggles_trackpad_voice_pill_live_and_persists_config() {
     app.open_settings_at_nav(&qh, SettingsNavTarget::EdgeGestures, true);
     let (st_win_x, st_win_y, voice_rect) = {
         let st = app.settings_state.as_ref().unwrap();
-        assert!(st.view.tp_show_voice_btn);
+        assert!(st.view.trackpad.show_voice_button);
         (
             st.window.pos.active_x as f64,
             st.window.pos.active_y as f64,
@@ -544,7 +808,7 @@ fn settings_edge_page_toggles_trackpad_voice_pill_live_and_persists_config() {
     send(&mut app, ev);
 
     assert!(!app.config.trackpad.show_voice_button);
-    assert!(!app.settings_state.as_ref().unwrap().view.tp_show_voice_btn);
+    assert!(!app.settings_state.as_ref().unwrap().view.trackpad.show_voice_button);
     assert!(
         app.trackpad_state
             .as_ref()
@@ -566,7 +830,7 @@ fn settings_edge_page_toggles_trackpad_voice_pill_live_and_persists_config() {
     send(&mut app, ev2);
 
     assert!(app.config.trackpad.show_voice_button);
-    assert!(app.settings_state.as_ref().unwrap().view.tp_show_voice_btn);
+    assert!(app.settings_state.as_ref().unwrap().view.trackpad.show_voice_button);
     assert!(
         app.trackpad_state
             .as_ref()

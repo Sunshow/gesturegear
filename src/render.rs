@@ -20,6 +20,7 @@ use crate::config_ui::{
 use crate::config::{
     ContextActionItemConfig, EdgeGestureConfig, RadialItemConfig, RadialTextDirection,
     ResolvedPalette, RgbaColor, ShortcutItemConfig, SmartContextConfig, TrackpadConfig,
+    DEFAULT_TRACKPAD_SHORTCUTS,
 };
 use crate::context::{
     is_builtin_scene_enabled, library_candidates_for_app_scene,
@@ -1417,13 +1418,33 @@ pub fn draw_glass_panel_frame(
     highlight_active: bool,
     palette: &ResolvedPalette,
 ) {
+    draw_glass_frame_in(
+        pixmap,
+        (0.0, 0.0, w, h),
+        radius,
+        out_scale,
+        highlight_active,
+        palette,
+    );
+}
+
+fn draw_glass_frame_in(
+    pixmap: &mut Pixmap,
+    (x, y, w, h): (f32, f32, f32, f32),
+    radius: f32,
+    out_scale: f32,
+    highlight_active: bool,
+    palette: &ResolvedPalette,
+) {
     let inset = 1.0 * out_scale;
+    let left = x + inset;
+    let top = y + inset;
     let fw = (w - inset * 2.0).max(4.0);
     let fh = (h - inset * 2.0).max(4.0);
     fill_vertical_gradient_rrect(
         pixmap,
-        inset,
-        inset,
+        left,
+        top,
         fw,
         fh,
         radius,
@@ -1432,15 +1453,15 @@ pub fn draw_glass_panel_frame(
     );
 
     // 顶边 1px 半透明镜面高光细线
-    let sheen_x0 = inset + radius * 0.72;
-    let sheen_x1 = inset + fw - radius * 0.72;
+    let sheen_x0 = left + radius * 0.72;
+    let sheen_x1 = left + fw - radius * 0.72;
     if sheen_x1 > sheen_x0 {
         draw_line(
             pixmap,
             sheen_x0,
-            inset + 1.0 * out_scale,
+            top + 1.0 * out_scale,
             sheen_x1,
-            inset + 1.0 * out_scale,
+            top + 1.0 * out_scale,
             1.0 * out_scale,
             palette.hairline_top,
         );
@@ -1451,7 +1472,7 @@ pub fn draw_glass_panel_frame(
     } else {
         (palette.outer_border, 1.0 * out_scale)
     };
-    stroke_rounded_rect(pixmap, inset, inset, fw, fh, radius, border_w, border_col);
+    stroke_rounded_rect(pixmap, left, top, fw, fh, radius, border_w, border_col);
 }
 
 /// 绘制现代无粗框微立体键帽 / 卡片底面（带 1.2px 柔和底沉降阴影与极淡边缘）
@@ -2965,12 +2986,17 @@ fn build_annular_sector_path(
 pub const TRACKPAD_MIN_SCALE: f32 = 0.55;
 pub const TRACKPAD_MAX_SCALE: f32 = 1.90;
 
+// 超过六键时为翻页键预留最右一格，避免长列表把按键挤得无法触摸。
+const SHORTCUTS_PER_PAGE: usize = 5;
+
 /// 虚拟触控板内部区域几何划分（渲染与多点触控命中检测共用）
 #[derive(Debug, Clone, Copy)]
 pub struct TrackpadZones {
     pub scale: f64,
     pub width: f64,
     pub height: f64,
+    /// 主面板在透明窗口中的起点。悬浮快捷栏和间隙均位于此坐标上方。
+    pub header_y: f64,
     pub header_h: f64,
     pub close_btn: (f64, f64, f64, f64),  // x, y, w, h
     pub zoom_out_btn: (f64, f64, f64, f64),
@@ -2978,6 +3004,9 @@ pub struct TrackpadZones {
     pub zoom_in_btn: (f64, f64, f64, f64),
     pub voice_btn: Option<(f64, f64, f64, f64)>,
     pub voice_btn_compact: bool,
+    shortcut_row: (f64, f64, f64, f64),
+    shortcut_count: usize,
+    shortcut_page: usize,
     pub switch_keyboard_btn: Option<(f64, f64, f64, f64)>,
     pub switch_nine_grid_btn: Option<(f64, f64, f64, f64)>,
     pub nine_grid_active: bool,
@@ -2999,6 +3028,8 @@ pub enum TrackpadHit {
     ZoomResetBtn,
     ZoomInBtn,
     VoiceBtn,
+    Shortcut(usize),
+    NextShortcutPage,
     SwitchKeyboardBtn,
     SwitchNineGridBtn,
     SwitchAgentBtn,
@@ -3010,6 +3041,12 @@ pub enum TrackpadHit {
     BtnDragLock,
     BtnRight,
     Background,
+}
+
+impl TrackpadHit {
+    pub fn is_shortcut(self) -> bool {
+        matches!(self, Self::Shortcut(_) | Self::NextShortcutPage)
+    }
 }
 
 impl TrackpadZones {
@@ -3044,7 +3081,18 @@ impl TrackpadZones {
     ) -> Self {
         let s = scale.clamp(TRACKPAD_MIN_SCALE, TRACKPAD_MAX_SCALE) as f64;
         let w = (cfg.width as f64 * s).round().max(180.0);
-        let body_h = (cfg.height as f64 * s).round().max(130.0);
+        let shortcut_count = if cfg.show_shortcut_bar {
+            cfg.shortcuts.len()
+        } else {
+            0
+        };
+        let (shortcut_h, shortcut_gap) = if shortcut_count == 0 {
+            (0.0, 0.0)
+        } else {
+            ((36.0 * s).round().max(24.0), (6.0 * s).round().max(4.0))
+        };
+        let header_y = shortcut_h + shortcut_gap;
+        let body_h = (cfg.height as f64 * s).round().max(130.0) + header_y;
         let footer_h = (16.0 * s).max(12.0);
         let h = body_h + footer_h;
 
@@ -3052,7 +3100,7 @@ impl TrackpadZones {
         let pad_margin = (10.0 * s).round().max(5.0);
         let btn_h = (42.0 * s).round().max(26.0);
         let btn_y = body_h - pad_margin - btn_h;
-        let pad_y = header_h + (4.0 * s).max(2.0);
+        let pad_y = header_y + header_h + (4.0 * s).max(2.0);
         let pad_h = (btn_y - (8.0 * s).max(4.0) - pad_y).max(48.0);
 
         let scroll_w = cfg.scroll_strip_width.clamp(26.0, 64.0) * s;
@@ -3065,8 +3113,9 @@ impl TrackpadZones {
 
         // 极简触控板顶栏：左侧拖拽条与标题，右侧保留可选 [🎤 语音] 胶囊 + [⌨ 输入工作台] [⚙] [✕]
         let hb_gap = (3.5 * s).max(2.0);
-        let hb_y = (4.0 * s.min(1.0)).max(2.5);
-        let hb_h = (header_h - hb_y * 2.0).max(15.0);
+        let hb_inset = (4.0 * s.min(1.0)).max(2.5);
+        let hb_y = header_y + hb_inset;
+        let hb_h = (header_h - hb_inset * 2.0).max(15.0);
         let right = w - pad_margin;
 
         let close_w = (27.0 * s).round().max(18.0);
@@ -3112,6 +3161,7 @@ impl TrackpadZones {
             scale: s,
             width: w,
             height: h,
+            header_y,
             header_h,
             close_btn,
             zoom_out_btn,
@@ -3119,6 +3169,9 @@ impl TrackpadZones {
             zoom_in_btn,
             voice_btn,
             voice_btn_compact,
+            shortcut_row: (pad_margin, 0.0, total_btn_w, shortcut_h),
+            shortcut_count,
+            shortcut_page: 0,
             switch_keyboard_btn,
             switch_nine_grid_btn,
             nine_grid_active,
@@ -3168,7 +3221,71 @@ impl TrackpadZones {
         Self::clamp_scale_for_screen(cfg, raw, screen_w, screen_h)
     }
 
+    fn shortcut_inset(&self) -> f64 {
+        (4.0 * self.scale).max(2.5)
+    }
+
+    fn shortcut_frame(&self) -> (f64, f64, f64, f64) {
+        let (x, y, w, h) = self.shortcut_row;
+        let inset = self.shortcut_inset();
+        (x - inset, y, w + 2.0 * inset, h)
+    }
+
+    fn shortcut_pages(&self) -> usize {
+        if self.shortcut_count <= SHORTCUTS_PER_PAGE + 1 {
+            1
+        } else {
+            self.shortcut_count.div_ceil(SHORTCUTS_PER_PAGE)
+        }
+    }
+
+    pub fn next_shortcut_page(&mut self) {
+        self.shortcut_page = (self.shortcut_page + 1) % self.shortcut_pages();
+    }
+
+    pub fn preserve_shortcut_page(&mut self, previous: &Self) {
+        self.shortcut_page = previous.shortcut_page.min(self.shortcut_pages() - 1);
+    }
+
+    pub fn shortcut_buttons(&self) -> impl Iterator<Item = (TrackpadHit, (f64, f64, f64, f64))> {
+        let (x, y, w, h) = self.shortcut_row;
+        let paged = self.shortcut_pages() > 1;
+        let start = self.shortcut_page * SHORTCUTS_PER_PAGE;
+        let count = if paged {
+            (self.shortcut_count - start).min(SHORTCUTS_PER_PAGE)
+        } else {
+            self.shortcut_count
+        };
+        let gap = (6.0 * self.scale).round().max(3.0);
+        let pager_step = if paged {
+            (w + gap) / (SHORTCUTS_PER_PAGE + 1) as f64
+        } else {
+            0.0
+        };
+        let key_step = (w + gap - pager_step) / count.max(1) as f64;
+        let pager = (x + w + gap - pager_step, y, pager_step - gap, h);
+        (0..count)
+            .map(move |i| {
+                let rect = (x + i as f64 * key_step, y, key_step - gap, h);
+                (TrackpadHit::Shortcut(start + i), rect)
+            })
+            .chain(paged.then_some((TrackpadHit::NextShortcutPage, pager)))
+    }
+
     pub fn hit_test(&self, lx: f64, ly: f64) -> TrackpadHit {
+        if ly < self.header_y {
+            // 两端的透明圆角和悬浮条下方的空隙均不响应按键。
+            let (x, y, w, h) = self.shortcut_frame();
+            let r = h * 0.5;
+            let cx = lx.clamp(x + r, x + w - r);
+            if (lx - cx).hypot(ly - y - r) > r - 0.5 {
+                return TrackpadHit::Background;
+            }
+            return self
+                .shortcut_buttons()
+                .find(|&(_, rect)| point_in_rect(lx, ly, rect))
+                .map_or(TrackpadHit::Background, |(hit, _)| hit);
+        }
         if point_in_rect(lx, ly, self.close_btn) {
             return TrackpadHit::CloseBtn;
         }
@@ -3204,7 +3321,7 @@ impl TrackpadZones {
         if point_in_rect(lx, ly, self.settings_btn) {
             return TrackpadHit::SettingsBtn;
         }
-        if ly <= self.header_h {
+        if ly <= self.header_y + self.header_h {
             return TrackpadHit::HeaderDrag;
         }
         if point_in_rect_expanded_tp(lx, ly, self.resize_handle, 4.0, 3.0)
@@ -3571,6 +3688,8 @@ pub fn draw_trackpad(
     pixmap: &mut Pixmap,
     out_scale: f32,
     zones: &TrackpadZones,
+    shortcuts: &[ContextActionItemConfig],
+    pressed_shortcut: Option<TrackpadHit>,
     left_held: bool,
     drag_locked: bool,
     right_flash: bool,
@@ -3588,16 +3707,24 @@ pub fn draw_trackpad(
     let ts = zones.scale as f32;
     let hs = ts.clamp(0.62, 1.26) * out_scale;
 
-    // 现代毛玻璃微渐变外框
+    // 同一个非激活窗口内分别绘制两块浮层，保留中间的透明间隙。
+    let header_y = zones.header_y as f32 * out_scale;
     let card_r = (16.0 * ts.clamp(0.78, 1.20)) * out_scale;
-    draw_glass_panel_frame(pixmap, w, h, card_r, out_scale, drag_locked || resizing, palette);
+    draw_glass_frame_in(
+        pixmap,
+        (0.0, header_y, w, h - header_y),
+        card_r,
+        out_scale,
+        drag_locked || resizing,
+        palette,
+    );
     if voice_active {
         stroke_rounded_rect(
             pixmap,
             0.6 * out_scale,
-            0.6 * out_scale,
+            header_y + 0.6 * out_scale,
             (w - 1.2 * out_scale).max(4.0),
-            (h - 1.2 * out_scale).max(4.0),
+            (h - header_y - 1.2 * out_scale).max(4.0),
             card_r,
             1.35 * out_scale,
             palette.danger.with_alpha(168),
@@ -3611,7 +3738,7 @@ pub fn draw_trackpad(
     fill_rounded_rect(
         pixmap,
         grip_x,
-        header_h * 0.5 - 1.8 * out_scale,
+        header_y + header_h * 0.5 - 1.8 * out_scale,
         grip_w,
         3.6 * out_scale,
         1.8 * out_scale,
@@ -3637,7 +3764,7 @@ pub fn draw_trackpad(
         &mut pixmap.as_mut(),
         title,
         title_left,
-        header_h * 0.51,
+        header_y + header_h * 0.51,
         14.0 * hs,
         title_max_w,
         title_col,
@@ -3692,6 +3819,18 @@ pub fn draw_trackpad(
         palette,
         font,
     );
+
+    if zones.shortcut_count > 0 {
+        draw_trackpad_shortcut_bar(
+            pixmap,
+            out_scale,
+            zones,
+            shortcuts,
+            pressed_shortcut,
+            palette,
+            font,
+        );
+    }
 
     // 主触控凹槽区
     let (px, py, pw, ph) = scale_rect(zones.pad_rect, out_scale);
@@ -3778,6 +3917,87 @@ pub fn draw_trackpad(
     );
 
     draw_corner_resize_arc(pixmap, w, h, out_scale, resizing, palette);
+}
+
+fn draw_trackpad_shortcut_bar(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    zones: &TrackpadZones,
+    shortcuts: &[ContextActionItemConfig],
+    pressed_shortcut: Option<TrackpadHit>,
+    palette: &ResolvedPalette,
+    font: &FontRenderer,
+) {
+    let ts = zones.scale as f32;
+    let frame @ (sx, sy, sw, sh) = scale_rect(zones.shortcut_frame(), out_scale);
+    let inset = zones.shortcut_inset() as f32 * out_scale;
+    let radius = sh * 0.5;
+    fill_rounded_rect(
+        pixmap,
+        sx + out_scale,
+        sy + 2.5 * out_scale,
+        sw - 2.0 * out_scale,
+        sh - 0.5 * out_scale,
+        radius,
+        palette.key_shadow,
+    );
+    draw_glass_frame_in(pixmap, frame, radius, out_scale, false, palette);
+
+    let mut prev_plain_right = None;
+    for (hit, rect) in zones.shortcut_buttons() {
+        let (x, y, w, h) = scale_rect(rect, out_scale);
+        let page_label;
+        let (label, style) = match hit {
+            TrackpadHit::Shortcut(idx) => {
+                let Some(item) = shortcuts.get(idx) else {
+                    continue;
+                };
+                (item.label.as_str(), AgentCardStyle::parse(&item.style))
+            }
+            TrackpadHit::NextShortcutPage => {
+                page_label = format!("{}/{} ›", zones.shortcut_page + 1, zones.shortcut_pages());
+                (page_label.as_str(), AgentCardStyle::Accent)
+            }
+            _ => continue,
+        };
+        let pressed = pressed_shortcut == Some(hit);
+        let (bg, border, fg, _) = resolve_agent_card_colors(style, pressed, false, palette);
+        if pressed || style != AgentCardStyle::Normal {
+            prev_plain_right = None;
+            let key_h = h - 2.0 * inset;
+            let key_y = y + inset;
+            fill_rounded_rect(pixmap, x, key_y, w, key_h, key_h * 0.5, bg);
+            stroke_rounded_rect(pixmap, x, key_y, w, key_h, key_h * 0.5, 0.85 * out_scale, border);
+        } else {
+            if let Some(right) = prev_plain_right {
+                let divider = (right + x) * 0.5;
+                draw_line(
+                    pixmap,
+                    divider,
+                    y + h * 0.28,
+                    divider,
+                    y + h * 0.72,
+                    out_scale,
+                    palette.fg_muted.with_alpha(80),
+                );
+            }
+            prev_plain_right = Some(x + w);
+        }
+        let (label, size, _) = font.fit_label(
+            label,
+            14.0 * ts.clamp(0.75, 1.35) * out_scale,
+            w - 6.0 * out_scale,
+            false,
+        );
+        font.draw_centered_text(
+            &mut pixmap.as_mut(),
+            &label,
+            x + w * 0.5,
+            y + h * 0.51,
+            size,
+            fg,
+        );
+    }
 }
 
 fn draw_button(
@@ -5448,7 +5668,7 @@ pub const THEME_PRESETS: [(&str, &str); 5] = [
     ("ember", "暖珀"),
 ];
 
-pub const SETTINGS_ACTION_TEMPLATES: [(&str, &str, bool); 8] = [
+const SETTINGS_ACTION_TEMPLATES: [(&str, &str, bool); 8] = [
     ("快捷键", "key:CMD+", true),
     ("外部命令", "exec:open -a ", true),
     ("发文本↵", "submit:", true),
@@ -5537,6 +5757,8 @@ pub enum SettingsNavTarget {
     InputDeck,
     /// 4. 🖱 触控与小白条
     EdgeGestures,
+    /// 触控与小白条 → 快捷栏
+    TrackpadShortcuts,
     /// 5. ↑ 更新与关于
     Updates,
     /// 2B. ◎ 圆环与情境 -> 内置情境场景（0..=6 为访达 7 细分场景，7=文本，8=输入框，9=窗口）
@@ -5546,6 +5768,27 @@ pub enum SettingsNavTarget {
 }
 
 impl SettingsNavTarget {
+    pub fn action_templates(self) -> &'static [(&'static str, &'static str, bool); 8] {
+        if self == Self::TrackpadShortcuts {
+            &[
+                ("快捷键", "key:", true),
+                ("外部命令", "exec:", true),
+                ("发文本↵", "submit:", true),
+                ("填草稿", "draft:", true),
+                ("Esc", "key:ESC", false),
+                ("Tab", "key:TAB", false),
+                ("退格", "key:BACKSPACE", false),
+                ("回车", "key:ENTER", false),
+            ]
+        } else {
+            &SETTINGS_ACTION_TEMPLATES
+        }
+    }
+
+    pub fn has_action_editor(self) -> bool {
+        self.is_context_family() || self == Self::TrackpadShortcuts
+    }
+
     pub fn is_context_family(self) -> bool {
         matches!(
             self,
@@ -5593,9 +5836,7 @@ pub struct SettingsCenterViewState {
     pub last_finder_scene_idx: usize,
     pub t9_default_en: bool,
     pub t9_flick_num: bool,
-    pub tp_sensitivity: f64,
-    pub tp_natural_scroll: bool,
-    pub tp_show_voice_btn: bool,
+    pub trackpad: TrackpadConfig,
 }
 
 impl Default for SettingsCenterViewState {
@@ -5627,9 +5868,7 @@ impl Default for SettingsCenterViewState {
             last_finder_scene_idx: 0,
             t9_default_en: false,
             t9_flick_num: true,
-            tp_sensitivity: 1.8,
-            tp_natural_scroll: true,
-            tp_show_voice_btn: true,
+            trackpad: TrackpadConfig::default(),
         }
     }
 }
@@ -5708,6 +5947,7 @@ pub fn settings_active_items_for_view(
     view: &SettingsCenterViewState,
 ) -> Vec<ContextActionItemConfig> {
     match view.nav {
+        SettingsNavTarget::TrackpadShortcuts => view.trackpad.shortcuts.clone(),
         SettingsNavTarget::GlobalRing => view
             .global_radial_items
             .iter()
@@ -5726,6 +5966,7 @@ pub fn settings_active_items_for_nav(
         | SettingsNavTarget::GlobalRing
         | SettingsNavTarget::InputDeck
         | SettingsNavTarget::EdgeGestures
+        | SettingsNavTarget::TrackpadShortcuts
         | SettingsNavTarget::Updates => Vec::new(),
         SettingsNavTarget::BuiltinScene(idx) => {
             let sc = ALL_CONTEXT_SCENES[idx.min(ALL_CONTEXT_SCENES.len() - 1)];
@@ -5741,6 +5982,31 @@ pub fn settings_active_items_for_nav(
 
 pub fn settings_library_for_nav(nav: SettingsNavTarget) -> Vec<ActionCandidate> {
     match nav {
+        SettingsNavTarget::TrackpadShortcuts => DEFAULT_TRACKPAD_SHORTCUTS
+            .into_iter()
+            .chain([
+                ("撤销", "undo", "normal"),
+                ("重做", "redo", "normal"),
+                ("剪切", "cut", "normal"),
+                ("全选", "select_all", "normal"),
+                ("退格", "key:BACKSPACE", "normal"),
+                ("Tab", "key:TAB", "normal"),
+                ("空格", "key:SPACE", "normal"),
+                ("保存", "save", "normal"),
+                ("查找", "find", "normal"),
+            ])
+            .map(|(label, action, style)| ActionCandidate {
+                label,
+                action,
+                desc: match action {
+                    "screenshot" if cfg!(target_os = "macos") => "区域截图 · ⇧⌘4",
+                    "screenshot" => "系统截图键 · Print",
+                    _ => action,
+                },
+                style: CapsuleActionStyle::from_config_str(style),
+                default_on: false,
+            })
+            .collect(),
         SettingsNavTarget::General
         | SettingsNavTarget::InputDeck
         | SettingsNavTarget::EdgeGestures
@@ -5963,6 +6229,7 @@ pub struct SettingsUiLayout {
     pub tp_sens_in_btn: (f64, f64, f64, f64),
     pub tp_natural_btn: (f64, f64, f64, f64),
     pub tp_voice_btn: (f64, f64, f64, f64),
+    pub tp_shortcuts_btn: (f64, f64, f64, f64),
     pub edge_toggle_btn: (f64, f64, f64, f64),
     pub edge_bar_always_btn: (f64, f64, f64, f64),
     pub edge_bar_swipe_btn: (f64, f64, f64, f64),
@@ -6252,7 +6519,13 @@ impl SettingsUiLayout {
         // 2C. 触控与小白条页（EdgeGestures：Row 0 触控板参数，Row 1..7 小白条边缘手势）
         let w_nat = 78.0 * s;
         let w_tp_voice = 82.0 * s;
-        let tp_voice_btn = (gen_right - w_tp_voice, gen_rows_y[0], w_tp_voice, gen_btn_h);
+        let tp_shortcuts_btn = (gen_right - w_tp_voice, gen_rows_y[0], w_tp_voice, gen_btn_h);
+        let tp_voice_btn = (
+            tp_shortcuts_btn.0 - gap - w_tp_voice,
+            gen_rows_y[0],
+            w_tp_voice,
+            gen_btn_h,
+        );
         let tp_natural_btn = (
             tp_voice_btn.0 - gap - w_nat,
             gen_rows_y[0],
@@ -6556,7 +6829,10 @@ impl SettingsUiLayout {
         let mut nav_scroll_prev = (-100.0, -100.0, 0.0, 0.0);
         let mut nav_scroll_next = (-100.0, -100.0, 0.0, 0.0);
 
-        let scene_hdr_y = if is_finder_sub {
+        let is_shortcut_bar = view.nav == SettingsNavTarget::TrackpadShortcuts;
+        let scene_hdr_y = if is_shortcut_bar {
+            body_y
+        } else if is_finder_sub {
             let sub_gap = (4.0 * s).max(2.2);
             let sub_w = ((right_pane_w - sub_gap * 6.0) / 7.0).max(20.0);
             for f_idx in 0..7 {
@@ -6610,7 +6886,9 @@ impl SettingsUiLayout {
             strip_y + strip_h + (6.0 * s).max(3.5)
         };
 
-        let scene_hdr_h = if is_app_scene {
+        let scene_hdr_h = if is_shortcut_bar {
+            gen_row_h
+        } else if is_app_scene {
             (62.0 * s).max(35.0)
         } else {
             (48.0 * s).max(27.0)
@@ -6647,6 +6925,21 @@ impl SettingsUiLayout {
             let del_b = (right_edge - hdr_pad - act_w, r2_y, act_w, r2_h);
             let en_b = (del_b.0 - gap - act_w, r2_y, act_w, r2_h);
             (en_b, del_b, name_f, name_p, match_f, match_p, bind_b)
+        } else if is_shortcut_bar {
+            let reset = (
+                tp_shortcuts_btn.0 - gap - w_tp_voice,
+                gen_rows_y[0],
+                w_tp_voice,
+                gen_btn_h,
+            );
+            let enable = (
+                reset.0 - gap - w_tp_voice,
+                gen_rows_y[0],
+                w_tp_voice,
+                gen_btn_h,
+            );
+            let zero = (-100.0, -100.0, 0.0, 0.0);
+            (enable, reset, zero, zero, zero, zero, zero)
         } else if view.nav == SettingsNavTarget::GlobalRing {
             let bh = (27.0 * s).max(18.0);
             let by = scene_hdr_y + (scene_hdr_h - bh) * 0.5;
@@ -6906,6 +7199,7 @@ impl SettingsUiLayout {
             tp_sens_in_btn,
             tp_natural_btn,
             tp_voice_btn,
+            tp_shortcuts_btn,
             edge_toggle_btn,
             edge_bar_always_btn,
             edge_bar_swipe_btn,
@@ -7099,6 +7393,9 @@ impl SettingsUiLayout {
                 }
             }
             SettingsNavTarget::EdgeGestures => {
+                if point_in_rect(lx, ly, self.tp_shortcuts_btn) {
+                    return SettingsHit::SelectNav(SettingsNavTarget::TrackpadShortcuts);
+                }
                 if point_in_rect(lx, ly, self.tp_sens_out_btn) {
                     return SettingsHit::TrackpadSensOut;
                 }
@@ -7206,6 +7503,17 @@ impl SettingsUiLayout {
                     return SettingsHit::NotesScrollNext;
                 }
             }
+            SettingsNavTarget::TrackpadShortcuts => {
+                if point_in_rect(lx, ly, self.tp_shortcuts_btn) {
+                    return SettingsHit::SelectNav(SettingsNavTarget::EdgeGestures);
+                }
+                if point_in_rect(lx, ly, self.scene_enable_btn) {
+                    return SettingsHit::ToggleSceneEnabled;
+                }
+                if point_in_rect(lx, ly, self.scene_reset_or_del_btn) {
+                    return SettingsHit::ResetCurrentScene;
+                }
+            }
             SettingsNavTarget::GlobalRing
             | SettingsNavTarget::BuiltinScene(_)
             | SettingsNavTarget::AppScene(_) => {
@@ -7300,8 +7608,12 @@ impl SettingsUiLayout {
                         return SettingsHit::BindFrontmostApp;
                     }
                 }
+            }
+        }
 
-                // 左栏：已启用轮盘扇区
+        if view.nav.has_action_editor() {
+            if point_in_rect(lx, ly, self.active_col_rect) {
+                // 左栏：当前动作列表
                 if point_in_rect(lx, ly, self.active_scroll_prev) {
                     return SettingsHit::ActiveScrollPrev;
                 }
@@ -7325,8 +7637,8 @@ impl SettingsUiLayout {
                 if point_in_rect(lx, ly, self.add_custom_item_btn) {
                     return SettingsHit::AddCustomItem;
                 }
-
-                // 右栏：动作库 / 扇区编辑器
+            } else if point_in_rect(lx, ly, self.detail_col_rect) {
+                // 右栏：动作库 / 动作编辑器
                 if point_in_rect(lx, ly, self.tab_library_btn) {
                     return SettingsHit::SwitchRightTab(SettingsRightTab::Library);
                 }
@@ -7649,7 +7961,10 @@ pub fn draw_settings(
             layout.nav_edge_btn,
             "🖱",
             "触控与小白条",
-            view.nav == SettingsNavTarget::EdgeGestures,
+            matches!(
+                view.nav,
+                SettingsNavTarget::EdgeGestures | SettingsNavTarget::TrackpadShortcuts
+            ),
         );
 
         let upd_nav_label = match update_status.state {
@@ -8253,7 +8568,7 @@ pub fn draw_settings(
                 layout,
                 layout.tp_sens_out_btn,
                 "虚拟触控板",
-                "调整指针速度、自然滚动与顶栏语音按键",
+                "指针速度与顶栏按键",
                 font,
                 palette,
             );
@@ -8271,7 +8586,7 @@ pub fn draw_settings(
             draw_value_badge(
                 pixmap,
                 layout.tp_sens_val_rect,
-                &format!("{:.1}x", view.tp_sensitivity),
+                &format!("{:.1}x", view.trackpad.sensitivity),
             );
             draw_header_chip(
                 pixmap,
@@ -8291,7 +8606,7 @@ pub fn draw_settings(
                 layout.tp_natural_btn,
                 "自然滚动",
                 SETTINGS_CONTROL * hs * out_scale,
-                view.tp_natural_scroll,
+                view.trackpad.natural_scroll,
                 palette,
                 font,
             );
@@ -8302,7 +8617,18 @@ pub fn draw_settings(
                 layout.tp_voice_btn,
                 "🎤 语音键",
                 SETTINGS_CONTROL * hs * out_scale,
-                view.tp_show_voice_btn,
+                view.trackpad.show_voice_button,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.tp_shortcuts_btn,
+                "快捷栏 ›",
+                SETTINGS_CONTROL * hs * out_scale,
+                false,
                 palette,
                 font,
             );
@@ -8630,6 +8956,48 @@ pub fn draw_settings(
                 ec.enabled && ec.fullscreen_double_swipe,
                 palette,
                 font,
+            );
+        }
+
+        SettingsNavTarget::TrackpadShortcuts => {
+            let enabled = view.trackpad.show_shortcut_bar;
+            draw_settings_row(
+                pixmap,
+                out_scale,
+                layout,
+                layout.scene_enable_btn,
+                "触控板快捷栏",
+                "按列表顺序从左到右显示，超过六个按键自动分页",
+                font,
+                palette,
+            );
+            for (rect, label, active) in [
+                (
+                    layout.scene_enable_btn,
+                    if enabled {
+                        "✓ 已开启"
+                    } else {
+                        "已关闭"
+                    },
+                    enabled,
+                ),
+                (layout.scene_reset_or_del_btn, "恢复默认", false),
+                (layout.tp_shortcuts_btn, "‹ 返回", false),
+            ] {
+                draw_header_chip(
+                    pixmap,
+                    out_scale,
+                    hs * out_scale,
+                    rect,
+                    label,
+                    SETTINGS_CONTROL * hs * out_scale,
+                    active,
+                    palette,
+                    font,
+                );
+            }
+            draw_scene_columns(
+                pixmap, out_scale, hs, layout, view, smart_cfg, palette, font,
             );
         }
 
@@ -9714,7 +10082,9 @@ fn draw_scene_columns(
     );
 
     let active_items = settings_active_items_for_view(smart_cfg, view);
-    let ac_title = format!("当前扇区 ({})", active_items.len());
+    let shortcuts = view.nav == SettingsNavTarget::TrackpadShortcuts;
+    let item_name = if shortcuts { "按键" } else { "扇区" };
+    let ac_title = format!("当前{item_name} ({})", active_items.len());
     let ac_title_w =
         ((layout.active_scroll_prev.0 - layout.active_col_rect.0 - 12.0 * layout.scale).max(40.0)
             as f32)
@@ -9758,7 +10128,7 @@ fn draw_scene_columns(
     if active_items.is_empty() {
         font.draw_text_fitted(
             &mut pixmap.as_mut(),
-            "暂无扇区，可从右侧动作库添加",
+            &format!("暂无{item_name}，可从右侧动作库添加"),
             ax + aw * 0.5,
             ay + ah * 0.46,
             SETTINGS_CONTROL * hs * out_scale,
@@ -9931,7 +10301,11 @@ fn draw_scene_columns(
                 (layout.lib_scroll_prev.1 + layout.lib_scroll_prev.3 * 0.52) as f32 * out_scale;
             font.draw_text_fitted(
                 &mut pixmap.as_mut(),
-                "点选动作添加到圆环",
+                if shortcuts {
+                    "点选动作添加到快捷栏"
+                } else {
+                    "点选动作添加到圆环"
+                },
                 dx + 8.0 * hs * out_scale + sub_w * 0.5,
                 sub_cy,
                 SETTINGS_DETAIL * hs * out_scale,
@@ -10017,7 +10391,7 @@ fn draw_scene_columns(
             let Some(cur_item) = active_items.get(view.selected_item_idx) else {
                 font.draw_text_fitted(
                     &mut pixmap.as_mut(),
-                    "请先在左侧选择扇区或点「+ 新建自定义动作」",
+                    &format!("请先在左侧选择{item_name}或点「+ 新建自定义动作」"),
                     dx + dw * 0.5,
                     dy + dh * 0.5,
                     SETTINGS_CONTROL * hs * out_scale,
@@ -10043,7 +10417,7 @@ fn draw_scene_columns(
                     * 0.5) as f32;
             font.draw_left_text_fitted(
                 &mut pixmap.as_mut(),
-                "扇区名称（可用软键盘输入或粘贴）",
+                &format!("{item_name}名称（可用软键盘输入或粘贴）"),
                 cap_x,
                 (layout.item_label_field.1 as f32 - caption_offset) * out_scale,
                 SETTINGS_CAPTION * hs * out_scale,
@@ -10056,7 +10430,7 @@ fn draw_scene_columns(
                 hs,
                 layout.item_label_field,
                 lbl_val,
-                "输入扇区名称",
+                &format!("输入{item_name}名称"),
                 ed_lbl,
                 palette,
                 font,
@@ -10114,7 +10488,7 @@ fn draw_scene_columns(
                 cap_w,
                 palette.fg_secondary,
             );
-            for (i, &(tlbl, tact, _)) in SETTINGS_ACTION_TEMPLATES.iter().enumerate() {
+            for (i, &(tlbl, tact, _)) in view.nav.action_templates().iter().enumerate() {
                 draw_header_chip(
                     pixmap,
                     out_scale,
@@ -10130,7 +10504,7 @@ fn draw_scene_columns(
 
             font.draw_left_text_fitted(
                 &mut pixmap.as_mut(),
-                "扇区配色",
+                &format!("{item_name}配色"),
                 cap_x,
                 (layout.style_btns[0].1 as f32 - caption_offset) * out_scale,
                 SETTINGS_CAPTION * hs * out_scale,
@@ -10181,7 +10555,11 @@ fn draw_scene_columns(
                     out_scale,
                     hs,
                     layout.editor_delete_btn,
-                    "从当前轮盘移除此扇区",
+                    if shortcuts {
+                        "从快捷栏移除此按键"
+                    } else {
+                        "从当前轮盘移除此扇区"
+                    },
                     SETTINGS_CONTROL * hs * out_scale,
                     palette,
                     font,
@@ -10639,6 +11017,7 @@ mod tests {
                 General,
                 InputDeck,
                 EdgeGestures,
+                TrackpadShortcuts,
                 Updates,
                 GlobalRing,
                 BuiltinScene(0),
@@ -10653,7 +11032,7 @@ mod tests {
                 assert!(layout.width <= f64::from(w - 24));
                 assert!(layout.height <= f64::from(h - 32));
                 let bottom = layout.sidebar_rect.1 + layout.sidebar_rect.3;
-                if nav.is_context_family() {
+                if nav.has_action_editor() {
                     let last_style = layout.style_btns.last().unwrap();
                     assert!(last_style.1 + last_style.3 < layout.editor_finish_btn.1);
                     assert!(
@@ -10723,7 +11102,8 @@ mod tests {
     fn trackpad_zones_hit_test_distinct_regions() {
         let cfg = TrackpadConfig::default();
         let z = TrackpadZones::compute(&cfg, cfg.scale);
-        assert_eq!(z.hit_test(60.0, 15.0), TrackpadHit::HeaderDrag);
+        assert_eq!(z.hit_test(60.0, 15.0), TrackpadHit::Shortcut(0));
+        assert_eq!(z.hit_test(60.0, z.header_y + 15.0), TrackpadHit::HeaderDrag);
         assert_eq!(
             z.hit_test(z.close_btn.0 + 10.0, z.close_btn.1 + 10.0),
             TrackpadHit::CloseBtn
@@ -10748,6 +11128,94 @@ mod tests {
             z.hit_test(z.btn_right.0 + 20.0, z.btn_right.1 + 20.0),
             TrackpadHit::BtnRight
         );
+    }
+
+    #[test]
+    fn trackpad_shortcuts_preserve_gesture_area_and_isolate_gaps_at_all_scales() {
+        for scale in [TRACKPAD_MIN_SCALE, 0.86, 1.0, TRACKPAD_MAX_SCALE] {
+            let mut cfg = TrackpadConfig::default();
+            let pad = TrackpadZones::compute(&cfg, scale);
+            let buttons: Vec<_> = pad.shortcut_buttons().collect();
+            assert_eq!(buttons.len(), 5);
+            for (i, (hit, (x, y, w, h))) in buttons.iter().copied().enumerate() {
+                assert_eq!(hit, TrackpadHit::Shortcut(i));
+                assert!(x >= 0.0 && x + w <= pad.width && w >= 30.0);
+                assert!(y >= 0.0 && y + h < pad.header_y);
+                assert_eq!(pad.hit_test(x + w * 0.5, y + h * 0.5), hit);
+                assert_eq!(pad.hit_test(x - 1.0, y + h * 0.5), TrackpadHit::Background);
+                assert_eq!(pad.hit_test(x + 1.0, y + h + 1.0), TrackpadHit::Background);
+            }
+            let (x, y, w, h) = pad.shortcut_row;
+            assert_eq!(pad.hit_test(x, y + 1.0), TrackpadHit::Background);
+            assert_eq!(pad.hit_test(x + w, y + 1.0), TrackpadHit::Background);
+            let gap_y = (y + h + pad.header_y) * 0.5;
+            for lx in 0..pad.width as u32 {
+                assert_eq!(pad.hit_test(lx as f64, gap_y), TrackpadHit::Background);
+            }
+            assert_eq!(
+                pad.hit_test(x + 10.0, pad.header_y + pad.header_h * 0.5),
+                TrackpadHit::HeaderDrag
+            );
+            cfg.show_shortcut_bar = false;
+            let hidden = TrackpadZones::compute(&cfg, scale);
+            assert_eq!(hidden.shortcut_buttons().count(), 0);
+            assert_eq!(pad.width, hidden.width);
+            let dy = pad.height - hidden.height;
+            assert_eq!(hidden.header_y, 0.0);
+            assert!((pad.header_y - dy).abs() < 0.001);
+            assert_eq!(pad.header_h, hidden.header_h);
+            for (on, off) in [
+                (pad.voice_btn.unwrap(), hidden.voice_btn.unwrap()),
+                (
+                    pad.switch_agent_btn.unwrap(),
+                    hidden.switch_agent_btn.unwrap(),
+                ),
+                (pad.settings_btn, hidden.settings_btn),
+                (pad.close_btn, hidden.close_btn),
+                (pad.pad_rect, hidden.pad_rect),
+                (pad.scroll_rect, hidden.scroll_rect),
+                (pad.btn_left, hidden.btn_left),
+                (pad.resize_handle, hidden.resize_handle),
+            ] {
+                assert_eq!((on.0, on.2), (off.0, off.2));
+                assert!((on.1 - off.1 - dy).abs() < 0.001);
+                assert!((on.3 - off.3).abs() < 0.001);
+            }
+            cfg.show_shortcut_bar = true;
+            cfg.shortcuts.clear();
+            let empty = TrackpadZones::compute(&cfg, scale);
+            assert_eq!(empty.header_y, 0.0);
+            assert_eq!(empty.height, hidden.height);
+            assert_eq!(empty.pad_rect, hidden.pad_rect);
+            assert_eq!(empty.shortcut_buttons().count(), 0);
+        }
+    }
+
+    #[test]
+    fn trackpad_shortcuts_page_through_all_actions_with_a_fixed_pager() {
+        for count in [1, 6, 7, 10, 11, 24] {
+            let mut cfg = TrackpadConfig::default();
+            cfg.shortcuts.resize(count, cfg.shortcuts[0].clone());
+            let mut pad = TrackpadZones::compute(&cfg, TRACKPAD_MIN_SCALE);
+            let mut items = Vec::new();
+            let mut pager = None;
+            for _ in 0..pad.shortcut_pages() {
+                for (hit, rect @ (x, y, w, h)) in pad.shortcut_buttons() {
+                    assert_eq!(pad.hit_test(x + w * 0.5, y + h * 0.5), hit);
+                    match hit {
+                        TrackpadHit::Shortcut(i) => items.push(i),
+                        TrackpadHit::NextShortcutPage => {
+                            assert_eq!(*pager.get_or_insert(rect), rect)
+                        }
+                        _ => panic!("unexpected hit {hit:?}"),
+                    }
+                }
+                pad.next_shortcut_page();
+            }
+            assert_eq!(pager.is_some(), count > 6);
+            assert_eq!(items, (0..count).collect::<Vec<_>>());
+            assert_eq!(pad.shortcut_page, 0);
+        }
     }
 
     #[test]
@@ -10826,6 +11294,8 @@ mod tests {
                     &mut px,
                     2.0,
                     zones,
+                    &cfg.shortcuts,
+                    None,
                     false,
                     false,
                     false,
@@ -10837,7 +11307,14 @@ mod tests {
                     &pal,
                     &font,
                 );
-                assert!(px.data().chunks_exact(4).any(|p| p[3] > 0));
+                // 快捷栏和主面板各有独立背景，录音边框也不能连通两块区域。
+                let center = px.width() / 2;
+                let gap_y = (zones.header_y as u32 - 1) * 2;
+                let bar_y = zones.shortcut_row.3 as u32;
+                let title_y = (zones.header_y * 2.0 + zones.header_h) as u32;
+                assert!(px.pixel(center, bar_y).unwrap().alpha() > 0);
+                assert!(px.pixel(center, title_y).unwrap().alpha() > 0);
+                assert!((0..px.width()).all(|x| px.pixel(x, gap_y).unwrap().alpha() == 0));
             }
         }
     }
@@ -11678,6 +12155,12 @@ mod tests {
         assert_eq!(
             layout.hit_test(tp_voice_cx, tp_voice_cy, &view, false, &upd),
             SettingsHit::ToggleTrackpadVoiceBtn
+        );
+        let (x, y, w, h) = layout.tp_shortcuts_btn;
+        assert!(layout.tp_voice_btn.0 + layout.tp_voice_btn.2 < x);
+        assert_eq!(
+            layout.hit_test(x + w * 0.5, y + h * 0.5, &view, false, &upd),
+            SettingsHit::SelectNav(SettingsNavTarget::TrackpadShortcuts)
         );
 
         let mut spx = Pixmap::new((layout.width as u32) * 2, (layout.height as u32) * 2).unwrap();

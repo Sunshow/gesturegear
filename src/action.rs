@@ -164,6 +164,12 @@ pub fn execute_action(
                 }
             }
         }
+        "screenshot" => {
+            #[cfg(target_os = "macos")]
+            engine.send_key_chord(conn, MOD_SHIFT | MOD_SUPER, KEY_4);
+            #[cfg(target_os = "linux")]
+            engine.send_key_chord(conn, 0, KEY_SYSRQ);
+        }
         "cut" => {
             #[cfg(target_os = "macos")]
             engine.send_key_chord(conn, MOD_SUPER, KEY_X);
