@@ -222,6 +222,27 @@ impl ModifierBank {
         }
     }
 
+    /// 跨面板协同（如按住键盘修饰键同时操作虚拟触控板）时标记当前按住的修饰键已被组合使用，
+    /// 避免松手后误入单击 OneShot 粘滞态，且不提前消耗已处于 OneShot 的粘滞修饰键。
+    pub fn mark_held_used(&mut self) {
+        for kind in [ModKind::Ctrl, ModKind::Shift, ModKind::Alt, ModKind::Super] {
+            let s = self.slot_mut(kind);
+            if s.held_count > 0 {
+                s.used_while_held = true;
+            }
+        }
+    }
+
+    /// 单路触点被系统取消（GG_EV_TOUCH_CANCEL）时仅扣减该触点的按住计数，绝不触发单击粘滞。
+    #[allow(dead_code)]
+    pub fn on_mod_cancel(&mut self, kind: ModKind) {
+        let s = self.slot_mut(kind);
+        s.held_count = s.held_count.saturating_sub(1);
+        if s.held_count == 0 {
+            s.used_while_held = false;
+        }
+    }
+
     pub fn toggle_caps_lock(&mut self) {
         self.caps_locked = !self.caps_locked;
     }

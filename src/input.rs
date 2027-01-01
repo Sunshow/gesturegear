@@ -1252,6 +1252,12 @@ pub struct VirtualInputEngine {
     last_click: Option<(Instant, u32, f64, f64, i64)>,
     #[cfg(test)]
     pub(crate) key_events: Vec<(u16, bool, u64)>,
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) mouse_events: Vec<(u32, bool, (f64, f64), i64, u64)>,
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) scroll_events: Vec<(i32, i32, u64)>,
     scroll_acc_x: f64,
     scroll_acc_y: f64,
     vk_down_keys: Vec<u32>,
@@ -1286,6 +1292,10 @@ impl VirtualInputEngine {
             last_click: None,
             #[cfg(test)]
             key_events: Vec::new(),
+            #[cfg(test)]
+            mouse_events: Vec::new(),
+            #[cfg(test)]
+            scroll_events: Vec::new(),
             scroll_acc_x: 0.0,
             scroll_acc_y: 0.0,
             vk_down_keys: Vec::new(),
@@ -1340,6 +1350,9 @@ impl VirtualInputEngine {
         start_gy: f64,
     ) -> bool {
         let (tx, ty) = self.ensure_external_target();
+        if cfg!(test) {
+            return false;
+        }
         let ok = unsafe {
             crate::macos::gg_macos_begin_trackpad_capture(role, win_id, start_gx, start_gy, tx, ty)
         };
@@ -1353,8 +1366,10 @@ impl VirtualInputEngine {
         if !self.mouse_dissociated {
             return;
         }
-        unsafe {
-            crate::macos::gg_macos_end_trackpad_capture();
+        if !cfg!(test) {
+            unsafe {
+                crate::macos::gg_macos_end_trackpad_capture();
+            }
         }
         self.mouse_dissociated = false;
     }
@@ -1362,8 +1377,10 @@ impl VirtualInputEngine {
     #[allow(dead_code)]
     pub fn set_mouse_dissociated(&mut self, dissociated: bool) {
         if self.mouse_dissociated != dissociated {
-            unsafe {
-                crate::macos::gg_macos_set_mouse_associated(!dissociated);
+            if !cfg!(test) {
+                unsafe {
+                    crate::macos::gg_macos_set_mouse_associated(!dissociated);
+                }
             }
             self.mouse_dissociated = dissociated;
         }
@@ -1371,14 +1388,18 @@ impl VirtualInputEngine {
 
     pub fn warp_to_target(&mut self) {
         let (tx, ty) = self.ensure_external_target();
-        unsafe {
-            crate::macos::gg_macos_warp_cursor(tx, ty);
+        if !cfg!(test) {
+            unsafe {
+                crate::macos::gg_macos_warp_cursor(tx, ty);
+            }
         }
     }
 
     pub fn warp_to(&self, x: f64, y: f64) {
-        unsafe {
-            crate::macos::gg_macos_warp_cursor(x, y);
+        if !cfg!(test) {
+            unsafe {
+                crate::macos::gg_macos_warp_cursor(x, y);
+            }
         }
     }
 
@@ -1473,9 +1494,10 @@ impl VirtualInputEngine {
         let gain = sensitivity * (1.0 + acceleration * (dist / 5.0).min(3.4));
         let mut nx = self.target_cursor.0 + dx * gain;
         let mut ny = self.target_cursor.1 + dy * gain;
+        let flags = self.compute_cg_flags();
         if !cfg!(test) {
             unsafe {
-                crate::macos::gg_macos_move_mouse(&mut nx, &mut ny, self.left_pressed);
+                crate::macos::gg_macos_move_mouse(&mut nx, &mut ny, self.left_pressed, flags);
             }
         }
         self.target_cursor = (nx, ny);
@@ -1487,8 +1509,13 @@ impl VirtualInputEngine {
             return;
         }
         let (tx, ty) = self.ensure_external_target();
-        unsafe {
-            crate::macos::gg_macos_mouse_button(tx, ty, 0, pressed, 1);
+        let flags = self.compute_cg_flags();
+        #[cfg(test)]
+        self.mouse_events.push((0, pressed, (tx, ty), 1, flags));
+        if !cfg!(test) {
+            unsafe {
+                crate::macos::gg_macos_mouse_button(tx, ty, 0, pressed, 1, flags);
+            }
         }
         self.left_pressed = pressed;
         if !pressed {
@@ -1533,10 +1560,20 @@ impl VirtualInputEngine {
             1
         };
         self.last_click = Some((now, button, tx, ty, click_state));
+        let flags = self.compute_cg_flags();
 
-        unsafe {
-            crate::macos::gg_macos_mouse_button(tx, ty, cg_btn, true, click_state);
-            crate::macos::gg_macos_mouse_button(tx, ty, cg_btn, false, click_state);
+        #[cfg(test)]
+        {
+            self.mouse_events
+                .push((cg_btn, true, (tx, ty), click_state, flags));
+            self.mouse_events
+                .push((cg_btn, false, (tx, ty), click_state, flags));
+        }
+        if !cfg!(test) {
+            unsafe {
+                crate::macos::gg_macos_mouse_button(tx, ty, cg_btn, true, click_state, flags);
+                crate::macos::gg_macos_mouse_button(tx, ty, cg_btn, false, click_state, flags);
+            }
         }
         if button == BTN_LEFT {
             self.left_pressed = false;
@@ -1554,8 +1591,13 @@ impl VirtualInputEngine {
         if wx != 0 || wy != 0 {
             self.scroll_acc_x -= wx as f64;
             self.scroll_acc_y -= wy as f64;
-            unsafe {
-                crate::macos::gg_macos_scroll_pixel(wy, wx);
+            let flags = self.compute_cg_flags();
+            #[cfg(test)]
+            self.scroll_events.push((wy, wx, flags));
+            if !cfg!(test) {
+                unsafe {
+                    crate::macos::gg_macos_scroll_pixel(wy, wx, flags);
+                }
             }
         }
     }
