@@ -1810,6 +1810,10 @@ impl PersistentState {
     }
 
     pub fn save(&self) {
+        // 面板交互测试会反复切换布局，只修改内存中的状态，避免覆盖本机的 state.toml。
+        if cfg!(test) {
+            return;
+        }
         let path = Self::state_path();
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
