@@ -2365,3 +2365,41 @@ fn direct_touch_deduplicates_synthetic_mouse_events_and_restores_normal_mouse_af
     assert!(app.mac_pointer_grab.is_none());
     assert!(app.trackpad_state.as_ref().unwrap().touches.is_empty());
 }
+
+#[test]
+fn tray_events_toggle_hide_ball_auto_unhide_on_panel_or_reset_and_open_settings() {
+    use crate::linux_tray::TrayEvent;
+
+    let mut app = fixture();
+    let conn = PlatformConn;
+    let qh = PlatformQh::new();
+    app.apply_layout("mouse", &[ModeId::Mouse], &qh);
+    assert!(app.trackpad_state.is_some());
+    assert!(!app.is_ball_hidden());
+
+    // 1. 顶栏托盘切换隐藏悬浮球：收起已打开面板并标记浮球隐藏
+    app.handle_tray_event(TrayEvent::ToggleHideBall, &conn, &qh);
+    assert!(app.is_ball_hidden());
+    assert!(app.trackpad_state.is_none());
+
+    // 2. 悬浮球隐藏期间从顶栏托盘触发「展开 / 收起工作台」：自动恢复显示浮球并展开上次面板布局
+    app.handle_tray_event(TrayEvent::TogglePanel, &conn, &qh);
+    assert!(!app.is_ball_hidden());
+    assert!(app.trackpad_state.is_some());
+
+    // 3. 顶栏托盘打开偏好设置中心
+    assert!(app.settings_state.is_none());
+    app.handle_tray_event(TrayEvent::OpenSettings, &conn, &qh);
+    assert!(app.settings_state.is_some());
+
+    // 4. 即使浮球被拖偏且处于隐藏态，从顶栏托盘触发「重置位置」也应自动恢复浮球并复位默认坐标
+    if let Some(bw) = &mut app.ball_win {
+        bw.pos = SyncedPos::new(24, 24);
+    }
+    app.handle_tray_event(TrayEvent::ToggleHideBall, &conn, &qh);
+    assert!(app.is_ball_hidden());
+    app.handle_tray_event(TrayEvent::ResetPos, &conn, &qh);
+    assert!(!app.is_ball_hidden());
+    let bw = app.ball_win.as_ref().expect("ball window exists");
+    assert_ne!((bw.pos.target_x, bw.pos.target_y), (24, 24));
+}

@@ -8613,7 +8613,11 @@ pub fn draw_settings(
                 layout,
                 layout.hide_ball_btn,
                 "悬浮球与应用",
-                "隐藏后可从菜单栏或底部手势再次唤出",
+                if cfg!(target_os = "macos") {
+                    "隐藏后可从菜单栏或底部手势再次唤出"
+                } else {
+                    "隐藏后可从顶栏托盘图标再次唤出"
+                },
                 font,
                 palette,
             );

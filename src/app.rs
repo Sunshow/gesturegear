@@ -2058,21 +2058,14 @@ impl AppState {
             self.sync_context_ui(qh);
         }
 
-        // 5b. 检查后台自动更新状态变更（同步 macOS 状态栏文案并重绘设置面板）
+        // 5b. 检查后台自动更新状态变更（同步系统顶栏/托盘菜单文案并重绘设置面板）
         if self.updater.take_ui_dirty() {
             let st_snap = self.updater.status();
-            #[cfg(target_os = "macos")]
-            {
-                let lbl = st_snap.tray_menu_label();
-                if lbl != self.last_tray_update_label {
-                    self.last_tray_update_label = lbl.clone();
-                    unsafe {
-                        crate::macos::gg_macos_set_tray_update_label(lbl.as_ptr(), lbl.len());
-                    }
-                }
+            let lbl = st_snap.tray_menu_label();
+            if lbl != self.last_tray_update_label {
+                self.last_tray_update_label = lbl.clone();
+                Self::sync_platform_tray_update_label(&lbl);
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = &st_snap;
 
             if let Some(st) = &mut self.settings_state {
                 st.window.needs_redraw = true;
@@ -5575,10 +5568,7 @@ impl AppState {
         let global_radial = self.config.radial.items.clone();
         let radial_text_dir = self.config.radial.normalized_text_direction();
         let autostart_state = crate::autostart::query_state();
-        #[cfg(target_os = "macos")]
-        unsafe {
-            crate::macos::gg_macos_set_tray_autostart_enabled(autostart_state.is_enabled());
-        }
+        Self::sync_platform_tray_autostart(autostart_state.is_enabled());
         let t9_en = matches!(
             self.config
                 .nine_grid
@@ -5615,10 +5605,7 @@ impl AppState {
     #[cfg(target_os = "macos")]
     fn refresh_autostart_ui_state(&mut self) {
         let state = crate::autostart::query_state();
-        #[cfg(target_os = "macos")]
-        unsafe {
-            crate::macos::gg_macos_set_tray_autostart_enabled(state.is_enabled());
-        }
+        Self::sync_platform_tray_autostart(state.is_enabled());
         if let Some(st) = &mut self.settings_state {
             if st.view.autostart_state != state {
                 st.view.autostart_state = state;
@@ -5633,10 +5620,7 @@ impl AppState {
     fn apply_autostart_enabled(&mut self, enabled: bool) {
         match crate::autostart::set_enabled(enabled) {
             Ok(state) => {
-                #[cfg(target_os = "macos")]
-                unsafe {
-                    crate::macos::gg_macos_set_tray_autostart_enabled(state.is_enabled());
-                }
+                Self::sync_platform_tray_autostart(state.is_enabled());
                 if let Some(st) = &mut self.settings_state {
                     st.view.autostart_state = state;
                     st.view.autostart_error = None;
@@ -5647,15 +5631,87 @@ impl AppState {
             Err(err) => {
                 eprintln!("[gesturegear] 设置开机自启失败: {}", err);
                 let state = crate::autostart::query_state();
-                #[cfg(target_os = "macos")]
-                unsafe {
-                    crate::macos::gg_macos_set_tray_autostart_enabled(state.is_enabled());
-                }
+                Self::sync_platform_tray_autostart(state.is_enabled());
                 if let Some(st) = &mut self.settings_state {
                     st.view.autostart_state = state;
                     st.view.autostart_error = Some(err);
                     st.window.needs_redraw = true;
                 }
+            }
+        }
+    }
+
+    fn sync_platform_tray_ball_hidden(hidden: bool) {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            crate::macos::gg_macos_set_tray_ball_hidden(hidden);
+        }
+        #[cfg(target_os = "linux")]
+        crate::linux_tray::set_tray_ball_hidden(hidden);
+    }
+
+    fn sync_platform_tray_autostart(enabled: bool) {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            crate::macos::gg_macos_set_tray_autostart_enabled(enabled);
+        }
+        #[cfg(target_os = "linux")]
+        crate::linux_tray::set_tray_autostart_enabled(enabled);
+    }
+
+    fn sync_platform_tray_update_label(label: &str) {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            crate::macos::gg_macos_set_tray_update_label(label.as_ptr(), label.len());
+        }
+        #[cfg(target_os = "linux")]
+        crate::linux_tray::set_tray_update_label(label);
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn is_ball_hidden(&self) -> bool {
+        self.ball_hidden
+    }
+
+    pub fn handle_tray_event(
+        &mut self,
+        ev: crate::linux_tray::TrayEvent,
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        use crate::linux_tray::TrayEvent;
+        match ev {
+            TrayEvent::TogglePanel => {
+                if self.ball_hidden {
+                    self.set_ball_hidden(false, Some(conn), qh);
+                }
+                self.quick_ring_open = false;
+                self.close_radial_menu();
+                self.toggle_last_panel_layout(qh);
+                self.reevaluate_cached_context(qh);
+            }
+            TrayEvent::ToggleHideBall => {
+                let next = !self.ball_hidden;
+                self.set_ball_hidden(next, Some(conn), qh);
+            }
+            TrayEvent::ToggleAutostart => {
+                let cur = crate::autostart::query_state().is_enabled();
+                self.apply_autostart_enabled(!cur);
+            }
+            TrayEvent::OpenSettings => {
+                self.close_radial_menu();
+                self.open_settings_center(qh, false);
+            }
+            TrayEvent::CheckUpdate => {
+                self.close_radial_menu();
+                self.open_settings_at_nav(qh, SettingsNavTarget::Updates, true);
+                self.updater.check_for_updates_async();
+            }
+            TrayEvent::ResetPos => {
+                if self.ball_hidden {
+                    self.set_ball_hidden(false, Some(conn), qh);
+                }
+                self.reset_all_positions(conn, qh);
             }
         }
     }
@@ -5670,10 +5726,7 @@ impl AppState {
             return;
         }
         self.ball_hidden = hidden;
-        #[cfg(target_os = "macos")]
-        unsafe {
-            crate::macos::gg_macos_set_tray_ball_hidden(hidden);
-        }
+        Self::sync_platform_tray_ball_hidden(hidden);
 
         if hidden {
             self.ball_gesture = BallGesture::Idle;
@@ -6320,10 +6373,7 @@ impl AppState {
             "en" | "english"
         );
         let autostart_state = crate::autostart::query_state();
-        #[cfg(target_os = "macos")]
-        unsafe {
-            crate::macos::gg_macos_set_tray_autostart_enabled(autostart_state.is_enabled());
-        }
+        Self::sync_platform_tray_autostart(autostart_state.is_enabled());
         let mut view = SettingsCenterViewState {
             nav: desired_nav,
             voice_key_short: format_voice_key_short(&self.config.agent.voice_key),
@@ -12262,21 +12312,13 @@ impl AppState {
                 };
             }
             GG_EV_TRAY_TOGGLE_PANEL => {
-                if self.ball_hidden {
-                    self.set_ball_hidden(false, Some(conn), qh);
-                }
-                self.quick_ring_open = false;
-                self.close_radial_menu();
-                self.toggle_last_panel_layout(qh);
-                self.reevaluate_cached_context(qh);
+                self.handle_tray_event(crate::linux_tray::TrayEvent::TogglePanel, conn, qh);
             }
             GG_EV_TRAY_TOGGLE_HIDE_BALL => {
-                let next = !self.ball_hidden;
-                self.set_ball_hidden(next, Some(conn), qh);
+                self.handle_tray_event(crate::linux_tray::TrayEvent::ToggleHideBall, conn, qh);
             }
             GG_EV_TRAY_TOGGLE_AUTOSTART => {
-                let cur = crate::autostart::query_state().is_enabled();
-                self.apply_autostart_enabled(!cur);
+                self.handle_tray_event(crate::linux_tray::TrayEvent::ToggleAutostart, conn, qh);
             }
             GG_EV_TRAY_MISSION_CONTROL => {
                 self.trigger_mission_control();
@@ -12302,8 +12344,7 @@ impl AppState {
                     Some(Instant::now() + Duration::from_millis(90));
             }
             GG_EV_TRAY_OPEN_SETTINGS => {
-                self.close_radial_menu();
-                self.open_settings_center(qh, false);
+                self.handle_tray_event(crate::linux_tray::TrayEvent::OpenSettings, conn, qh);
             }
             GG_EV_TRAY_OPEN_EDGE_SETTINGS => {
                 self.close_radial_menu();
@@ -12314,9 +12355,7 @@ impl AppState {
                 self.open_settings_center(qh, true);
             }
             GG_EV_TRAY_CHECK_UPDATE => {
-                self.close_radial_menu();
-                self.open_settings_at_nav(qh, SettingsNavTarget::Updates, true);
-                self.updater.check_for_updates_async();
+                self.handle_tray_event(crate::linux_tray::TrayEvent::CheckUpdate, conn, qh);
             }
             GG_EV_TRAY_OPEN_AGENT_CONFIG => {
                 self.close_radial_menu();
@@ -12325,7 +12364,7 @@ impl AppState {
                 self.open_agent_config_ui(qh);
             }
             GG_EV_TRAY_RESET_POS => {
-                self.reset_all_positions(conn, qh);
+                self.handle_tray_event(crate::linux_tray::TrayEvent::ResetPos, conn, qh);
             }
             GG_EV_EXTERNAL_MOUSE_DOWN => {
                 if !self.input_engine.drag_locked
