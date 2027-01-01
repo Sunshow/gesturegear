@@ -54,6 +54,7 @@ use crate::agent_pad::{AgentHit, AgentPadLayout, ScrollStripMode, AGENT_MIN_SCAL
 use crate::config::{
     AppConfig, ContextActionItemConfig, CustomAppSceneConfig, PanelPlacement, PersistentState,
     RadialItemConfig, RadialTextDirection, ResolvedPalette, SavedLayoutGeometry,
+    TrackpadCursorLocatorMode,
 };
 use crate::config_ui::{
     apply_config_hit, ConfigHit, ConfigUiLayout, ConfigUiState, TextOp, ZoneSel, SAVED_FLASH,
@@ -87,20 +88,25 @@ use crate::t9_engine::{
 #[cfg(target_os = "linux")]
 use crate::render::copy_pixmap_to_argb8888;
 use crate::render::{
-    draw_agent_config, draw_agent_pad_ext, draw_ball, draw_context_pill_bar, draw_context_ring,
-    draw_home_bar, draw_home_bar_grab_pill, draw_keyboard, draw_radial_menu,
-    draw_selection_teardrop, draw_settings, draw_trackpad, selection_handle_tip_from_window,
+    cursor_beacon_window_placement, draw_agent_config, draw_agent_pad_ext, draw_ball,
+    draw_context_pill_bar, draw_context_ring, draw_cursor_beacon, draw_home_bar,
+    draw_home_bar_grab_pill, draw_keyboard, draw_radial_menu, draw_selection_teardrop,
+    draw_settings, draw_trackpad, selection_handle_tip_from_window,
     selection_handle_window_origin, settings_active_items_for_view, settings_library_for_nav,
-    ContextOverlayLayout, ContextPillBarLayout, ContextRingLayout, FontRenderer,
-    HomeBarVisualState, RadialHit, RadialLayout, SettingsCenterViewState, SettingsEditField,
-    SettingsHit, SettingsNavTarget, SettingsRightTab, SettingsUiLayout, TrackpadHit,
-    TrackpadShortcutFeedback, TrackpadZones,
+    ContextOverlayLayout, ContextPillBarLayout, ContextRingLayout, CursorBeaconVisual,
+    FontRenderer, HomeBarVisualState, RadialHit, RadialLayout, SettingsCenterViewState,
+    SettingsEditField, SettingsHit, SettingsNavTarget, SettingsRightTab, SettingsUiLayout,
+    TrackpadHit, TrackpadShortcutFeedback, TrackpadZones, CURSOR_BEACON_WIN_SIZE,
     HOME_BAR_GRAB_H, HOME_BAR_GRAB_W, HOME_BAR_WIN_H, HOME_BAR_WIN_W, SEL_HANDLE_H, SEL_HANDLE_W,
     SETTINGS_ITEM_STYLES, THEME_PRESETS, TRACKPAD_MIN_SCALE,
 };
 use crate::updater::UpdaterHandle;
 
 const PANEL_GAP: i32 = 12;
+pub const CURSOR_BEACON_DURATION_MS: u64 = 240;
+pub const CURSOR_BEACON_FRAME_MS: u64 = 16;
+pub const CURSOR_BEACON_COOLDOWN_MS: u64 = 1500;
+pub const CURSOR_HALO_DIM_AFTER_MS: u64 = 6000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SurfaceRole {
@@ -116,6 +122,7 @@ pub enum SurfaceRole {
     HomeBar = 12,
     NineGrid = 14,
     HomeBarHud = 15,
+    CursorBeacon = 16,
 }
 
 impl SurfaceRole {
@@ -134,6 +141,7 @@ impl SurfaceRole {
             12 => Some(Self::HomeBar),
             14 => Some(Self::NineGrid),
             15 => Some(Self::HomeBarHud),
+            16 => Some(Self::CursorBeacon),
             _ => None,
         }
     }
@@ -1073,6 +1081,78 @@ struct HomeBarState {
     flash_until: Option<Instant>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct CursorShakeDetector {
+    last_dir_x: i8,
+    leg_dist_x: f64,
+    reversal_times: [Option<Instant>; 3],
+    reversal_count: usize,
+    last_triggered_at: Option<Instant>,
+}
+
+impl CursorShakeDetector {
+    fn reset(&mut self) {
+        self.last_dir_x = 0;
+        self.leg_dist_x = 0.0;
+        self.reversal_times = [None; 3];
+        self.reversal_count = 0;
+    }
+
+    /// 在触控板主区域快速左右往复摇晃手指时触发主动寻回（420ms 内完成 3 次 >=14px 折返，900ms 防抖）
+    fn feed(&mut self, dx: f64, dy: f64, now: Instant) -> bool {
+        if dx.abs() < 0.8 || dy.abs() > dx.abs() * 1.45 {
+            return false;
+        }
+        let dir = if dx > 0.0 { 1 } else { -1 };
+        if self.last_dir_x == 0 || dir == self.last_dir_x {
+            self.last_dir_x = dir;
+            self.leg_dist_x += dx.abs();
+            return false;
+        }
+        let completed_leg = self.leg_dist_x;
+        self.last_dir_x = dir;
+        self.leg_dist_x = dx.abs();
+        if completed_leg < 14.0 {
+            return false;
+        }
+        let window = Duration::from_millis(420);
+        let mut kept = [None; 3];
+        let mut n = 0usize;
+        for idx in 0..self.reversal_count.min(3) {
+            if let Some(t) = self.reversal_times[idx] {
+                if now.saturating_duration_since(t) <= window && n < 2 {
+                    kept[n] = Some(t);
+                    n += 1;
+                }
+            }
+        }
+        kept[n] = Some(now);
+        n += 1;
+        self.reversal_times = kept;
+        self.reversal_count = n;
+        if n >= 3 {
+            if self
+                .last_triggered_at
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(900))
+            {
+                return false;
+            }
+            self.last_triggered_at = Some(now);
+            self.reset();
+            return true;
+        }
+        false
+    }
+}
+
+struct CursorBeaconState {
+    window: LayerWindow,
+    visual: CursorBeaconVisual,
+    beacon_started_at: Option<Instant>,
+    halo_idle_since: Option<Instant>,
+    visual_cleared: bool,
+}
+
 pub struct AppState {
     pub running: bool,
     pub config: AppConfig,
@@ -1119,6 +1199,12 @@ pub struct AppState {
     pub output_scale: i32,
     pub screen_w: u32,
     pub screen_h: u32,
+    #[cfg(target_os = "linux")]
+    pub output_x: i32,
+    #[cfg(target_os = "linux")]
+    pub output_y: i32,
+    #[cfg(target_os = "linux")]
+    linux_cursor_estimate: Option<(f64, f64)>,
 
     // 窗口与手势状态
     pub ball_win: Option<LayerWindow>,
@@ -1141,6 +1227,11 @@ pub struct AppState {
     selection_handles_state: Option<SelectionHandlesState>,
     home_bar_grabs: Vec<HomeBarGrabSlot>,
     home_bar_state: Option<HomeBarState>,
+    cursor_beacon_state: Option<CursorBeaconState>,
+    last_pad_touch_ended_at: Option<Instant>,
+    cursor_locator_disrupted: bool,
+    pad_cursor_sliding: bool,
+    cursor_shake_detector: CursorShakeDetector,
     pub voice_tap_recording: bool,
     pub capturing_voice_key: bool,
     pub secure_input_active: bool,
@@ -1244,6 +1335,12 @@ impl AppState {
             output_scale: 2,
             screen_w: 1696,
             screen_h: 1200,
+            #[cfg(target_os = "linux")]
+            output_x: 0,
+            #[cfg(target_os = "linux")]
+            output_y: 0,
+            #[cfg(target_os = "linux")]
+            linux_cursor_estimate: None,
             ball_win: None,
             ball_hidden: false,
             ball_gesture: BallGesture::Idle,
@@ -1264,6 +1361,11 @@ impl AppState {
             selection_handles_state: None,
             home_bar_grabs: Vec::new(),
             home_bar_state: None,
+            cursor_beacon_state: None,
+            last_pad_touch_ended_at: None,
+            cursor_locator_disrupted: false,
+            pad_cursor_sliding: false,
+            cursor_shake_detector: CursorShakeDetector::default(),
             voice_tap_recording: false,
             capturing_voice_key: false,
             secure_input_active: false,
@@ -1813,6 +1915,20 @@ impl AppState {
                 min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
             }
         }
+        if let Some(cb) = &self.cursor_beacon_state {
+            if let Some(started) = cb.beacon_started_at {
+                let end_at = started + Duration::from_millis(CURSOR_BEACON_DURATION_MS);
+                let frame_rem = Duration::from_millis(CURSOR_BEACON_FRAME_MS)
+                    .min(end_at.saturating_duration_since(now));
+                min_wait = Some(min_wait.map_or(frame_rem, |m| m.min(frame_rem)));
+            } else if cb.visual.show_halo && !cb.visual.halo_dimmed {
+                if let Some(since) = cb.halo_idle_since {
+                    let target = since + Duration::from_millis(CURSOR_HALO_DIM_AFTER_MS);
+                    let rem = target.saturating_duration_since(now);
+                    min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
+                }
+            }
+        }
         if let Some(until) = self.context_engine.undo_delete_until {
             let rem = until.saturating_duration_since(now);
             min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
@@ -1989,6 +2105,9 @@ impl AppState {
         // 4b. 检查九宫格长按滑选气泡弹出、退格连发与英文连按超时上屏
         self.tick_nine_grid_timers(now, conn, qh);
 
+        // 4c. 推进虚拟触控板外部指针聚拢信标与待机停泊环定时状态
+        self.tick_cursor_beacon_timers(now);
+
         // 5. 检查智能情境环状轮盘闪烁、防误删护盾到期、配置保存提示及权限恢复自检
         if let Some(cb) = &mut self.context_bar_state {
             if let Some((_, until)) = cb.flash {
@@ -2130,6 +2249,9 @@ impl AppState {
         if let Some(hb) = &mut self.home_bar_state {
             hb.window.commit_pending_move();
         }
+        if let Some(cb) = &mut self.cursor_beacon_state {
+            cb.window.commit_pending_move();
+        }
         self.render_dirty_surfaces(qh);
         let _ = conn.flush();
     }
@@ -2167,6 +2289,9 @@ impl AppState {
             visit(&mut slot.window);
         }
         if let Some(window) = &mut self.home_bar_state {
+            visit(&mut window.window);
+        }
+        if let Some(window) = &mut self.cursor_beacon_state {
             visit(&mut window.window);
         }
         #[cfg(target_os = "macos")]
@@ -2586,6 +2711,33 @@ impl AppState {
                 hb.window.render_with(&shm, qh, scale, |pixmap, s| {
                     draw_home_bar(pixmap, s, &vis, idle_op, &palette, font);
                 });
+            }
+        }
+
+        if let Some(cb) = &mut self.cursor_beacon_state {
+            if cb.window.needs_redraw && cb.window.configured && !cb.window.configure_inflight {
+                let vis = cb.visual;
+                if !vis.is_visible() {
+                    #[cfg(target_os = "macos")]
+                    {
+                        cb.window.clear_visual_contents_macos();
+                        cb.window.needs_redraw = false;
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        let palette = self.palette;
+                        cb.window.render_with(&shm, qh, scale, |pixmap, s| {
+                            draw_cursor_beacon(pixmap, s, &vis, &palette);
+                        });
+                    }
+                    cb.visual_cleared = true;
+                } else {
+                    let palette = self.palette;
+                    cb.window.render_with(&shm, qh, scale, |pixmap, s| {
+                        draw_cursor_beacon(pixmap, s, &vis, &palette);
+                    });
+                    cb.visual_cleared = false;
+                }
             }
         }
     }
@@ -3614,6 +3766,7 @@ impl AppState {
         };
 
         if had_mouse {
+            self.close_cursor_beacon();
             self.input_engine.on_leave_mouse_mode();
         }
         if had_kb || had_agent {
@@ -3695,6 +3848,7 @@ impl AppState {
         if !want_mouse && self.trackpad_state.is_some() {
             self.release_trackpad_voice(None);
             self.trackpad_state = None;
+            self.close_cursor_beacon();
             self.input_engine.on_leave_mouse_mode();
         }
         if !want_t9 && self.nine_grid_state.take().is_some() {
@@ -4575,6 +4729,7 @@ impl AppState {
         qh: &QueueHandle<Self>,
     ) {
         self.touch_activity();
+        self.note_cursor_locator_disrupted();
         let now = Instant::now();
         let rep_delay = Duration::from_millis(self.config.nine_grid.repeat_delay_ms.max(180));
         let mut bksp_fire_now = false;
@@ -6184,12 +6339,217 @@ impl AppState {
                 touch_indicator: None,
                 last_resize_tap_at: None,
             });
+            let open_now = Instant::now();
+            self.last_pad_touch_ended_at = Some(open_now);
+            self.cursor_locator_disrupted = false;
+            self.pad_cursor_sliding = false;
+            self.cursor_shake_detector.reset();
+            self.sync_cursor_beacon_overlay(open_now, true, true, qh);
         }
 
         PanelPlacement {
             x: tx,
             y: ty,
             scale: init_scale,
+        }
+    }
+
+    fn close_cursor_beacon(&mut self) {
+        self.cursor_beacon_state = None;
+        self.pad_cursor_sliding = false;
+        self.cursor_shake_detector.reset();
+    }
+
+    fn note_cursor_locator_disrupted(&mut self) {
+        if self.trackpad_state.is_some() {
+            self.cursor_locator_disrupted = true;
+        }
+    }
+
+    fn resolve_locator_cursor_pos(&mut self, query_platform: bool) -> Option<(f64, f64)> {
+        #[cfg(target_os = "macos")]
+        {
+            if query_platform {
+                self.input_engine.sync_direct_touch_target();
+            }
+            Some(self.input_engine.ensure_external_target())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if query_platform {
+                if let Some((gx, gy)) = crate::input::hypr_cursor_pos() {
+                    let lx = gx - self.output_x as f64;
+                    let ly = gy - self.output_y as f64;
+                    if lx >= -4.0
+                        && ly >= -4.0
+                        && lx <= self.screen_w as f64 + 4.0
+                        && ly <= self.screen_h as f64 + 4.0
+                    {
+                        let clamped = (
+                            lx.clamp(0.0, self.screen_w as f64),
+                            ly.clamp(0.0, self.screen_h as f64),
+                        );
+                        self.linux_cursor_estimate = Some(clamped);
+                        return Some(clamped);
+                    }
+                    self.linux_cursor_estimate = None;
+                    return None;
+                }
+            }
+            Some(*self.linux_cursor_estimate.get_or_insert((
+                self.screen_w as f64 * 0.5,
+                self.screen_h as f64 * 0.5,
+            )))
+        }
+    }
+
+    fn hide_cursor_beacon_visual(&mut self) {
+        if let Some(cb) = &mut self.cursor_beacon_state {
+            cb.beacon_started_at = None;
+            cb.halo_idle_since = None;
+            if cb.visual.is_visible() || !cb.visual_cleared {
+                cb.visual.beacon_progress = None;
+                cb.visual.show_halo = false;
+                cb.visual.halo_dimmed = false;
+                cb.window.needs_redraw = true;
+            }
+        }
+    }
+
+    fn sync_cursor_beacon_overlay(
+        &mut self,
+        now: Instant,
+        trigger_beacon: bool,
+        query_platform: bool,
+        qh: &QueueHandle<Self>,
+    ) {
+        let mode = self.config.trackpad.locator_mode();
+        if self.trackpad_state.is_none() || mode == TrackpadCursorLocatorMode::Off {
+            self.close_cursor_beacon();
+            return;
+        }
+
+        let want_beacon = trigger_beacon && mode.has_beacon();
+        let has_pad_finger = self.trackpad_state.as_ref().is_some_and(|tp| {
+            tp.touches
+                .values()
+                .any(|p| p.zone == TrackpadHit::MainPad)
+        });
+        let want_halo = mode.has_halo() && !self.pad_cursor_sliding && !has_pad_finger;
+        let beacon_in_flight = self
+            .cursor_beacon_state
+            .as_ref()
+            .is_some_and(|cb| cb.beacon_started_at.is_some());
+
+        if !want_beacon && !want_halo && !beacon_in_flight {
+            self.hide_cursor_beacon_visual();
+            return;
+        }
+
+        let Some((cx, cy)) = self.resolve_locator_cursor_pos(query_platform) else {
+            self.hide_cursor_beacon_visual();
+            return;
+        };
+        let (wx, wy, lcx, lcy) = cursor_beacon_window_placement(
+            cx,
+            cy,
+            self.screen_w,
+            self.screen_h,
+            cfg!(target_os = "linux"),
+        );
+
+        if self.cursor_beacon_state.is_none() {
+            let Some(win) = self.create_overlay_window_with_input(
+                SurfaceRole::CursorBeacon,
+                "gesturegear-cursor-beacon",
+                qh,
+                wx,
+                wy,
+                CURSOR_BEACON_WIN_SIZE,
+                CURSOR_BEACON_WIN_SIZE,
+                true,
+            ) else {
+                return;
+            };
+            self.cursor_beacon_state = Some(CursorBeaconState {
+                window: win,
+                visual: CursorBeaconVisual {
+                    local_cx: lcx,
+                    local_cy: lcy,
+                    beacon_progress: None,
+                    show_halo: false,
+                    halo_dimmed: false,
+                },
+                beacon_started_at: None,
+                halo_idle_since: None,
+                visual_cleared: false,
+            });
+        }
+
+        if let Some(cb) = &mut self.cursor_beacon_state {
+            cb.window.pos.target_x = wx;
+            cb.window.pos.target_y = wy;
+            cb.visual.local_cx = lcx;
+            cb.visual.local_cy = lcy;
+            if want_beacon {
+                cb.beacon_started_at = Some(now);
+                cb.visual.beacon_progress = Some(0.0);
+            }
+            if want_halo {
+                if !cb.visual.show_halo {
+                    cb.halo_idle_since = Some(now);
+                    cb.visual.halo_dimmed = false;
+                }
+                cb.visual.show_halo = true;
+            } else {
+                cb.visual.show_halo = false;
+                cb.halo_idle_since = None;
+                cb.visual.halo_dimmed = false;
+            }
+            cb.visual_cleared = false;
+            cb.window.needs_redraw = true;
+        }
+    }
+
+    fn on_trackpad_pad_fingers_idle(&mut self, now: Instant, qh: &QueueHandle<Self>) {
+        self.last_pad_touch_ended_at = Some(now);
+        self.pad_cursor_sliding = false;
+        self.cursor_shake_detector.reset();
+        self.sync_cursor_beacon_overlay(now, false, true, qh);
+    }
+
+    pub(crate) fn tick_cursor_beacon_timers(&mut self, now: Instant) {
+        let mode = self.config.trackpad.locator_mode();
+        if self.trackpad_state.is_none() || mode == TrackpadCursorLocatorMode::Off {
+            self.close_cursor_beacon();
+            return;
+        }
+        let Some(cb) = &mut self.cursor_beacon_state else {
+            return;
+        };
+        if let Some(started) = cb.beacon_started_at {
+            let elapsed = now.saturating_duration_since(started);
+            let dur = Duration::from_millis(CURSOR_BEACON_DURATION_MS);
+            if elapsed >= dur {
+                cb.beacon_started_at = None;
+                cb.visual.beacon_progress = None;
+                cb.window.needs_redraw = true;
+            } else {
+                let p = (elapsed.as_secs_f32() / dur.as_secs_f32()).clamp(0.0, 1.0);
+                cb.visual.beacon_progress = Some(p);
+                cb.visual_cleared = false;
+                cb.window.needs_redraw = true;
+            }
+        }
+        if cb.beacon_started_at.is_none() && cb.visual.show_halo && !cb.visual.halo_dimmed {
+            if let Some(since) = cb.halo_idle_since {
+                if now.saturating_duration_since(since)
+                    >= Duration::from_millis(CURSOR_HALO_DIM_AFTER_MS)
+                {
+                    cb.visual.halo_dimmed = true;
+                    cb.window.needs_redraw = true;
+                }
+            }
         }
     }
 
@@ -7184,6 +7544,31 @@ impl AppState {
                     }
                     self.refresh_trackpad_zones(qh);
                     config_changed = true;
+                }
+                SettingsHit::TrackpadLocatorBeaconAndHalo
+                | SettingsHit::TrackpadLocatorBeaconOnly
+                | SettingsHit::TrackpadLocatorOff => {
+                    let target_mode = match hit {
+                        SettingsHit::TrackpadLocatorBeaconOnly => {
+                            TrackpadCursorLocatorMode::BeaconOnly
+                        }
+                        SettingsHit::TrackpadLocatorOff => TrackpadCursorLocatorMode::Off,
+                        _ => TrackpadCursorLocatorMode::BeaconAndHalo,
+                    };
+                    if self.config.trackpad.locator_mode() != target_mode {
+                        self.config.trackpad.cursor_locator = target_mode.as_config_str().into();
+                        if target_mode == TrackpadCursorLocatorMode::Off {
+                            self.close_cursor_beacon();
+                        } else if self.trackpad_state.is_some() {
+                            self.sync_cursor_beacon_overlay(
+                                Instant::now(),
+                                target_mode.has_beacon(),
+                                true,
+                                qh,
+                            );
+                        }
+                        config_changed = true;
+                    }
                 }
                 SettingsHit::NavScrollPrev => {
                     if let Some(st) = &mut self.settings_state {
@@ -8330,6 +8715,10 @@ impl AppState {
         let Some(tp) = &mut self.trackpad_state else {
             return;
         };
+        let was_pad_empty = !tp
+            .touches
+            .values()
+            .any(|p| p.zone == TrackpadHit::MainPad);
 
         let mut zone = tp.zones.hit_test(lx, ly);
         if (zone == TrackpadHit::HeaderDrag && tp.header_grab.is_some())
@@ -8468,6 +8857,33 @@ impl AppState {
             self.note_keyboard_held_modifiers_used();
         }
 
+        if zone == TrackpadHit::MainPad && was_pad_empty {
+            self.cursor_shake_detector.reset();
+            self.pad_cursor_sliding = false;
+            let idle_expired = self.last_pad_touch_ended_at.map_or(true, |t| {
+                now.saturating_duration_since(t)
+                    >= Duration::from_millis(CURSOR_BEACON_COOLDOWN_MS)
+            });
+            let fire_beacon = self.cursor_locator_disrupted || idle_expired;
+            self.cursor_locator_disrupted = false;
+            #[cfg(target_os = "linux")]
+            if fire_beacon && self.config.trackpad.locator_mode().has_beacon() {
+                self.input_engine.nudge_cursor();
+            }
+            self.sync_cursor_beacon_overlay(now, fire_beacon, true, qh);
+        } else if matches!(
+            zone,
+            TrackpadHit::BtnLeft | TrackpadHit::BtnRight | TrackpadHit::BtnDragLock
+        ) {
+            if let Some(cb) = &mut self.cursor_beacon_state {
+                if cb.visual.show_halo && cb.visual.halo_dimmed {
+                    cb.visual.halo_dimmed = false;
+                    cb.halo_idle_since = Some(now);
+                    cb.window.needs_redraw = true;
+                }
+            }
+        }
+
         if voice_down {
             let hold_active = self.trigger_voice_down(conn, qh);
             if let Some(tp) = &mut self.trackpad_state {
@@ -8489,6 +8905,7 @@ impl AppState {
     ) {
         let mut target_scale: Option<f32> = None;
         let mut pointer_mod_used = false;
+        let mut single_pad_move: Option<(f64, f64)> = None;
         let Some(tp) = &mut self.trackpad_state else {
             return;
         };
@@ -8627,10 +9044,42 @@ impl AppState {
                     );
                     if (dx * dx + dy * dy) > 1e-8 {
                         pointer_mod_used = true;
+                        single_pad_move = Some((dx, dy));
                     }
                 }
             }
             _ => {}
+        }
+
+        if let Some((mdx, mdy)) = single_pad_move {
+            let now = Instant::now();
+            self.pad_cursor_sliding = true;
+            #[cfg(target_os = "linux")]
+            if let Some((adx, ady)) = crate::input::compute_pointer_accel_delta(
+                mdx,
+                mdy,
+                self.config.trackpad.sensitivity,
+                self.config.trackpad.acceleration,
+            ) {
+                if let Some((cx, cy)) = &mut self.linux_cursor_estimate {
+                    *cx = (*cx + adx).clamp(0.0, self.screen_w as f64);
+                    *cy = (*cy + ady).clamp(0.0, self.screen_h as f64);
+                }
+            }
+            let shook = self.cursor_shake_detector.feed(mdx, mdy, now);
+            if shook && self.config.trackpad.locator_mode().has_beacon() {
+                #[cfg(target_os = "linux")]
+                self.input_engine.nudge_cursor();
+                self.sync_cursor_beacon_overlay(now, true, true, qh);
+            } else if self
+                .cursor_beacon_state
+                .as_ref()
+                .is_some_and(|cb| cb.beacon_started_at.is_some())
+            {
+                self.sync_cursor_beacon_overlay(now, false, false, qh);
+            } else {
+                self.hide_cursor_beacon_visual();
+            }
         }
 
         if pointer_mod_used {
@@ -8653,6 +9102,7 @@ impl AppState {
         let mut open_settings = false;
         let mut voice_up = false;
         let mut pointer_mod_used = false;
+        let mut pad_became_idle_at: Option<Instant> = None;
         let step = self.config.trackpad.scale_step.clamp(0.04, 0.35);
         let default_scale = self.config.trackpad.scale;
 
@@ -8775,6 +9225,7 @@ impl AppState {
                         .count();
 
                     if remaining_pad_fingers == 0 {
+                        pad_became_idle_at = Some(now);
                         tp.touch_indicator = None;
                         tp.window.needs_redraw = true;
 
@@ -8828,6 +9279,11 @@ impl AppState {
         if pointer_mod_used {
             self.note_keyboard_held_modifiers_used();
         }
+        if let Some(idle_at) = pad_became_idle_at {
+            if !should_close_trackpad {
+                self.on_trackpad_pad_fingers_idle(idle_at, qh);
+            }
+        }
         if voice_up {
             self.release_trackpad_voice(Some(conn));
         }
@@ -8873,6 +9329,7 @@ impl AppState {
         qh: &QueueHandle<Self>,
     ) {
         self.touch_activity();
+        self.note_cursor_locator_disrupted();
         if self.radial_state.is_some() {
             self.close_radial_menu();
         }
@@ -9431,6 +9888,7 @@ impl AppState {
         qh: &QueueHandle<Self>,
     ) {
         self.touch_activity();
+        self.note_cursor_locator_disrupted();
         if self.radial_state.is_some() {
             self.close_radial_menu();
         }
@@ -11254,6 +11712,7 @@ impl AppState {
                 return Some((slot.window.pos.active_x, slot.window.pos.active_y));
             }
             SurfaceRole::HomeBarHud => &self.home_bar_state.as_ref()?.window,
+            SurfaceRole::CursorBeacon => &self.cursor_beacon_state.as_ref()?.window,
         };
         if win.win_id == win_id {
             Some((win.pos.active_x, win.pos.active_y))
@@ -11278,6 +11737,7 @@ impl AppState {
             self.selection_handles_state
                 .as_ref()
                 .map(|s| s.end_win.win_id),
+            self.cursor_beacon_state.as_ref().map(|s| s.window.win_id),
         ]
         .into_iter()
         .flatten()
@@ -11368,6 +11828,7 @@ impl AppState {
                 role: SurfaceRole::Trackpad,
                 ..
             } => {
+                let mut pad_became_idle = false;
                 let voice_owned = self
                     .trackpad_state
                     .as_ref()
@@ -11402,6 +11863,7 @@ impl AppState {
                                     .filter(|p| p.zone == TrackpadHit::MainPad)
                                     .count();
                                 if rem == 0 {
+                                    pad_became_idle = true;
                                     tp.touch_indicator = None;
                                     tp.two_finger_gesture = false;
                                     tp.two_finger_start = None;
@@ -11442,6 +11904,10 @@ impl AppState {
                         self.input_engine.scroll_stop();
                     }
                     tp.window.needs_redraw = true;
+                }
+                if pad_became_idle {
+                    let qh = crate::macos::PlatformQh::new();
+                    self.on_trackpad_pad_fingers_idle(Instant::now(), &qh);
                 }
             }
             MacDirectTouchKind::Standard {
@@ -11671,7 +12137,8 @@ impl AppState {
                     | SurfaceRole::SelHandleStart
                     | SurfaceRole::SelHandleEnd
                     | SurfaceRole::HomeBar
-                    | SurfaceRole::HomeBarHud,
+                    | SurfaceRole::HomeBarHud
+                    | SurfaceRole::CursorBeacon,
                 ..
             }
             | MacDirectTouchKind::Ignored => {}
@@ -12031,7 +12498,7 @@ impl AppState {
                             );
                         }
                     }
-                    SurfaceRole::HomeBar | SurfaceRole::HomeBarHud => {}
+                    SurfaceRole::HomeBar | SurfaceRole::HomeBarHud | SurfaceRole::CursorBeacon => {}
                 }
             }
             GG_EV_MOUSE_DRAGGED => {
@@ -12089,7 +12556,8 @@ impl AppState {
                             | SurfaceRole::SelHandleStart
                             | SurfaceRole::SelHandleEnd
                             | SurfaceRole::HomeBar
-                            | SurfaceRole::HomeBarHud => {}
+                            | SurfaceRole::HomeBarHud
+                            | SurfaceRole::CursorBeacon => {}
                         }
                     }
                     MacDirectTouchKind::SelectionHandle { is_start } => {
@@ -12198,7 +12666,8 @@ impl AppState {
                         | SurfaceRole::SelHandleStart
                         | SurfaceRole::SelHandleEnd
                         | SurfaceRole::HomeBar
-                        | SurfaceRole::HomeBarHud => {}
+                        | SurfaceRole::HomeBarHud
+                        | SurfaceRole::CursorBeacon => {}
                     },
                     MacDirectTouchKind::SelectionHandle { is_start } => {
                         let mut final_tip = None;
@@ -12367,11 +12836,15 @@ impl AppState {
                 self.handle_tray_event(crate::linux_tray::TrayEvent::ResetPos, conn, qh);
             }
             GG_EV_EXTERNAL_MOUSE_DOWN => {
+                self.note_cursor_locator_disrupted();
                 if !self.input_engine.drag_locked
                     && self.mac_pointer_grab.is_none()
                     && !self.has_active_trackpad_direct_touch()
                 {
                     self.input_engine.set_external_target(ev.global_x, ev.global_y);
+                    if self.trackpad_state.is_some() {
+                        self.sync_cursor_beacon_overlay(Instant::now(), false, false, qh);
+                    }
                 }
                 if self.radial_state.as_ref().map(|r| r.sticky).unwrap_or(false) {
                     self.close_radial_menu();
@@ -13152,7 +13625,7 @@ impl AppState {
                             });
                         }
                     }
-                    SurfaceRole::HomeBar | SurfaceRole::HomeBarHud => {}
+                    SurfaceRole::HomeBar | SurfaceRole::HomeBarHud | SurfaceRole::CursorBeacon => {}
                 }
             }
             GG_EV_MOUSE_DRAGGED => {
@@ -13188,7 +13661,8 @@ impl AppState {
                             | SurfaceRole::SelHandleStart
                             | SurfaceRole::SelHandleEnd
                             | SurfaceRole::HomeBar
-                            | SurfaceRole::HomeBarHud => {}
+                            | SurfaceRole::HomeBarHud
+                            | SurfaceRole::CursorBeacon => {}
                         }
                     }
                     Some(MacPointerGrab::TrackpadMainPad {
@@ -13335,7 +13809,8 @@ impl AppState {
                         | SurfaceRole::SelHandleStart
                         | SurfaceRole::SelHandleEnd
                         | SurfaceRole::HomeBar
-                        | SurfaceRole::HomeBarHud => {}
+                        | SurfaceRole::HomeBarHud
+                        | SurfaceRole::CursorBeacon => {}
                     },
                     MacPointerGrab::TrackpadMainPad { .. } => {
                         self.on_trackpad_touch_up(-100, conn, qh);
@@ -13548,6 +14023,9 @@ impl Dispatch<wl_output::WlOutput, ()> for AppState {
                         sh.start_win.needs_redraw = true;
                         sh.end_win.needs_redraw = true;
                     }
+                    if let Some(cb) = &mut state.cursor_beacon_state {
+                        cb.window.needs_redraw = true;
+                    }
                 }
             }
             _ => {}
@@ -13576,11 +14054,18 @@ impl Dispatch<ZxdgOutputV1, ()> for AppState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let zxdg_output_v1::Event::LogicalSize { width, height } = event {
-            if width > 0 && height > 0 {
-                state.screen_w = width as u32;
-                state.screen_h = height as u32;
+        match event {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                state.output_x = x;
+                state.output_y = y;
             }
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                if width > 0 && height > 0 {
+                    state.screen_w = width as u32;
+                    state.screen_h = height as u32;
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -13772,6 +14257,21 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceRole> for AppState {
                         }
                     }
                     SurfaceRole::HomeBar | SurfaceRole::HomeBarHud => {}
+                    SurfaceRole::CursorBeacon => {
+                        if let Some(cb) = &mut state.cursor_beacon_state {
+                            if cb.window.layer_surface.id() == layer_surface.id() {
+                                cb.window.configure_inflight = false;
+                                if width > 0 {
+                                    cb.window.logical_w = width;
+                                }
+                                if height > 0 {
+                                    cb.window.logical_h = height;
+                                }
+                                cb.window.configured = true;
+                                cb.window.needs_redraw = true;
+                            }
+                        }
+                    }
                 }
                 state.render_dirty_surfaces(qh);
                 if *role == SurfaceRole::Trackpad {
@@ -13852,6 +14352,9 @@ impl Dispatch<wl_callback::WlCallback, CallbackData> for AppState {
                         }
                         SurfaceRole::HomeBarHud => {
                             state.home_bar_state.as_mut().map(|hb| &mut hb.window)
+                        }
+                        SurfaceRole::CursorBeacon => {
+                            state.cursor_beacon_state.as_mut().map(|cb| &mut cb.window)
                         }
                     };
                     let _ = (conn, qh);
@@ -13937,6 +14440,11 @@ impl Dispatch<wl_buffer::WlBuffer, (SurfaceRole, usize)> for AppState {
                         hb.window.mark_buffer_released(*slot_id);
                     }
                 }
+                SurfaceRole::CursorBeacon => {
+                    if let Some(cb) = &mut state.cursor_beacon_state {
+                        cb.window.mark_buffer_released(*slot_id);
+                    }
+                }
             }
         }
     }
@@ -13981,7 +14489,8 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                         SurfaceRole::SelHandleStart
                         | SurfaceRole::SelHandleEnd
                         | SurfaceRole::HomeBar
-                        | SurfaceRole::HomeBarHud,
+                        | SurfaceRole::HomeBarHud
+                        | SurfaceRole::CursorBeacon,
                     )
                     | None => {}
                 }
@@ -14116,7 +14625,12 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                 state.ball_gesture = BallGesture::Idle;
                 state.close_radial_menu();
                 state.release_trackpad_voice(Some(conn));
+                let mut pad_had_fingers = false;
                 if let Some(tp) = &mut state.trackpad_state {
+                    pad_had_fingers = tp
+                        .touches
+                        .values()
+                        .any(|p| p.zone == TrackpadHit::MainPad);
                     tp.touches.clear();
                     tp.touch_indicator = None;
                     tp.two_finger_gesture = false;
@@ -14125,6 +14639,9 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                     tp.resize_grab = None;
                     tp.btn_left_finger_held = false;
                     tp.window.needs_redraw = true;
+                }
+                if pad_had_fingers {
+                    state.on_trackpad_pad_fingers_idle(Instant::now(), qh);
                 }
                 state.on_keyboard_touch_cancel();
                 state.on_nine_grid_touch_cancel();
@@ -14245,7 +14762,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                                     SurfaceRole::SelHandleStart
                                     | SurfaceRole::SelHandleEnd
                                     | SurfaceRole::HomeBar
-                                    | SurfaceRole::HomeBarHud,
+                                    | SurfaceRole::HomeBarHud
+                                    | SurfaceRole::CursorBeacon,
                                 )
                                 | None => {}
                             }

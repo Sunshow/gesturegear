@@ -2403,3 +2403,331 @@ fn tray_events_toggle_hide_ball_auto_unhide_on_panel_or_reset_and_open_settings(
     let bw = app.ball_win.as_ref().expect("ball window exists");
     assert_ne!((bw.pos.target_x, bw.pos.target_y), (24, 24));
 }
+
+#[test]
+fn trackpad_cursor_beacon_converges_on_open_respects_1500ms_cooldown_disruption_and_shake() {
+    let mut app = fixture();
+    let qh = PlatformQh::new();
+    app.config.trackpad.acceleration = 0.0;
+    app.config.trackpad.sensitivity = 2.0;
+    app.input_engine.set_external_target(640.0, 420.0);
+
+    // 1. 刚展开触控板：立即在外部光标处创建点击穿透定位浮窗并播放向心聚拢信标 + 待机停泊环
+    app.ensure_trackpad_window(
+        PanelPlacement {
+            x: 900,
+            y: 120,
+            scale: 1.0,
+        },
+        &qh,
+    );
+    let half = CURSOR_BEACON_WIN_SIZE as i32 / 2;
+    {
+        let cb = app
+            .cursor_beacon_state
+            .as_ref()
+            .expect("cursor beacon overlay must open with trackpad");
+        assert_eq!(cb.window.role, SurfaceRole::CursorBeacon);
+        assert_eq!((cb.window.pos.target_x, cb.window.pos.target_y), (640 - half, 420 - half));
+        assert_eq!(cb.visual.beacon_progress, Some(0.0));
+        assert!(cb.visual.show_halo);
+    }
+
+    // 推进聚拢动画至中段 -> 结束 -> 静置 6s 自动温和降暗
+    let started = app
+        .cursor_beacon_state
+        .as_ref()
+        .unwrap()
+        .beacon_started_at
+        .unwrap();
+    app.tick_cursor_beacon_timers(started + Duration::from_millis(120));
+    let mid_p = app
+        .cursor_beacon_state
+        .as_ref()
+        .unwrap()
+        .visual
+        .beacon_progress
+        .expect("beacon should still be animating at 120ms");
+    assert!(mid_p > 0.4 && mid_p < 0.6, "unexpected mid progress {mid_p}");
+
+    let settled_at = started + Duration::from_millis(CURSOR_BEACON_DURATION_MS + 10);
+    app.tick_cursor_beacon_timers(settled_at);
+    {
+        let cb = app.cursor_beacon_state.as_ref().unwrap();
+        assert_eq!(cb.visual.beacon_progress, None);
+        assert!(cb.visual.show_halo);
+        assert!(!cb.visual.halo_dimmed);
+    }
+    let halo_since = app
+        .cursor_beacon_state
+        .as_ref()
+        .unwrap()
+        .halo_idle_since
+        .unwrap();
+    app.tick_cursor_beacon_timers(
+        halo_since + Duration::from_millis(CURSOR_HALO_DIM_AFTER_MS + 20),
+    );
+    assert!(app.cursor_beacon_state.as_ref().unwrap().visual.halo_dimmed);
+
+    // 2. 首次落指滑动并松开后，400ms (< 1.5s) 内连续换指再次触摸 MainPad：不重复闪烁聚拢信标，滑动期间隐藏停泊环
+    let pad_touch = {
+        let tp = app.trackpad_state.as_ref().unwrap();
+        finger_id_on(1, &tp.window, tp.zones.pad_rect)
+    };
+    send(&mut app, pad_touch);
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_DRAGGED,
+            global_x: pad_touch.global_x + 20.0,
+            global_y: pad_touch.global_y + 10.0,
+            ..pad_touch
+        },
+    );
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            global_x: pad_touch.global_x + 20.0,
+            global_y: pad_touch.global_y + 10.0,
+            ..pad_touch
+        },
+    );
+    assert_eq!(app.input_engine.target_cursor, (680.0, 440.0));
+    assert!(
+        app.cursor_beacon_state.as_ref().unwrap().visual.show_halo,
+        "lifting finger must restore parking halo at updated cursor position"
+    );
+    assert_eq!(
+        (
+            app.cursor_beacon_state.as_ref().unwrap().window.pos.target_x,
+            app.cursor_beacon_state.as_ref().unwrap().window.pos.target_y,
+        ),
+        (680 - half, 440 - half)
+    );
+
+    // 模拟仅间隔 400ms 换指再触
+    app.last_pad_touch_ended_at = Some(Instant::now() - Duration::from_millis(400));
+    let quick_retouch = GgMacRawEvent {
+        touch_id: 2,
+        ..pad_touch
+    };
+    send(&mut app, quick_retouch);
+    {
+        let cb = app.cursor_beacon_state.as_ref().unwrap();
+        assert_eq!(
+            cb.visual.beacon_progress, None,
+            "retouching MainPad within 1.5s cooldown must not re-fire beacon"
+        );
+        assert!(
+            !cb.visual.show_halo,
+            "touching MainPad must hide idle parking halo during active control"
+        );
+    }
+
+    // 3. 在滑动中快速左右往复摇晃手指（>= 3 次 >=14px 折返）-> 主动重触发向心聚拢信标
+    let mut cur_x = quick_retouch.global_x;
+    for delta in [26.0, -30.0, 30.0, -30.0] {
+        cur_x += delta;
+        send(
+            &mut app,
+            GgMacRawEvent {
+                kind: GG_EV_MOUSE_DRAGGED,
+                global_x: cur_x,
+                ..quick_retouch
+            },
+        );
+    }
+    assert_eq!(
+        app.cursor_beacon_state
+            .as_ref()
+            .unwrap()
+            .visual
+            .beacon_progress,
+        Some(0.0),
+        "rapid horizontal finger shake on MainPad must trigger beacon on demand"
+    );
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            global_x: cur_x,
+            ..quick_retouch
+        },
+    );
+
+    // 4. 间隔满 1.5s 后再次落指 MainPad -> 正常触发向心聚拢信标
+    let finish_shake = Instant::now() + Duration::from_millis(CURSOR_BEACON_DURATION_MS + 20);
+    app.tick_cursor_beacon_timers(finish_shake);
+    app.last_pad_touch_ended_at =
+        Some(Instant::now() - Duration::from_millis(CURSOR_BEACON_COOLDOWN_MS + 60));
+    let cooled_touch = GgMacRawEvent {
+        touch_id: 3,
+        ..pad_touch
+    };
+    send(&mut app, cooled_touch);
+    assert_eq!(
+        app.cursor_beacon_state
+            .as_ref()
+            .unwrap()
+            .visual
+            .beacon_progress,
+        Some(0.0),
+        "touching MainPad after >= 1.5s idle cooldown must trigger converging beacon"
+    );
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            ..cooled_touch
+        },
+    );
+    app.tick_cursor_beacon_timers(
+        Instant::now() + Duration::from_millis(CURSOR_BEACON_DURATION_MS + 20),
+    );
+
+    // 5. 外部触屏/点击（或键盘输入）打断后，即便未满 1.5s 再次触摸 MainPad 也立即触发聚拢定位，且停泊环同步跳到新外部落点
+    app.last_pad_touch_ended_at = Some(Instant::now() - Duration::from_millis(200));
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: crate::macos::GG_EV_EXTERNAL_MOUSE_DOWN,
+            global_x: 310.0,
+            global_y: 260.0,
+            ..GgMacRawEvent::default()
+        },
+    );
+    assert_eq!(
+        (
+            app.cursor_beacon_state.as_ref().unwrap().window.pos.target_x,
+            app.cursor_beacon_state.as_ref().unwrap().window.pos.target_y,
+        ),
+        (310 - half, 260 - half)
+    );
+    let after_ext_touch = GgMacRawEvent {
+        touch_id: 4,
+        ..pad_touch
+    };
+    send(&mut app, after_ext_touch);
+    assert_eq!(
+        app.cursor_beacon_state
+            .as_ref()
+            .unwrap()
+            .visual
+            .beacon_progress,
+        Some(0.0),
+        "external click/keyboard disruption must bypass 1.5s cooldown on next MainPad touch"
+    );
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            ..after_ext_touch
+        },
+    );
+}
+
+#[test]
+fn trackpad_cursor_locator_settings_modes_switch_persist_and_cleanup_on_close() {
+    let mut app = fixture();
+    let qh = PlatformQh::new();
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "gesturegear-test-trackpad-locator-{}.toml",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp_cfg);
+    app.config_path = tmp_cfg.clone();
+    app.input_engine.set_external_target(520.0, 360.0);
+
+    app.ensure_trackpad_window(
+        PanelPlacement {
+            x: 880,
+            y: 80,
+            scale: 1.0,
+        },
+        &qh,
+    );
+    assert_eq!(
+        app.config.trackpad.locator_mode(),
+        TrackpadCursorLocatorMode::BeaconAndHalo
+    );
+    assert!(app.cursor_beacon_state.is_some());
+
+    app.open_settings_at_nav(&qh, SettingsNavTarget::EdgeGestures, true);
+    let click_setting_rect = |app: &mut AppState, rect: (f64, f64, f64, f64)| {
+        let win = &app.settings_state.as_ref().unwrap().window;
+        let cx = win.pos.active_x as f64 + rect.0 + rect.2 * 0.5;
+        let cy = win.pos.active_y as f64 + rect.1 + rect.3 * 0.5;
+        let mut ev = finger(win, cx, cy);
+        send(app, ev);
+        ev.kind = GG_EV_MOUSE_UP;
+        send(app, ev);
+    };
+
+    // 1. 切换为「仅聚拢特效」-> 播放聚拢预览，且动画结束后不常驻停泊环，配置实时落盘
+    let beacon_only_rect = app.settings_state.as_ref().unwrap().layout.tp_locator_beacon_btn;
+    click_setting_rect(&mut app, beacon_only_rect);
+    assert_eq!(
+        app.config.trackpad.locator_mode(),
+        TrackpadCursorLocatorMode::BeaconOnly
+    );
+    assert_eq!(
+        app.settings_state
+            .as_ref()
+            .unwrap()
+            .view
+            .trackpad
+            .locator_mode(),
+        TrackpadCursorLocatorMode::BeaconOnly
+    );
+    {
+        let cb = app.cursor_beacon_state.as_ref().unwrap();
+        assert_eq!(cb.visual.beacon_progress, Some(0.0));
+        assert!(!cb.visual.show_halo);
+    }
+    app.tick_cursor_beacon_timers(
+        Instant::now() + Duration::from_millis(CURSOR_BEACON_DURATION_MS + 20),
+    );
+    assert!(
+        !app.cursor_beacon_state.as_ref().unwrap().visual.is_visible(),
+        "BeaconOnly mode must hide completely once 240ms convergence finishes"
+    );
+    let saved_beacon_cfg: AppConfig =
+        toml::from_str(&std::fs::read_to_string(&tmp_cfg).unwrap()).unwrap();
+    assert_eq!(
+        saved_beacon_cfg.trackpad.locator_mode(),
+        TrackpadCursorLocatorMode::BeaconOnly
+    );
+
+    // 2. 切换为「已关闭」-> 立即销毁定位浮窗
+    let off_rect = app.settings_state.as_ref().unwrap().layout.tp_locator_off_btn;
+    click_setting_rect(&mut app, off_rect);
+    assert_eq!(
+        app.config.trackpad.locator_mode(),
+        TrackpadCursorLocatorMode::Off
+    );
+    assert!(app.cursor_beacon_state.is_none());
+    let saved_off_cfg: AppConfig =
+        toml::from_str(&std::fs::read_to_string(&tmp_cfg).unwrap()).unwrap();
+    assert_eq!(
+        saved_off_cfg.trackpad.locator_mode(),
+        TrackpadCursorLocatorMode::Off
+    );
+
+    // 3. 切回「聚拢+停泊环」-> 立即恢复定位浮窗与停泊环；收起触控板后自动清理浮窗
+    let full_rect = app.settings_state.as_ref().unwrap().layout.tp_locator_full_btn;
+    click_setting_rect(&mut app, full_rect);
+    assert_eq!(
+        app.config.trackpad.locator_mode(),
+        TrackpadCursorLocatorMode::BeaconAndHalo
+    );
+    assert!(app.cursor_beacon_state.as_ref().unwrap().visual.show_halo);
+
+    app.collapse_all_panels();
+    assert!(
+        app.cursor_beacon_state.is_none(),
+        "collapsing trackpad must immediately destroy cursor beacon overlay"
+    );
+
+    let _ = std::fs::remove_file(&tmp_cfg);
+}

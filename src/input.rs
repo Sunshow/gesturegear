@@ -471,6 +471,35 @@ pub fn ascii_char_to_vk(ch: char) -> Option<(bool, u32)> {
     Some(pair)
 }
 
+/// 根据触控板原始位移与灵敏度/加速度参数计算单步指针加速位移
+pub fn compute_pointer_accel_delta(
+    dx: f64,
+    dy: f64,
+    sensitivity: f64,
+    acceleration: f64,
+) -> Option<(f64, f64)> {
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist < 1e-4 {
+        return None;
+    }
+    let gain = sensitivity * (1.0 + acceleration * (dist / 5.0).min(3.4));
+    Some((dx * gain, dy * gain))
+}
+
+/// 解析 Hyprland `cursorpos` IPC 返回的 `"x, y"` 逻辑坐标
+#[allow(dead_code)]
+pub fn parse_hypr_cursorpos(raw: &str) -> Option<(f64, f64)> {
+    let line = raw.lines().find(|l| !l.trim().is_empty())?.trim();
+    let (xs, ys) = line.split_once(',')?;
+    let x = xs.trim().parse::<f64>().ok()?;
+    let y = ys.trim().parse::<f64>().ok()?;
+    if x.is_finite() && y.is_finite() {
+        Some((x, y))
+    } else {
+        None
+    }
+}
+
 // ============================================================================
 // Linux (Wayland / Hyprland) 实现
 // ============================================================================
@@ -578,13 +607,12 @@ impl VirtualInputEngine {
         let Some(vp) = &self.vpointer else {
             return;
         };
-        let dist = (dx * dx + dy * dy).sqrt();
-        if dist < 1e-4 {
+        let Some((mdx, mdy)) = compute_pointer_accel_delta(dx, dy, sensitivity, acceleration)
+        else {
             return;
-        }
-        let gain = sensitivity * (1.0 + acceleration * (dist / 5.0).min(3.4));
+        };
         let t = self.now_ms();
-        vp.motion(t, dx * gain, dy * gain);
+        vp.motion(t, mdx, mdy);
         vp.frame();
     }
 
@@ -1143,6 +1171,12 @@ pub fn hypr_request(cmd: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
+pub fn hypr_cursor_pos() -> Option<(f64, f64)> {
+    let resp = hypr_request("cursorpos")?;
+    parse_hypr_cursorpos(&resp)
+}
+
+#[cfg(target_os = "linux")]
 fn hypr_get_bool_option(opt: &str) -> Option<bool> {
     let resp = hypr_request(&format!("getoption {}", opt))?;
     for line in resp.lines() {
@@ -1570,13 +1604,12 @@ impl VirtualInputEngine {
         sensitivity: f64,
         acceleration: f64,
     ) {
-        let dist = (dx * dx + dy * dy).sqrt();
-        if dist < 1e-4 {
+        let Some((mdx, mdy)) = compute_pointer_accel_delta(dx, dy, sensitivity, acceleration)
+        else {
             return;
-        }
-        let gain = sensitivity * (1.0 + acceleration * (dist / 5.0).min(3.4));
-        let mut nx = self.target_cursor.0 + dx * gain;
-        let mut ny = self.target_cursor.1 + dy * gain;
+        };
+        let mut nx = self.target_cursor.0 + mdx;
+        let mut ny = self.target_cursor.1 + mdy;
         let flags = self.compute_cg_flags();
         if !cfg!(test) {
             unsafe {
@@ -1915,4 +1948,28 @@ pub fn active_window_is_terminal() -> bool {
 #[cfg(target_os = "macos")]
 pub fn close_active_window() -> bool {
     unsafe { crate::macos::gg_macos_close_frontmost_window() }
+}
+
+#[cfg(test)]
+mod cursor_locator_input_tests {
+    use super::*;
+
+    #[test]
+    fn parse_hypr_cursorpos_accepts_standard_and_decimal_formats() {
+        assert_eq!(parse_hypr_cursorpos("1240, 860\n"), Some((1240.0, 860.0)));
+        assert_eq!(
+            parse_hypr_cursorpos("  -320.5 , 144.25 "),
+            Some((-320.5, 144.25))
+        );
+        assert_eq!(parse_hypr_cursorpos(""), None);
+        assert_eq!(parse_hypr_cursorpos("ok"), None);
+    }
+
+    #[test]
+    fn compute_pointer_accel_delta_filters_subthreshold_noise() {
+        assert_eq!(compute_pointer_accel_delta(0.0, 0.0, 2.0, 0.5), None);
+        let (dx, dy) = compute_pointer_accel_delta(5.0, 0.0, 2.0, 0.5).unwrap();
+        assert!((dx - 15.0).abs() < 1e-6);
+        assert!(dy.abs() < 1e-6);
+    }
 }

@@ -24,7 +24,7 @@ use crate::config_ui::{
 use crate::config::{
     ContextActionItemConfig, EdgeGestureConfig, RadialItemConfig, RadialTextDirection,
     ResolvedPalette, RgbaColor, ShortcutItemConfig, SmartContextConfig, TrackpadConfig,
-    DEFAULT_TRACKPAD_SHORTCUTS, MAX_TRANSPARENCY_PERCENT,
+    TrackpadCursorLocatorMode, DEFAULT_TRACKPAD_SHORTCUTS, MAX_TRANSPARENCY_PERCENT,
 };
 use crate::context::{
     is_builtin_scene_enabled, library_candidates_for_app_scene,
@@ -6276,6 +6276,9 @@ pub enum SettingsHit {
     TrackpadSensIn,
     ToggleTrackpadNaturalScroll,
     ToggleTrackpadVoiceBtn,
+    TrackpadLocatorBeaconAndHalo,
+    TrackpadLocatorBeaconOnly,
+    TrackpadLocatorOff,
     EdgeToggleEnabled,
     EdgeShowBarAlways,
     EdgeShowBarSwipeOnly,
@@ -6419,6 +6422,9 @@ pub struct SettingsUiLayout {
     pub tp_natural_btn: (f64, f64, f64, f64),
     pub tp_voice_btn: (f64, f64, f64, f64),
     pub tp_shortcuts_btn: (f64, f64, f64, f64),
+    pub tp_locator_full_btn: (f64, f64, f64, f64),
+    pub tp_locator_beacon_btn: (f64, f64, f64, f64),
+    pub tp_locator_off_btn: (f64, f64, f64, f64),
     pub edge_toggle_btn: (f64, f64, f64, f64),
     pub edge_bar_always_btn: (f64, f64, f64, f64),
     pub edge_bar_swipe_btn: (f64, f64, f64, f64),
@@ -6552,16 +6558,17 @@ impl SettingsUiLayout {
         let gen_right = right_edge - (13.0 * s).max(5.0);
         let gen_label_x = right_pane_x + (16.0 * s).max(6.0);
 
-        // 外观与输入页底部预留一行提示。触控页用满八行。
+        // 外观与输入页底部预留一行提示。触控与小白条页包含触控板与指针定位共九行。
         let (row_count, footer_h) = match view.nav {
             SettingsNavTarget::General => (8.0, 28.0 * s),
             SettingsNavTarget::InputDeck => (6.0, 40.0 * s),
+            SettingsNavTarget::EdgeGestures => (9.0, 0.0),
             _ => (8.0, 0.0),
         };
-        let gen_btn_h = 35.0 * s;
         let gen_step = (body_h - footer_h + gap_std) / row_count;
         let gen_row_h = gen_step - gap_std;
-        let gen_rows_y: [f64; 8] =
+        let gen_btn_h = (35.0 * s).min((gen_row_h - 8.0 * s).max(16.0));
+        let gen_rows_y: [f64; 9] =
             std::array::from_fn(|i| body_y + (gen_row_h - gen_btn_h) * 0.5 + i as f64 * gen_step);
         let gen_note_y = body_y + body_h - footer_h * 0.5;
 
@@ -6768,101 +6775,118 @@ impl SettingsUiLayout {
         let action_w = 70.0 * s;
         let ew76 = (76.0 * s).max(45.0);
         let ew112 = (112.0 * s).max(66.0);
+        let loc_full_w = (94.0 * s).max(55.0);
+        let loc_beacon_w = (88.0 * s).max(52.0);
+        let loc_off_w = (68.0 * s).max(42.0);
 
-        let edge_bar_swipe_btn = (gen_right - ew76, gen_rows_y[1], ew76, gen_btn_h);
+        let tp_locator_off_btn = (gen_right - loc_off_w, gen_rows_y[1], loc_off_w, gen_btn_h);
+        let tp_locator_beacon_btn = (
+            tp_locator_off_btn.0 - gap - loc_beacon_w,
+            gen_rows_y[1],
+            loc_beacon_w,
+            gen_btn_h,
+        );
+        let tp_locator_full_btn = (
+            tp_locator_beacon_btn.0 - gap - loc_full_w,
+            gen_rows_y[1],
+            loc_full_w,
+            gen_btn_h,
+        );
+
+        let edge_bar_swipe_btn = (gen_right - ew76, gen_rows_y[2], ew76, gen_btn_h);
         let edge_bar_always_btn = (
             edge_bar_swipe_btn.0 - gap - ew76,
-            gen_rows_y[1],
+            gen_rows_y[2],
             ew76,
             gen_btn_h,
         );
         let edge_toggle_btn = (
             edge_bar_always_btn.0 - gap - ew76,
-            gen_rows_y[1],
+            gen_rows_y[2],
             ew76,
             gen_btn_h,
         );
 
-        let edge_up_desktop_btn = (gen_right - action_w, gen_rows_y[2], action_w, gen_btn_h);
+        let edge_up_desktop_btn = (gen_right - action_w, gen_rows_y[3], action_w, gen_btn_h);
         let edge_up_expose_btn = (
             edge_up_desktop_btn.0 - gap - action_w,
-            gen_rows_y[2],
+            gen_rows_y[3],
             action_w,
             gen_btn_h,
         );
         let edge_up_mc_btn = (
             edge_up_expose_btn.0 - gap - action_w,
-            gen_rows_y[2],
+            gen_rows_y[3],
             action_w,
             gen_btn_h,
         );
         let edge_bottom_toggle_btn = (
             edge_up_mc_btn.0 - gap - ew58,
-            gen_rows_y[2],
+            gen_rows_y[3],
             ew58,
             gen_btn_h,
         );
 
-        let edge_hold_desktop_btn = (gen_right - action_w, gen_rows_y[3], action_w, gen_btn_h);
+        let edge_hold_desktop_btn = (gen_right - action_w, gen_rows_y[4], action_w, gen_btn_h);
         let edge_hold_panels_btn = (
             edge_hold_desktop_btn.0 - gap - action_w,
-            gen_rows_y[3],
+            gen_rows_y[4],
             action_w,
             gen_btn_h,
         );
         let edge_hold_ring_btn = (
             edge_hold_panels_btn.0 - gap - action_w,
-            gen_rows_y[3],
+            gen_rows_y[4],
             action_w,
             gen_btn_h,
         );
         let edge_hold_expose_btn = (
             edge_hold_ring_btn.0 - gap - action_w,
-            gen_rows_y[3],
+            gen_rows_y[4],
             action_w,
             gen_btn_h,
         );
 
-        let edge_horiz_off_btn = (gen_right - ew76, gen_rows_y[4], ew76, gen_btn_h);
+        let edge_horiz_off_btn = (gen_right - ew76, gen_rows_y[5], ew76, gen_btn_h);
         let edge_horiz_app_btn = (
             edge_horiz_off_btn.0 - gap - ew76,
-            gen_rows_y[4],
+            gen_rows_y[5],
             ew76,
             gen_btn_h,
         );
         let edge_horiz_space_btn = (
             edge_horiz_app_btn.0 - gap - ew76,
-            gen_rows_y[4],
+            gen_rows_y[5],
             ew76,
             gen_btn_h,
         );
 
-        let edge_scope_pri_btn = (gen_right - ew76, gen_rows_y[5], ew76, gen_btn_h);
+        let edge_scope_pri_btn = (gen_right - ew76, gen_rows_y[6], ew76, gen_btn_h);
         let edge_scope_ext_btn = (
             edge_scope_pri_btn.0 - gap - ew76,
-            gen_rows_y[5],
+            gen_rows_y[6],
             ew76,
             gen_btn_h,
         );
         let edge_scope_all_btn = (
             edge_scope_ext_btn.0 - gap - ew76,
-            gen_rows_y[5],
+            gen_rows_y[6],
             ew76,
             gen_btn_h,
         );
 
-        let edge_input_touch_btn = (gen_right - ew112, gen_rows_y[6], ew112, gen_btn_h);
+        let edge_input_touch_btn = (gen_right - ew112, gen_rows_y[7], ew112, gen_btn_h);
         let edge_input_all_btn = (
             edge_input_touch_btn.0 - gap_std - ew112,
-            gen_rows_y[6],
+            gen_rows_y[7],
             ew112,
             gen_btn_h,
         );
 
-        let edge_fs_double_btn = (gen_right - ew112, gen_rows_y[7], ew112, gen_btn_h);
+        let edge_fs_double_btn = (gen_right - ew112, gen_rows_y[8], ew112, gen_btn_h);
         let edge_fs_single_btn = (
             edge_fs_double_btn.0 - gap_std - ew112,
-            gen_rows_y[7],
+            gen_rows_y[8],
             ew112,
             gen_btn_h,
         );
@@ -7418,6 +7442,9 @@ impl SettingsUiLayout {
             tp_natural_btn,
             tp_voice_btn,
             tp_shortcuts_btn,
+            tp_locator_full_btn,
+            tp_locator_beacon_btn,
+            tp_locator_off_btn,
             edge_toggle_btn,
             edge_bar_always_btn,
             edge_bar_swipe_btn,
@@ -7649,6 +7676,15 @@ impl SettingsUiLayout {
                 }
                 if point_in_rect(lx, ly, self.tp_voice_btn) {
                     return SettingsHit::ToggleTrackpadVoiceBtn;
+                }
+                if point_in_rect(lx, ly, self.tp_locator_full_btn) {
+                    return SettingsHit::TrackpadLocatorBeaconAndHalo;
+                }
+                if point_in_rect(lx, ly, self.tp_locator_beacon_btn) {
+                    return SettingsHit::TrackpadLocatorBeaconOnly;
+                }
+                if point_in_rect(lx, ly, self.tp_locator_off_btn) {
+                    return SettingsHit::TrackpadLocatorOff;
                 }
                 if point_in_rect(lx, ly, self.edge_toggle_btn) {
                     return SettingsHit::EdgeToggleEnabled;
@@ -8955,6 +8991,51 @@ pub fn draw_settings(
                 "快捷栏 ›",
                 SETTINGS_CONTROL * hs * out_scale,
                 false,
+                palette,
+                font,
+            );
+
+            let loc_mode = view.trackpad.locator_mode();
+            draw_settings_row(
+                pixmap,
+                out_scale,
+                layout,
+                layout.tp_locator_full_btn,
+                "指针定位特效",
+                "唤醒或隔 1.5 秒再触时向心聚拢，待机显示停泊环",
+                font,
+                palette,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.tp_locator_full_btn,
+                "聚拢+停泊环",
+                SETTINGS_CONTROL * hs * out_scale,
+                loc_mode == TrackpadCursorLocatorMode::BeaconAndHalo,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.tp_locator_beacon_btn,
+                "仅聚拢特效",
+                SETTINGS_CONTROL * hs * out_scale,
+                loc_mode == TrackpadCursorLocatorMode::BeaconOnly,
+                palette,
+                font,
+            );
+            draw_header_chip(
+                pixmap,
+                out_scale,
+                hs * out_scale,
+                layout.tp_locator_off_btn,
+                "已关闭",
+                SETTINGS_CONTROL * hs * out_scale,
+                loc_mode == TrackpadCursorLocatorMode::Off,
                 palette,
                 font,
             );
@@ -11279,6 +11360,271 @@ pub fn draw_home_bar(
     }
 }
 
+// ============================================================================
+// 虚拟触控板外部指针定位信标与待机停泊小环（Cursor Beacon & Parking Halo）
+// ============================================================================
+
+pub const CURSOR_BEACON_WIN_SIZE: u32 = 136;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorBeaconVisual {
+    pub local_cx: f32,
+    pub local_cy: f32,
+    /// `Some(0.0..=1.0)` 表示正在播放从大到小向心聚拢合焦动画
+    pub beacon_progress: Option<f32>,
+    /// 未滑动待机时是否常驻微光停泊小环
+    pub show_halo: bool,
+    /// 待机超过静置阈值后降低停泊环存在感
+    pub halo_dimmed: bool,
+}
+
+impl Default for CursorBeaconVisual {
+    fn default() -> Self {
+        let center = CURSOR_BEACON_WIN_SIZE as f32 * 0.5;
+        Self {
+            local_cx: center,
+            local_cy: center,
+            beacon_progress: None,
+            show_halo: false,
+            halo_dimmed: false,
+        }
+    }
+}
+
+impl CursorBeaconVisual {
+    pub fn is_visible(&self) -> bool {
+        self.beacon_progress.is_some() || self.show_halo
+    }
+}
+
+/// 计算指针定位浮窗左上角坐标及光标热点在浮窗内的局部圆心坐标。
+/// - `clamp_to_output = true`（Linux Wayland Layer-Shell）：保证窗口 margin 非负且不越出输出边界，屏幕边角处由局部圆心偏移精准贴合光标尖端；
+/// - `clamp_to_output = false`（macOS 多屏全局坐标）：允许浮窗悬挑出屏幕边缘，局部圆心保留亚像素精度。
+pub fn cursor_beacon_window_placement(
+    cursor_x: f64,
+    cursor_y: f64,
+    screen_w: u32,
+    screen_h: u32,
+    clamp_to_output: bool,
+) -> (i32, i32, f32, f32) {
+    let half = CURSOR_BEACON_WIN_SIZE as f64 * 0.5;
+    let raw_wx = (cursor_x - half).round() as i32;
+    let raw_wy = (cursor_y - half).round() as i32;
+    let (wx, wy) = if clamp_to_output {
+        let max_x = (screen_w as i32 - CURSOR_BEACON_WIN_SIZE as i32).max(0);
+        let max_y = (screen_h as i32 - CURSOR_BEACON_WIN_SIZE as i32).max(0);
+        (raw_wx.clamp(0, max_x), raw_wy.clamp(0, max_y))
+    } else {
+        (raw_wx, raw_wy)
+    };
+    let lcx = (cursor_x - wx as f64).clamp(2.0, CURSOR_BEACON_WIN_SIZE as f64 - 2.0) as f32;
+    let lcy = (cursor_y - wy as f64).clamp(2.0, CURSOR_BEACON_WIN_SIZE as f64 - 2.0) as f32;
+    (wx, wy, lcx, lcy)
+}
+
+/// 渲染零抢焦点、完全点击穿透的外部指针向心聚拢合焦信标与待机微光停泊小环
+pub fn draw_cursor_beacon(
+    pixmap: &mut Pixmap,
+    out_scale: f32,
+    vis: &CursorBeaconVisual,
+    palette: &ResolvedPalette,
+) {
+    pixmap.fill(Color::TRANSPARENT);
+    if !vis.is_visible() {
+        return;
+    }
+
+    let s = out_scale.max(1.0);
+    let cx = vis.local_cx * s;
+    let cy = vis.local_cy * s;
+    let shadow_ink = RgbaColor::new(8, 14, 24, 255);
+    let light_rim = RgbaColor::new(255, 255, 255, 255);
+
+    if let Some(raw_p) = vis.beacon_progress {
+        let p = raw_p.clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - p).powi(3);
+        let end_r = if vis.show_halo { 11.0 } else { 9.0 };
+        let r_logical = 56.0 + (end_r - 56.0) * eased;
+        let r = r_logical * s;
+
+        let fade_in = (p / 0.10).clamp(0.32, 1.0);
+        let tail = if vis.show_halo {
+            if p <= 0.72 {
+                1.0
+            } else {
+                let k = ((p - 0.72) / 0.28).clamp(0.0, 1.0);
+                1.0 + (0.72 - 1.0) * k
+            }
+        } else if p <= 0.72 {
+            1.0
+        } else {
+            ((1.0 - p) / 0.28).clamp(0.0, 1.0)
+        };
+        let env = (fade_in * tail).clamp(0.0, 1.0);
+        if env <= 0.005 {
+            return;
+        }
+
+        // 1. 柔和内部聚光微洗层
+        fill_circle(
+            pixmap,
+            cx,
+            cy,
+            r,
+            palette.accent.with_alpha((26.0 * env).round() as u8),
+        );
+
+        // 2. 外侧残影追随环（强化余光向心收缩动势）
+        if p < 0.74 {
+            let echo_k = (1.0 - p / 0.74).clamp(0.0, 1.0);
+            let r_echo = (r_logical + 10.5 * (1.0 - eased)).min(65.0) * s;
+            stroke_circle(
+                pixmap,
+                cx,
+                cy,
+                r_echo,
+                1.05 * s,
+                palette
+                    .accent
+                    .with_alpha((78.0 * env * echo_k).round() as u8),
+            );
+        }
+
+        // 3. 双层高反差主合焦环（深色外衬保证纯白背景醒目，亮色内环保证暗黑终端醒目）
+        let ring_w = (2.5 - 0.85 * eased) * s;
+        stroke_circle(
+            pixmap,
+            cx,
+            cy,
+            r,
+            ring_w + 1.35 * s,
+            shadow_ink.with_alpha((118.0 * env).round() as u8),
+        );
+        stroke_circle(
+            pixmap,
+            cx,
+            cy,
+            r,
+            ring_w,
+            palette.accent.with_alpha((236.0 * env).round() as u8),
+        );
+        stroke_circle(
+            pixmap,
+            cx,
+            cy,
+            (r - 0.95 * s).max(1.0),
+            0.8 * s,
+            light_rim.with_alpha((124.0 * env).round() as u8),
+        );
+
+        // 4. 十字准星合焦刻度短线（前 75% 收敛期显示）
+        if p < 0.75 {
+            let tick_k = (1.0 - p / 0.75).clamp(0.0, 1.0);
+            let tick_in = r + 1.8 * s;
+            let tick_out = (r + (7.0 - 4.0 * eased) * s).min((CURSOR_BEACON_WIN_SIZE as f32 - 1.5) * s);
+            if tick_out > tick_in + 0.8 * s {
+                let tick_shadow = shadow_ink.with_alpha((96.0 * env * tick_k).round() as u8);
+                let tick_col = palette
+                    .accent
+                    .mix(light_rim, 0.25)
+                    .with_alpha((205.0 * env * tick_k).round() as u8);
+                for (ux, uy) in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                    draw_line(
+                        pixmap,
+                        cx + ux * tick_in,
+                        cy + uy * tick_in,
+                        cx + ux * tick_out,
+                        cy + uy * tick_out,
+                        2.3 * s,
+                        tick_shadow,
+                    );
+                    draw_line(
+                        pixmap,
+                        cx + ux * tick_in,
+                        cy + uy * tick_in,
+                        cx + ux * tick_out,
+                        cy + uy * tick_out,
+                        1.35 * s,
+                        tick_col,
+                    );
+                }
+            }
+        }
+
+        // 5. 指针尖端热点靶心
+        fill_circle(
+            pixmap,
+            cx,
+            cy,
+            3.3 * s,
+            shadow_ink.with_alpha((112.0 * env).round() as u8),
+        );
+        fill_circle(
+            pixmap,
+            cx,
+            cy,
+            2.35 * s,
+            palette
+                .accent
+                .mix(light_rim, 0.34)
+                .with_alpha((220.0 * env).round() as u8),
+        );
+        return;
+    }
+
+    // 未触摸待机态：微光停泊小环（即使硬件光标被系统隐藏也能清晰预判左/右键落点）
+    let op: f32 = if vis.halo_dimmed { 0.56 } else { 1.0 };
+    let r = 11.0 * s;
+    fill_circle(
+        pixmap,
+        cx,
+        cy,
+        r,
+        palette.accent.with_alpha((20.0 * op).round() as u8),
+    );
+    stroke_circle(
+        pixmap,
+        cx,
+        cy,
+        r,
+        2.55 * s,
+        shadow_ink.with_alpha((90.0 * op).round() as u8),
+    );
+    stroke_circle(
+        pixmap,
+        cx,
+        cy,
+        r,
+        1.45 * s,
+        palette.accent.with_alpha((170.0 * op).round() as u8),
+    );
+    stroke_circle(
+        pixmap,
+        cx,
+        cy,
+        (r - 0.85 * s).max(1.0),
+        0.7 * s,
+        light_rim.with_alpha((84.0 * op).round() as u8),
+    );
+    fill_circle(
+        pixmap,
+        cx,
+        cy,
+        3.05 * s,
+        shadow_ink.with_alpha((104.0 * op).round() as u8),
+    );
+    fill_circle(
+        pixmap,
+        cx,
+        cy,
+        2.15 * s,
+        palette
+            .accent
+            .mix(light_rim, 0.28)
+            .with_alpha((192.0 * op).round() as u8),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12690,6 +13036,43 @@ mod tests {
             layout.hit_test(x + w * 0.5, y + h * 0.5, &view, false, &upd),
             SettingsHit::SelectNav(SettingsNavTarget::TrackpadShortcuts)
         );
+        assert!(
+            layout.tp_locator_full_btn.0 + layout.tp_locator_full_btn.2
+                < layout.tp_locator_beacon_btn.0
+                && layout.tp_locator_beacon_btn.0 + layout.tp_locator_beacon_btn.2
+                    < layout.tp_locator_off_btn.0,
+            "cursor locator mode chips must not overlap"
+        );
+        assert_eq!(
+            layout.hit_test(
+                layout.tp_locator_full_btn.0 + layout.tp_locator_full_btn.2 * 0.5,
+                layout.tp_locator_full_btn.1 + layout.tp_locator_full_btn.3 * 0.5,
+                &view,
+                false,
+                &upd
+            ),
+            SettingsHit::TrackpadLocatorBeaconAndHalo
+        );
+        assert_eq!(
+            layout.hit_test(
+                layout.tp_locator_beacon_btn.0 + layout.tp_locator_beacon_btn.2 * 0.5,
+                layout.tp_locator_beacon_btn.1 + layout.tp_locator_beacon_btn.3 * 0.5,
+                &view,
+                false,
+                &upd
+            ),
+            SettingsHit::TrackpadLocatorBeaconOnly
+        );
+        assert_eq!(
+            layout.hit_test(
+                layout.tp_locator_off_btn.0 + layout.tp_locator_off_btn.2 * 0.5,
+                layout.tp_locator_off_btn.1 + layout.tp_locator_off_btn.3 * 0.5,
+                &view,
+                false,
+                &upd
+            ),
+            SettingsHit::TrackpadLocatorOff
+        );
 
         let mut spx = Pixmap::new((layout.width as u32) * 2, (layout.height as u32) * 2).unwrap();
         view.edge_cfg.swipe_up_hold_action = "quick_ring".into();
@@ -12882,5 +13265,93 @@ mod tests {
         assert_ne!(rad_h, rad_r);
         assert_ne!(rad_h, rad_t);
         assert_ne!(rad_r, rad_t);
+    }
+
+    #[test]
+    fn cursor_beacon_placement_and_shrinking_ring_visual_contract() {
+        let cfg = crate::config::AppConfig::default();
+        let palette = cfg.resolve_palette();
+
+        // Linux Wayland 边角夹紧：窗口 margin 不得为负，但局部圆心保持在真实边角光标处
+        let (wx_tl, wy_tl, lcx_tl, lcy_tl) =
+            cursor_beacon_window_placement(10.0, 8.0, 1696, 1200, true);
+        assert_eq!((wx_tl, wy_tl), (0, 0));
+        assert!((lcx_tl - 10.0).abs() < 0.01);
+        assert!((lcy_tl - 8.0).abs() < 0.01);
+
+        // macOS 多屏负坐标悬挑：允许负窗口坐标，圆心始终处于浮窗正中
+        let (wx_mac, wy_mac, lcx_mac, lcy_mac) =
+            cursor_beacon_window_placement(-240.0, 10.0, 1696, 1200, false);
+        assert_eq!(wx_mac, -240 - (CURSOR_BEACON_WIN_SIZE as i32 / 2));
+        assert_eq!(wy_mac, 10 - (CURSOR_BEACON_WIN_SIZE as i32 / 2));
+        assert!((lcx_mac - 68.0).abs() < 0.01);
+        assert!((lcy_mac - 68.0).abs() < 0.01);
+
+        let max_opaque_radius = |px: &Pixmap| -> f32 {
+            let cx = CURSOR_BEACON_WIN_SIZE as f32;
+            let cy = CURSOR_BEACON_WIN_SIZE as f32;
+            let mut max_r = 0.0f32;
+            for y in 0..px.height() {
+                for x in 0..px.width() {
+                    let idx = ((y * px.width() + x) * 4 + 3) as usize;
+                    if px.data()[idx] > 16 {
+                        let dx = (x as f32 + 0.5) - cx;
+                        let dy = (y as f32 + 0.5) - cy;
+                        max_r = max_r.max((dx * dx + dy * dy).sqrt() * 0.5);
+                    }
+                }
+            }
+            max_r
+        };
+
+        let mut px =
+            Pixmap::new(CURSOR_BEACON_WIN_SIZE * 2, CURSOR_BEACON_WIN_SIZE * 2).unwrap();
+
+        // 1) 隐藏态全透明
+        draw_cursor_beacon(&mut px, 2.0, &CursorBeaconVisual::default(), &palette);
+        assert!(px.data().chunks_exact(4).all(|p| p[3] == 0));
+
+        // 2) 向心聚拢帧：初期外圈大、中期向心坍缩、待机停泊小环紧凑克制
+        draw_cursor_beacon(
+            &mut px,
+            2.0,
+            &CursorBeaconVisual {
+                beacon_progress: Some(0.05),
+                show_halo: false,
+                ..CursorBeaconVisual::default()
+            },
+            &palette,
+        );
+        let r_start = max_opaque_radius(&px);
+
+        draw_cursor_beacon(
+            &mut px,
+            2.0,
+            &CursorBeaconVisual {
+                beacon_progress: Some(0.55),
+                show_halo: false,
+                ..CursorBeaconVisual::default()
+            },
+            &palette,
+        );
+        let r_mid = max_opaque_radius(&px);
+
+        draw_cursor_beacon(
+            &mut px,
+            2.0,
+            &CursorBeaconVisual {
+                beacon_progress: None,
+                show_halo: true,
+                halo_dimmed: false,
+                ..CursorBeaconVisual::default()
+            },
+            &palette,
+        );
+        let r_halo = max_opaque_radius(&px);
+
+        assert!(
+            r_start > 50.0 && r_start > r_mid && r_mid > r_halo && r_halo < 15.0,
+            "expected shrinking radius progression start({r_start:.1}) > mid({r_mid:.1}) > halo({r_halo:.1})"
+        );
     }
 }

@@ -144,6 +144,7 @@ static void gg_post_wakeup_event(void) {
 
 @interface GGPanel : NSPanel
 @property(nonatomic, assign) BOOL ggDesiredVisible;
+@property(nonatomic, assign) BOOL ggDesiredIgnoresMouse;
 @property(nonatomic, assign) NSInteger ggDesiredLevel;
 @property(nonatomic, assign) uint64_t ggWinId;
 @end
@@ -1687,12 +1688,13 @@ void *gg_macos_window_create_with_input(uint32_t role, uint64_t win_id, int32_t 
         [panel setOpaque:NO];
         [panel setBackgroundColor:[NSColor clearColor]];
         [panel setHasShadow:NO];
-        NSInteger winLevel = (role == 12 || role == 15)
+        NSInteger winLevel = (role == 12 || role == 15 || role == 16)
                                  ? (NSPopUpMenuWindowLevel + 2)
                                  : ((role == 1 || role == 5 || role == 8 || role == 9)
                                         ? (NSPopUpMenuWindowLevel + 1)
                                         : NSPopUpMenuWindowLevel);
         panel.ggDesiredVisible = YES;
+        panel.ggDesiredIgnoresMouse = ignores_mouse ? YES : NO;
         panel.ggDesiredLevel = winLevel;
         panel.ggWinId = win_id;
         [panel setLevel:winLevel];
@@ -1706,8 +1708,8 @@ void *gg_macos_window_create_with_input(uint32_t role, uint64_t win_id, int32_t 
         view.role = role;
         view.winId = win_id;
         // Attach direct-touch recognizer to all interactive GestureGear panels
-        // (excluding HomeBar grab pill role 12 and click-through HomeBarHud role 15).
-        if (!ignores_mouse && role != 12 && role != 15) {
+        // (excluding HomeBar grab pill role 12 and click-through HUDs role 15/16).
+        if (!ignores_mouse && role != 12 && role != 15 && role != 16) {
             GGDirectTouch *direct = [[GGDirectTouch alloc] initWithTarget:nil action:nil];
             direct.allowedTouchTypes = NSTouchTypeMaskDirect;
             [view addGestureRecognizer:direct];
@@ -1756,6 +1758,7 @@ void gg_macos_window_set_ignores_mouse(void *handle, bool ignores) {
     if (!handle) return;
     @autoreleasepool {
         GGPanel *panel = (__bridge GGPanel *)handle;
+        panel.ggDesiredIgnoresMouse = ignores ? YES : NO;
         [panel setAcceptsMouseMovedEvents:!ignores];
         [panel setIgnoresMouseEvents:ignores ? YES : NO];
     }
@@ -1782,7 +1785,8 @@ void gg_macos_window_set_visible(void *handle, bool visible) {
         if (visible) {
             [panel setCollectionBehavior:gg_overlay_collection_behavior()];
             [panel setLevel:panel.ggDesiredLevel];
-            [panel setIgnoresMouseEvents:NO];
+            [panel setAcceptsMouseMovedEvents:!panel.ggDesiredIgnoresMouse];
+            [panel setIgnoresMouseEvents:panel.ggDesiredIgnoresMouse];
             [panel orderFrontRegardless];
         } else {
             gg_cancel_panel_direct_touches(panel);

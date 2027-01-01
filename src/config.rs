@@ -432,6 +432,12 @@ pub struct TrackpadConfig {
     /// 是否在虚拟触控板顶栏显示语音输入胶囊按键（默认 true，可在偏好设置「触控与小白条」中关闭）
     #[serde(default = "default_true")]
     pub show_voice_button: bool,
+    /// 外部鼠标指针视觉定位模式：
+    /// - "beacon_and_halo"（默认）：唤起或闲置 1.5s 再触时播放向心聚拢特效 + 未滑动待机时显示微光停泊环
+    /// - "beacon_only"            ：仅播放向心聚拢特效，不常驻停泊环
+    /// - "off"                    ：关闭指针定位视觉反馈
+    #[serde(default = "default_trackpad_cursor_locator")]
+    pub cursor_locator: String,
     /// 关闭时保留已配置的按键和顺序。
     pub show_shortcut_bar: bool,
     /// 触控板标题栏上方的悬浮快捷键，留空时不占空间。
@@ -442,6 +448,54 @@ pub struct TrackpadConfig {
     pub scale: f32,
     /// 点击顶部 [-]/[+] 时的单步缩放变化量
     pub scale_step: f32,
+}
+
+fn default_trackpad_cursor_locator() -> String {
+    "beacon_and_halo".into()
+}
+
+/// 虚拟触控板外部指针视觉定位模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrackpadCursorLocatorMode {
+    /// 唤起或闲置重触时播放从大到小向心聚拢信标 + 未触摸待机时保留微光停泊小环（默认）
+    #[default]
+    BeaconAndHalo,
+    /// 仅播放唤起或闲置重触时的从大到小向心聚拢信标，待机时不常驻停泊小环
+    BeaconOnly,
+    /// 关闭指针定位视觉特效
+    Off,
+}
+
+impl TrackpadCursorLocatorMode {
+    pub fn from_config_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "beacon_only" | "beacon" | "converge" | "pulse" => Self::BeaconOnly,
+            "off" | "none" | "false" | "disabled" | "0" => Self::Off,
+            _ => Self::BeaconAndHalo,
+        }
+    }
+
+    pub const fn as_config_str(self) -> &'static str {
+        match self {
+            Self::BeaconAndHalo => "beacon_and_halo",
+            Self::BeaconOnly => "beacon_only",
+            Self::Off => "off",
+        }
+    }
+
+    pub const fn has_beacon(self) -> bool {
+        matches!(self, Self::BeaconAndHalo | Self::BeaconOnly)
+    }
+
+    pub const fn has_halo(self) -> bool {
+        matches!(self, Self::BeaconAndHalo)
+    }
+}
+
+impl TrackpadConfig {
+    pub fn locator_mode(&self) -> TrackpadCursorLocatorMode {
+        TrackpadCursorLocatorMode::from_config_str(&self.cursor_locator)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -836,6 +890,7 @@ impl Default for TrackpadConfig {
             scroll_speed: 1.0,
             natural_scroll: true,
             show_voice_button: true,
+            cursor_locator: default_trackpad_cursor_locator(),
             show_shortcut_bar: true,
             shortcuts: DEFAULT_TRACKPAD_SHORTCUTS
                 .into_iter()
@@ -2014,6 +2069,37 @@ mod tests {
         let dumped = toml::to_string_pretty(&disabled_cfg).expect("serialize config");
         let restored: AppConfig = toml::from_str(&dumped).expect("deserialize config");
         assert!(!restored.trackpad.show_voice_button);
+    }
+
+    #[test]
+    fn legacy_trackpad_config_without_cursor_locator_defaults_and_round_trips() {
+        let legacy_toml = r#"
+            ball_diameter = 54
+            [trackpad]
+            width = 376
+            height = 276
+            sensitivity = 2.0
+        "#;
+        let cfg: AppConfig =
+            toml::from_str(legacy_toml).expect("legacy trackpad config should deserialize");
+        assert_eq!(
+            cfg.trackpad.locator_mode(),
+            TrackpadCursorLocatorMode::BeaconAndHalo
+        );
+        assert!(cfg.trackpad.locator_mode().has_beacon());
+        assert!(cfg.trackpad.locator_mode().has_halo());
+
+        for mode in [
+            TrackpadCursorLocatorMode::BeaconAndHalo,
+            TrackpadCursorLocatorMode::BeaconOnly,
+            TrackpadCursorLocatorMode::Off,
+        ] {
+            let mut next_cfg = AppConfig::default();
+            next_cfg.trackpad.cursor_locator = mode.as_config_str().into();
+            let dumped = toml::to_string_pretty(&next_cfg).expect("serialize config");
+            let restored: AppConfig = toml::from_str(&dumped).expect("deserialize config");
+            assert_eq!(restored.trackpad.locator_mode(), mode);
+        }
     }
 
     #[test]
