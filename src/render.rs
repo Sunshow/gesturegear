@@ -3730,6 +3730,18 @@ fn draw_trackpad_voice_pill(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenshotHint {
+    Selecting,
+    Copied,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TrackpadShortcutFeedback {
+    pub pressed: Option<TrackpadHit>,
+    pub screenshot: Option<ScreenshotHint>,
+}
+
 /// 渲染悬浮极简虚拟触控板
 #[allow(clippy::too_many_arguments)]
 pub fn draw_trackpad(
@@ -3737,7 +3749,7 @@ pub fn draw_trackpad(
     out_scale: f32,
     zones: &TrackpadZones,
     shortcuts: &[ContextActionItemConfig],
-    pressed_shortcut: Option<TrackpadHit>,
+    feedback: TrackpadShortcutFeedback,
     left_held: bool,
     drag_locked: bool,
     right_flash: bool,
@@ -3874,7 +3886,7 @@ pub fn draw_trackpad(
             out_scale,
             zones,
             shortcuts,
-            pressed_shortcut,
+            feedback,
             palette,
             font,
         );
@@ -3883,6 +3895,7 @@ pub fn draw_trackpad(
     // 主触控凹槽区
     let (px, py, pw, ph) = scale_rect(zones.pad_rect, out_scale);
     let pad_r = (11.0 * ts.clamp(0.70, 1.30)) * out_scale;
+    let selecting = feedback.screenshot == Some(ScreenshotHint::Selecting);
     fill_rounded_rect(pixmap, px, py, pw, ph, pad_r, palette.surface_2);
     stroke_rounded_rect(
         pixmap,
@@ -3891,9 +3904,16 @@ pub fn draw_trackpad(
         pw,
         ph,
         pad_r,
-        0.95 * out_scale,
-        palette.key_border,
+        if selecting { 1.5 } else { 0.95 } * out_scale,
+        if selecting {
+            palette.accent
+        } else {
+            palette.key_border
+        },
     );
+    if let Some(hint) = feedback.screenshot {
+        draw_screenshot_hint(pixmap, (px, py, pw, ph), ts, out_scale, hint, palette, font);
+    }
 
     // 实时手指触点光晕反馈
     if let Some((tx, ty)) = touch_indicator {
@@ -3967,12 +3987,79 @@ pub fn draw_trackpad(
     draw_corner_resize_arc(pixmap, w, h, out_scale, resizing, palette);
 }
 
+// 只绘制在原有主触控区内，不拦截滑动和拖选。
+fn draw_screenshot_hint(
+    pixmap: &mut Pixmap,
+    (x, y, w, h): (f32, f32, f32, f32),
+    scale: f32,
+    out_scale: f32,
+    hint: ScreenshotHint,
+    palette: &ResolvedPalette,
+    font: &FontRenderer,
+) {
+    let unit = (scale.clamp(0.8, 1.35) * out_scale).min(h / 55.0);
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let copied = hint == ScreenshotHint::Copied;
+    let (title, detail) = if copied {
+        ("已复制到剪贴板", "按 ⌘V 粘贴")
+    } else {
+        ("按住左键拖动框选", "松开复制到剪贴板 · Esc 取消")
+    };
+    let show_icon = h >= 86.0 * unit;
+    if show_icon {
+        let iy = cy - 25.0 * unit;
+        let color = if copied {
+            palette.success
+        } else {
+            palette.accent
+        };
+        let mut line = |x1, y1, x2, y2| {
+            draw_line(
+                pixmap,
+                cx + x1 * unit,
+                iy + y1 * unit,
+                cx + x2 * unit,
+                iy + y2 * unit,
+                2.0 * unit,
+                color,
+            );
+        };
+        if copied {
+            line(-9.0, 0.0, -3.0, 6.0);
+            line(-3.0, 6.0, 9.0, -6.0);
+        } else {
+            for (a, b) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                line(5.0 * a, 11.0 * b, 11.0 * a, 11.0 * b);
+                line(11.0 * a, 11.0 * b, 11.0 * a, 5.0 * b);
+            }
+            line(-4.0, 0.0, 4.0, 0.0);
+            line(0.0, -4.0, 0.0, 4.0);
+        }
+    }
+    let title_y = cy + if show_icon { 6.0 } else { -11.0 } * unit;
+    for (text, y, size, color) in [
+        (title, title_y, 16.0, palette.fg),
+        (detail, title_y + 22.0 * unit, 13.0, palette.fg_secondary),
+    ] {
+        font.draw_text_fitted(
+            &mut pixmap.as_mut(),
+            text,
+            cx,
+            y,
+            size * unit,
+            w - 14.0 * unit,
+            color,
+        );
+    }
+}
+
 fn draw_trackpad_shortcut_bar(
     pixmap: &mut Pixmap,
     out_scale: f32,
     zones: &TrackpadZones,
     shortcuts: &[ContextActionItemConfig],
-    pressed_shortcut: Option<TrackpadHit>,
+    feedback: TrackpadShortcutFeedback,
     palette: &ResolvedPalette,
     font: &FontRenderer,
 ) {
@@ -3995,11 +4082,14 @@ fn draw_trackpad_shortcut_bar(
     for (hit, rect) in zones.shortcut_buttons() {
         let (x, y, w, h) = scale_rect(rect, out_scale);
         let page_label;
+        let mut pressed = feedback.pressed == Some(hit);
         let (label, style) = match hit {
             TrackpadHit::Shortcut(idx) => {
                 let Some(item) = shortcuts.get(idx) else {
                     continue;
                 };
+                pressed |= feedback.screenshot == Some(ScreenshotHint::Selecting)
+                    && item.action.trim() == "screenshot";
                 (item.label.as_str(), AgentCardStyle::parse(&item.style))
             }
             TrackpadHit::NextShortcutPage => {
@@ -4008,7 +4098,6 @@ fn draw_trackpad_shortcut_bar(
             }
             _ => continue,
         };
-        let pressed = pressed_shortcut == Some(hit);
         let (bg, border, fg, _) = resolve_agent_card_colors(style, pressed, false, palette);
         if pressed || style != AgentCardStyle::Normal {
             prev_plain_right = None;
@@ -6047,7 +6136,7 @@ pub fn settings_library_for_nav(nav: SettingsNavTarget) -> Vec<ActionCandidate> 
                 label,
                 action,
                 desc: match action {
-                    "screenshot" if cfg!(target_os = "macos") => "区域截图 · ⇧⌘4",
+                    "screenshot" if cfg!(target_os = "macos") => "选区复制到剪贴板 · ⌃⇧⌘4",
                     "screenshot" => "系统截图键 · Print",
                     _ => action,
                 },
@@ -11294,6 +11383,64 @@ mod tests {
     }
 
     #[test]
+    fn trackpad_screenshot_highlights_the_action_and_leaves_gestures_available() {
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.trackpad.shortcuts.swap(1, 3);
+        cfg.trackpad.shortcuts[1].label = "框选".into();
+        let font = FontRenderer::load_system_cjk();
+        for (scale, preset) in [(TRACKPAD_MIN_SCALE, "daylight"), (1.0, "obsidian")] {
+            cfg.theme.preset = preset.into();
+            let palette = cfg.resolve_palette();
+            let zones = TrackpadZones::compute(&cfg.trackpad, scale);
+            let draw = |screenshot| {
+                let mut image = Pixmap::new(zones.width as u32, zones.height as u32).unwrap();
+                draw_trackpad(
+                    &mut image,
+                    1.0,
+                    &zones,
+                    &cfg.trackpad.shortcuts,
+                    TrackpadShortcutFeedback {
+                        pressed: None,
+                        screenshot,
+                    },
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                    false,
+                    false,
+                    false,
+                    &palette,
+                    &font,
+                );
+                image
+            };
+            let idle = draw(None);
+            let selecting = draw(Some(ScreenshotHint::Selecting));
+            let copied = draw(Some(ScreenshotHint::Copied));
+            let (x, y, w, h) = zones.shortcut_buttons().nth(1).unwrap().1;
+            let key_pixel = |p: &Pixmap| {
+                p.pixel((x + w * 0.23) as u32, (y + h * 0.5) as u32)
+                    .unwrap()
+            };
+            assert_ne!(key_pixel(&idle), key_pixel(&selecting));
+            assert_eq!(key_pixel(&idle), key_pixel(&copied));
+            let (x, y, w, h) = zones.pad_rect;
+            let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+            assert_eq!(zones.hit_test(cx, cy), TrackpadHit::MainPad);
+            let middle = |p: &Pixmap| {
+                p.clone_rect(
+                    tiny_skia::IntRect::from_xywh(cx as i32 - 40, cy as i32 - 20, 80, 40).unwrap(),
+                )
+                .unwrap()
+            };
+            assert!(middle(&idle).data() != middle(&selecting).data());
+            assert!(middle(&idle).data() != middle(&copied).data());
+        }
+    }
+
+    #[test]
     fn trackpad_voice_pill_hits_scales_and_hides_when_disabled_in_config() {
         let mut cfg = TrackpadConfig::default();
         assert!(cfg.show_voice_button);
@@ -11343,7 +11490,7 @@ mod tests {
                     2.0,
                     zones,
                     &cfg.shortcuts,
-                    None,
+                    TrackpadShortcutFeedback::default(),
                     false,
                     false,
                     false,

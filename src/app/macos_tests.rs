@@ -598,11 +598,12 @@ fn trackpad_shortcuts_send_one_chord_on_release_and_cancel_outside() {
     // CoreGraphics 键码和修饰键掩码。鼠标与直接触摸共用同一条动作路径。
     const CMD: u64 = 0x0010_0000;
     const SHIFT: u64 = 0x0002_0000;
+    const CTRL: u64 = 0x0004_0000;
     let expected = [
         (0x35, 0),
         (0x08, CMD),
         (0x09, CMD),
-        (0x15, SHIFT | CMD),
+        (0x15, CTRL | SHIFT | CMD),
         (0x24, 0),
     ];
     assert_eq!(events.len(), expected.len());
@@ -621,7 +622,9 @@ fn trackpad_shortcuts_send_one_chord_on_release_and_cancel_outside() {
         ev.kind = GG_EV_MOUSE_UP;
         send(&mut app, ev);
         let keys = std::mem::take(&mut app.input_engine.key_events);
-        let mut ordinary = keys.iter().filter(|(k, _, _)| !matches!(k, 0x37 | 0x38));
+        let mut ordinary = keys
+            .iter()
+            .filter(|(k, _, _)| !matches!(k, 0x37 | 0x38 | 0x3B));
         let down = ordinary.next().unwrap();
         let up = ordinary.next().unwrap();
         assert_eq!((down.0, down.1, down.2 & 0xffff_0000), (key, true, mods));
@@ -633,6 +636,61 @@ fn trackpad_shortcuts_send_one_chord_on_release_and_cancel_outside() {
     assert!(!app.input_engine.left_pressed && !app.input_engine.drag_locked);
     assert!(app.trackpad_state.as_ref().unwrap().touches.is_empty());
     assert!(app.keyboard_state.is_none());
+}
+
+#[test]
+fn trackpad_screenshot_stays_selected_on_release_and_esc_cancels() {
+    use crate::render::ScreenshotHint;
+
+    let mut app = shortcut_fixture();
+    app.config.trackpad.shortcuts.swap(0, 3);
+    app.config.trackpad.shortcuts[0].label = "框选".into();
+    let tp = app.trackpad_state.as_ref().unwrap();
+    let buttons: Vec<_> = tp
+        .zones
+        .shortcut_buttons()
+        .map(|(_, rect)| finger_on(&tp.window, rect))
+        .collect();
+    let (shot, esc) = (buttons[0], buttons[3]);
+    send(&mut app, shot);
+    assert!(app.trackpad_state.as_ref().unwrap().screenshot.is_none());
+    send(
+        &mut app,
+        GgMacRawEvent {
+            kind: GG_EV_MOUSE_UP,
+            global_x: esc.global_x,
+            ..shot
+        },
+    );
+    assert!(app.trackpad_state.as_ref().unwrap().screenshot.is_none());
+    assert!(app.input_engine.key_events.is_empty());
+
+    tap_control(&mut app, shot);
+    let tp = app.trackpad_state.as_ref().unwrap();
+    assert!(tp.touches.is_empty() && tp.window.needs_redraw);
+    assert_eq!(tp.screenshot.unwrap().hint, ScreenshotHint::Selecting);
+    assert!((1..=150).contains(&app.next_timeout_ms()));
+    app.input_engine.key_events.clear();
+    tap_control(&mut app, shot);
+    assert!(app.input_engine.key_events.is_empty());
+    assert!(app.trackpad_state.as_ref().unwrap().screenshot.is_some());
+    tap_control(&mut app, esc);
+    assert!(app.trackpad_state.as_ref().unwrap().screenshot.is_none());
+    assert_eq!(
+        app.input_engine.key_events,
+        [(0x35, true, 0), (0x35, false, 0)]
+    );
+
+    // A deliberately configured file-saving chord keeps its original behavior.
+    app.config.trackpad.shortcuts[0].action = "key:SHIFT+CMD+4".into();
+    app.input_engine.key_events.clear();
+    tap_control(&mut app, shot);
+    assert!(app.trackpad_state.as_ref().unwrap().screenshot.is_none());
+    assert!(app
+        .input_engine
+        .key_events
+        .iter()
+        .any(|&(key, down, mods)| key == 0x15 && down && mods & 0xffff_0000 == 0x0012_0000));
 }
 
 #[test]
