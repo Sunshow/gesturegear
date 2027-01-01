@@ -358,16 +358,19 @@ make run-app    # [macOS] 构建并通过 open 启动 GestureGear.app
 
 ### 3. 配置开机自启
 
-- **Linux · Hyprland 0.57+（Lua 配置 `~/.config/hypr/autostart.lua`）**：
-  ```lua
-  hl.exec_cmd("/home/sunshow/.local/bin/gesturegear")
-  ```
-- **Linux · 传统配置（`~/.config/hypr/hyprland.conf`）**：
-  ```ini
-  exec-once = ~/.local/bin/gesturegear
-  ```
-- **macOS**：
-  执行 `make install-app` 后，打开 **「系统设置 -> 通用 -> 登录项与扩展」**，在「登录时打开」中添加 `/Applications/GestureGear.app`。
+- **内置一键开启（推荐）**：
+  - 打开 **「偏好设置 → 🎨 外观与浮球 → 开机自动启动」** 点击 **`开启`**（macOS 亦可直接点击右上角菜单栏托盘菜单中的 **「开机自动启动」**）：
+    - **macOS**：优先通过原生 `SMAppService` 注册至「系统设置 → 通用 → 登录项与扩展」（并自动兼容 `~/Library/LaunchAgents` 回退）；
+    - **Linux**：自动写入 `$XDG_CONFIG_HOME/autostart/gesturegear.desktop`（默认 `~/.config/autostart/gesturegear.desktop`）。
+- **Linux · Hyprland 手动自启配置（未启用 XDG Autostart 时可选）**：
+  - Hyprland 0.57+（Lua 配置 `~/.config/hypr/autostart.lua`）：
+    ```lua
+    hl.exec_cmd("/home/sunshow/.local/bin/gesturegear")
+    ```
+  - 传统配置（`~/.config/hypr/hyprland.conf`）：
+    ```ini
+    exec-once = ~/.local/bin/gesturegear
+    ```
 
 命令行参数：
 

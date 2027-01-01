@@ -1,6 +1,7 @@
 mod action;
 mod agent_pad;
 mod app;
+mod autostart;
 mod config;
 mod config_ui;
 mod context;

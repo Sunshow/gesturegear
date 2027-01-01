@@ -14,6 +14,7 @@ void gg_rust_push_macos_event(GgMacRawEvent ev) {
 }
 
 void gg_rust_request_stop(void) {}
+bool gg_rust_is_autostart_enabled(void) { return false; }
 
 static void clear_recorded_events(void) {
     g_recorded_count = 0;
