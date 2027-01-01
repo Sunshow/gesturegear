@@ -5623,7 +5623,7 @@ impl Default for SettingsCenterViewState {
             panel_alpha: 0.91,
             ball_diameter: 54,
             global_radial_items: crate::config::RadialConfig::default().items,
-            radial_text_direction: RadialTextDirection::Horizontal,
+            radial_text_direction: RadialTextDirection::Radial,
             last_finder_scene_idx: 0,
             t9_default_en: false,
             t9_flick_num: true,

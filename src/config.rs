@@ -448,8 +448,8 @@ pub struct RadialConfig {
     /// 轮盘内死区半径（逻辑像素，手指在此范围内松手则保持菜单展开等待点选）
     pub inner_radius: f32,
     /// 圆环扇区文字排布方向（同时作用于智能情境圆环与全局/布局快捷圆环）：
-    /// - "horizontal"（默认）：水平正向排布
-    /// - "radial"           ：沿扇区中心半径辐射排布（左半圈自动翻转 180° 防倒置）
+    /// - "radial"（默认）   ：沿扇区中心半径辐射排布（左半圈自动翻转 180° 防倒置）
+    /// - "horizontal"       ：水平正向排布
     /// - "tangent"          ：顺圆周切线弧向倾斜排布（下半圈自动翻转 180° 防倒置）
     #[serde(default = "default_radial_text_direction")]
     pub text_direction: String,
@@ -464,16 +464,16 @@ pub struct RadialConfig {
 }
 
 fn default_radial_text_direction() -> String {
-    "horizontal".into()
+    "radial".into()
 }
 
 /// 圆环外圈扇区文字与图标的三档朝向
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RadialTextDirection {
-    /// 水平正向（现有默认）
-    #[default]
+    /// 水平正向
     Horizontal,
-    /// 沿扇区半径向外/向内辐射
+    /// 沿扇区半径向外/向内辐射（默认）
+    #[default]
     Radial,
     /// 顺圆弧切线倾斜
     Tangent,
@@ -482,9 +482,9 @@ pub enum RadialTextDirection {
 impl RadialTextDirection {
     pub fn from_config_str(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "radial" | "spoke" | "sector" | "ray" => Self::Radial,
+            "horizontal" | "horiz" | "flat" | "level" => Self::Horizontal,
             "tangent" | "tangential" | "arc" | "curve" => Self::Tangent,
-            _ => Self::Horizontal,
+            _ => Self::Radial,
         }
     }
 
@@ -1351,12 +1351,13 @@ impl AppConfig {
         base.join("gesturegear").join("config.toml")
     }
 
-    pub fn load_or_create(custom: Option<&str>) -> Self {
-        const CONFIG_HEADER: &str = "# GestureGear 配置文件\n\
-            # modes 可选: \"ball\", \"mouse\", \"nine_grid\", \"keyboard\", \"agent\"\n\
-            # 单击模式 ball_tap_mode 可选: \"ring\"(默认:展开快捷圆环,双击开关面板), \"last\"(单击开关上次面板), \"cycle\"(循环切换面板)\n\
-            # 动作支持: submit:<文本>(注入并回车), draft:<文本>(仅注入不回车), voice(语音输入), seq:<动作1>;<动作2>, layouts(二级布局菜单), layout:<mouse|nine_grid|keyboard|agent|agent+nine_grid|agent+keyboard|all>, mission_control(系统调度中心多窗口), settings(统一设置), copy, paste, cut, select_all, right_click, middle_click, undo, redo, save, find, new_tab, close_tab, close_window, key:CTRL+C, exec:命令\n\n";
+    const CONFIG_HEADER: &'static str = "# GestureGear 配置文件\n\
+        # modes 可选: \"ball\", \"mouse\", \"nine_grid\", \"keyboard\", \"agent\"\n\
+        # 单击模式 ball_tap_mode 可选: \"ring\"(默认:展开快捷圆环,双击开关面板), \"last\"(单击开关上次面板), \"cycle\"(循环切换面板)\n\
+        # 扇区文字 radial.text_direction 可选: \"radial\"(默认:辐射), \"horizontal\"(水平), \"tangent\"(弧向)\n\
+        # 动作支持: submit:<文本>(注入并回车), draft:<文本>(仅注入不回车), voice(语音输入), seq:<动作1>;<动作2>, layouts(二级布局菜单), layout:<mouse|nine_grid|keyboard|agent|agent+nine_grid|agent+keyboard|all>, mission_control(系统调度中心多窗口), settings(统一设置), copy, paste, cut, select_all, right_click, middle_click, undo, redo, save, find, new_tab, close_tab, close_window, key:CTRL+C, exec:命令\n\n";
 
+    pub fn load_or_create(custom: Option<&str>) -> Self {
         let path = Self::config_path(custom);
         if path.exists() {
             match fs::read_to_string(&path) {
@@ -1384,6 +1385,13 @@ impl AppConfig {
                             && cfg.ball_tap_mode.eq_ignore_ascii_case("last")
                         {
                             cfg.ball_tap_mode = "ring".into();
+                            migrated = true;
+                        }
+                        // 旧版默认 radial.text_direction = "horizontal" 平滑升级一次为 "radial"（辐射排布；用户可在设置中心随时切回 "horizontal" 或 "tangent"）
+                        if !raw.contains("radial.text_direction 可选: \"radial\"(默认")
+                            && cfg.radial.text_direction.eq_ignore_ascii_case("horizontal")
+                        {
+                            cfg.radial.text_direction = "radial".into();
                             migrated = true;
                         }
                         // 旧版本配置（尚无 voice_key 字段）：自动在确认卡片下方插入醒目的语音按住说话卡片
@@ -1522,7 +1530,8 @@ impl AppConfig {
                         }
                         if migrated {
                             if let Ok(serialized) = toml::to_string_pretty(&cfg) {
-                                let _ = fs::write(&path, format!("{}{}", CONFIG_HEADER, serialized));
+                                let _ =
+                                    fs::write(&path, format!("{}{}", Self::CONFIG_HEADER, serialized));
                             }
                         }
                         return cfg;
@@ -1549,7 +1558,7 @@ impl AppConfig {
                 let _ = fs::create_dir_all(parent);
             }
             if let Ok(serialized) = toml::to_string_pretty(&cfg) {
-                let _ = fs::write(&path, format!("{}{}", CONFIG_HEADER, serialized));
+                let _ = fs::write(&path, format!("{}{}", Self::CONFIG_HEADER, serialized));
             }
             return cfg;
         }
@@ -1557,16 +1566,12 @@ impl AppConfig {
     }
 
     pub fn save_to_path(&self, path: &std::path::Path) -> std::io::Result<()> {
-        const CONFIG_HEADER: &str = "# GestureGear 配置文件\n\
-            # modes 可选: \"ball\", \"mouse\", \"keyboard\", \"agent\"\n\
-            # 单击模式 ball_tap_mode 可选: \"ring\"(默认:展开快捷圆环,双击开关面板), \"last\"(单击开关上次面板), \"cycle\"(循环切换面板)\n\
-            # 动作支持: submit:<文本>(注入并回车), draft:<文本>(仅注入不回车), voice(语音输入), seq:<动作1>;<动作2>, layouts(二级布局菜单), layout:<mouse|keyboard|agent|agent+keyboard|all>, mission_control(系统调度中心多窗口), settings(统一设置), copy, paste, cut, select_all, right_click, middle_click, undo, redo, save, find, new_tab, close_tab, close_window, key:CTRL+C, exec:命令\n\n";
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         let serialized = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        fs::write(path, format!("{}{}", CONFIG_HEADER, serialized))
+        fs::write(path, format!("{}{}", Self::CONFIG_HEADER, serialized))
     }
 
     pub fn resolve_palette(&self) -> ResolvedPalette {
@@ -1820,7 +1825,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_radial_config_without_text_direction_defaults_to_horizontal() {
+    fn default_and_legacy_radial_config_without_text_direction_default_to_radial() {
+        assert_eq!(RadialTextDirection::default(), RadialTextDirection::Radial);
+        let default_cfg = AppConfig::default();
+        assert_eq!(default_cfg.radial.text_direction, "radial");
+        assert_eq!(
+            default_cfg.radial.normalized_text_direction(),
+            RadialTextDirection::Radial
+        );
+
         let legacy_toml = r#"
             ball_diameter = 54
             [radial]
@@ -1832,9 +1845,27 @@ mod tests {
         "#;
         let cfg: AppConfig =
             toml::from_str(legacy_toml).expect("legacy radial config should deserialize");
-        assert_eq!(cfg.radial.text_direction, "horizontal");
+        assert_eq!(cfg.radial.text_direction, "radial");
         assert_eq!(
             cfg.radial.normalized_text_direction(),
+            RadialTextDirection::Radial
+        );
+
+        let explicit_horizontal_toml = r#"
+            ball_diameter = 54
+            [radial]
+            outer_radius = 140.0
+            inner_radius = 36.0
+            text_direction = "horizontal"
+            [[radial.items]]
+            label = "复制"
+            action = "copy"
+        "#;
+        let explicit_cfg: AppConfig = toml::from_str(explicit_horizontal_toml)
+            .expect("explicit horizontal radial config should deserialize");
+        assert_eq!(explicit_cfg.radial.text_direction, "horizontal");
+        assert_eq!(
+            explicit_cfg.radial.normalized_text_direction(),
             RadialTextDirection::Horizontal
         );
     }
@@ -1843,11 +1874,13 @@ mod tests {
     fn radial_text_direction_round_trips_and_normalizes_aliases() {
         for (raw, expected, canonical) in [
             ("horizontal", RadialTextDirection::Horizontal, "horizontal"),
+            ("HORIZ", RadialTextDirection::Horizontal, "horizontal"),
             ("radial", RadialTextDirection::Radial, "radial"),
             ("SPOKE", RadialTextDirection::Radial, "radial"),
             ("tangent", RadialTextDirection::Tangent, "tangent"),
             ("Arc", RadialTextDirection::Tangent, "tangent"),
-            ("unknown_value", RadialTextDirection::Horizontal, "horizontal"),
+            ("", RadialTextDirection::Radial, "radial"),
+            ("unknown_value", RadialTextDirection::Radial, "radial"),
         ] {
             let parsed = RadialTextDirection::from_config_str(raw);
             assert_eq!(parsed, expected);
@@ -1883,5 +1916,74 @@ mod tests {
         let dumped = toml::to_string_pretty(&disabled_cfg).expect("serialize config");
         let restored: AppConfig = toml::from_str(&dumped).expect("deserialize config");
         assert!(!restored.trackpad.show_voice_button);
+    }
+
+    #[test]
+    fn load_or_create_migrates_old_horizontal_default_once_and_preserves_explicit_choice() {
+        let dir = env::temp_dir().join(format!(
+            "gesturegear_test_radial_dir_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        let old_horiz_path = dir.join("old_horizontal.toml");
+        let old_tangent_path = dir.join("old_tangent.toml");
+
+        let old_header = "# GestureGear 配置文件\n\
+            # modes 可选: \"ball\", \"mouse\", \"nine_grid\", \"keyboard\", \"agent\"\n\
+            # 单击模式 ball_tap_mode 可选: \"ring\"(默认:展开快捷圆环,双击开关面板), \"last\"(单击开关上次面板), \"cycle\"(循环切换面板)\n\n";
+
+        let mut old_horiz_cfg = AppConfig::default();
+        old_horiz_cfg.radial.text_direction = "horizontal".into();
+        fs::write(
+            &old_horiz_path,
+            format!(
+                "{}{}",
+                old_header,
+                toml::to_string_pretty(&old_horiz_cfg).expect("serialize old horiz")
+            ),
+        )
+        .expect("write old horiz config");
+
+        let migrated = AppConfig::load_or_create(old_horiz_path.to_str());
+        assert_eq!(
+            migrated.radial.normalized_text_direction(),
+            RadialTextDirection::Radial
+        );
+
+        // 用户在设置中心显式切回「水平」并保存后，再次加载必须完整保留「水平」
+        let mut user_horiz = migrated;
+        user_horiz.radial.text_direction = "horizontal".into();
+        user_horiz
+            .save_to_path(&old_horiz_path)
+            .expect("save explicit horizontal choice");
+        let reloaded = AppConfig::load_or_create(old_horiz_path.to_str());
+        assert_eq!(
+            reloaded.radial.normalized_text_direction(),
+            RadialTextDirection::Horizontal
+        );
+
+        // 旧配置中用户已主动选择「弧向」时，迁移过程必须原样保留
+        let mut old_tangent_cfg = AppConfig::default();
+        old_tangent_cfg.radial.text_direction = "tangent".into();
+        fs::write(
+            &old_tangent_path,
+            format!(
+                "{}{}",
+                old_header,
+                toml::to_string_pretty(&old_tangent_cfg).expect("serialize old tangent")
+            ),
+        )
+        .expect("write old tangent config");
+        let preserved_tangent = AppConfig::load_or_create(old_tangent_path.to_str());
+        assert_eq!(
+            preserved_tangent.radial.normalized_text_direction(),
+            RadialTextDirection::Tangent
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
