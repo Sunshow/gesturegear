@@ -31,22 +31,22 @@ cd gesturegear
 make test
 ```
 
-`make test` 会运行 `cargo test`。在 Mac 上还会编译并运行 AppKit 多点触控回归测试。以下路径假定使用默认的 Cargo 输出目录。
+`make test` 会运行 `cargo test`。在 macOS 上还会编译并运行 AppKit 多点触控回归测试。以下路径假定使用默认的 Cargo 输出目录。
 
 | 目的 | 命令 | 产物或行为 |
 | --- | --- | --- |
 | 编译命令行程序 | `make build` | `target/release/gesturegear` |
 | 在终端运行 | `make run` | 构建并启动 Release 二进制 |
 | 安装命令行程序 | `make install` | `~/.local/bin/gesturegear` |
-| 构建 Mac 应用 | `make app` | `target/release/GestureGear.app` |
-| 试运行 Mac 应用 | `make run-app` | 构建后用 `open` 启动 |
-| 安装 Mac 应用 | `make install-app` | 替换 `/Applications/GestureGear.app` |
+| 构建 macOS 应用 | `make app` | `target/release/GestureGear.app` |
+| 试运行 macOS 应用 | `make run-app` | 构建后用 `open` 启动 |
+| 安装 macOS 应用 | `make install-app` | 替换 `/Applications/GestureGear.app` |
 
-试运行前请先退出已有实例。Mac 首次启动需要[授予辅助功能权限](faq.md#accessibility)。命令行参数和自定义配置路径见[配置参考](configuration.md#cli)。
+试运行前请先退出已有实例。在 macOS 上首次启动需要[授予辅助功能权限](faq.md#accessibility)。命令行参数和自定义配置路径见[配置参考](configuration.md#cli)。
 
 <a id="signing"></a>
 
-## Mac 签名和打包
+## macOS 签名和打包
 
 `make app` 会组装应用并校验签名。可通过 `CODESIGN_IDENTITY` 指定证书。如未指定，脚本会在钥匙串中查找 Developer ID Application 证书，找不到时使用临时签名。只做本地测试时可显式运行 `make app CODESIGN_IDENTITY=-`。
 

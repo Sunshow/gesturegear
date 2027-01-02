@@ -2,9 +2,9 @@
 
 <a id="why"></a>
 
-**一颗悬浮球，随时调出触控板和键盘。**
+**GestureGear 是一款悬浮球，专为直接运行 macOS 或 Linux 的平板设计。**
 
-在 Mac 的外接触控屏或 Linux 平板上，用手指就能移动指针、框选文字、输入中英文。点按面板时，输入焦点留在原来的应用里。
+不用接鼠标和键盘。调出虚拟触控板和屏幕键盘，就能用手指在终端里框选文字、在浏览器里点右键、在编辑器里输入中英文。操作面板时，输入焦点留在原来的应用里。
 
 **[下载最新版](https://github.com/Sunshow/gesturegear/releases/latest)** · [选择安装包](#install) · [第一次使用](#start) · [使用手册](docs/gestures.md)
 
@@ -16,18 +16,18 @@
 
 ## 下载与安装
 
-在[发布页](https://github.com/Sunshow/gesturegear/releases/latest)的 **Assets** 里，按设备选择安装包。
+平板装好系统、触屏能正常使用后，在[发布页](https://github.com/Sunshow/gesturegear/releases/latest)的 **Assets** 中按下表的文件名后缀选包。[怎么查看架构？](docs/faq.md#tablet)
 
-| 设备 | 文件名后缀 |
-| --- | --- |
-| Mac（Apple 芯片，M 系列） | `darwin_arm64.dmg` |
-| Mac（Intel） | `darwin_x64.dmg` |
-| Linux（Intel / AMD 64 位） | `linux_x64.tar.gz` |
-| Linux（ARM 64 位） | `linux_arm64.tar.gz` |
+| 平板上的系统 | ARM64（如骁龙） | x86_64（Intel / AMD） |
+| --- | --- | --- |
+| macOS | `darwin_arm64.dmg` | `darwin_x64.dmg` |
+| Linux | `linux_arm64.tar.gz` | `linux_x64.tar.gz` |
 
-**macOS 12 及以上**　可在苹果菜单的「关于本机」中查看芯片型号。打开 DMG，把 GestureGear 拖到「应用程序」后启动。首次使用时，按提示在「辅助功能」中允许 GestureGear 控制键盘和鼠标。[找不到授权入口？](docs/faq.md#accessibility)
+以一加平板 2 Pro 为例，通过 [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 装好 macOS 后，选 **`darwin_arm64.dmg`**。同一台平板切换到 ARM64 Linux 时，选 **`linux_arm64.tar.gz`**。
 
-**Linux（Wayland）**　解压后，在解压目录打开终端，运行 `./gesturegear`。推荐使用 Hyprland。使用 Sway 等其他桌面环境时，请先[检查兼容性](docs/faq.md#wayland)。[设置开机自启](docs/faq.md#autostart)
+**macOS 12 及以上**　打开 DMG，把 GestureGear 拖到「应用程序」后启动。首次使用时，按提示在「辅助功能」中允许 GestureGear 控制键盘和鼠标。[找不到授权入口？](docs/faq.md#accessibility)
+
+**Linux（Wayland）**　在文件管理器中解压，运行里面的 `gesturegear`，也可以在解压目录打开终端执行 `./gesturegear`。推荐使用 Hyprland。使用 Sway 等其他桌面环境时，请先[检查兼容性](docs/faq.md#wayland)。[设置开机自启](docs/faq.md#autostart)
 
 <a id="start"></a>
 
@@ -53,7 +53,7 @@
 | [设置常用指令](docs/gestures.md#agent) | 切到「Agent」，点「编辑」，再选一张卡片，填入常用短语或快捷键。 |
 | [调整面板大小](docs/gestures.md#panels) | 拖动右下角的圆弧，双击圆弧恢复原始大小。 |
 
-**在 Mac 上**，选中文件或文字后，浮球会变换图标。单击就能看到预览、复制等相关操作。还可以从屏幕底部小白条上滑，打开调度中心。[了解 Mac 专属手势](docs/gestures.md#macos)
+**在 macOS 上**，选中文件或文字后，浮球会变换图标。单击就能看到预览、复制等相关操作。还可以从屏幕底部小白条上滑，打开调度中心。[了解 macOS 专属手势](docs/gestures.md#macos)
 
 <a id="config"></a>
 <a id="faq"></a>

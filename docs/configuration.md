@@ -1,15 +1,15 @@
 # 配置与动作参考
 
-[回到首页](../README.md) · [文件位置](#files) · [快捷栏](#shortcuts) · [轮盘与布局](#layouts) · [Mac 情境](#context) · [Agent](#agent) · [动作表](#actions) · [命令行](#cli)
+[回到首页](../README.md) · [文件位置](#files) · [快捷栏](#shortcuts) · [轮盘与布局](#layouts) · [macOS 情境](#context) · [Agent](#agent) · [动作表](#actions) · [命令行](#cli)
 
 先试试面板上的齿轮。也可以从菜单栏或系统托盘打开「偏好设置」。界面上的改动会自动保存。
 
 | 想调整的内容 | 打开哪一页 |
 | --- | --- |
 | 主题、透明度、尺寸、面板组合、自启、单击方式 | 外观与浮球 |
-| 长按轮盘、Mac 情境触发方式、按应用定制 | 圆环与情境 |
+| 长按轮盘、macOS 情境触发方式、按应用定制 | 圆环与情境 |
 | 输入面板、九宫格语言、语音快捷键、卡片 | 输入与 Agent |
-| 指针速度、滚动方向、触控板快捷栏、Mac 底部手势 | 触控与小白条 |
+| 指针速度、滚动方向、触控板快捷栏、macOS 底部手势 | 触控与小白条 |
 | 查看版本、检查或安装更新 | 更新与关于 |
 
 <a id="files"></a>
@@ -44,7 +44,7 @@
 | `restore_last_mode` | `true` | 启动时恢复上次退出前仍打开的面板。 |
 | `auto_check_updates` | `true` | 自动检查新版本。 |
 
-在 `[theme]` 下，`preset` 默认为 `"auto"`，可跟随 Mac 系统明暗或读取 Linux Waybar 配色。固定主题有 `"obsidian"`、`"daylight"`、`"titanium"`、`"ember"`。自定义颜色时用 `"custom"`。
+在 `[theme]` 下，`preset` 默认为 `"auto"`，可跟随 macOS 深浅色外观或读取 Linux Waybar 配色。固定主题有 `"obsidian"`、`"daylight"`、`"titanium"`、`"ember"`。自定义颜色时用 `"custom"`。
 
 ```toml
 [theme]
@@ -112,7 +112,7 @@ action = "layout:writing=mouse+nine_grid"
 
 <a id="context"></a>
 
-## Mac 情境与底部手势
+## macOS 情境与底部手势
 
 在「圆环与情境」点「+ 应用」，可用「拾取前台」填入当前应用信息。下面的例子给 Safari 增加后退和刷新操作，并把情境提示改为选区附近的胶囊条。
 
@@ -193,27 +193,27 @@ items = [
 
 | `action` 写法 | 用途 |
 | --- | --- |
-| `copy` / `paste` | 复制 / 粘贴。Mac 使用 ⌘，Linux 通常用 Ctrl，[识别到终端](faq.md#terminal)时增加 Shift。 |
+| `copy` / `paste` | 复制 / 粘贴。macOS 使用 ⌘，Linux 通常用 Ctrl，[识别到终端](faq.md#terminal)时增加 Shift。 |
 | `cut` / `select_all` / `undo` / `redo` | 剪切、全选、撤销、重做。 |
 | `save` / `find` / `new_tab` / `close_tab` | 保存、查找、新建标签页、关闭标签页。 |
 | `right_click` / `middle_click` | 在指针位置点右键或中键。 |
-| `screenshot` | Mac 发送 ⌃⇧⌘4，选区复制到剪贴板。要保存文件可用 `key:SHIFT+CMD+4`。Linux 发送 Print。 |
+| `screenshot` | macOS 发送 ⌃⇧⌘4，选区复制到剪贴板。要保存文件可用 `key:SHIFT+CMD+4`。Linux 发送 Print。 |
 | `key:CTRL+SHIFT+T` | 发送指定按键。修饰键支持 `CTRL`、`SHIFT`、`ALT` / `OPT`、`SUPER` / `CMD`。 |
 | `draft:内容` / `text:内容` | 向当前应用输入文字，不按回车。 |
 | `submit:内容` | 输入后自动按回车。在终端里可能会执行命令。 |
 | `voice` | 触发已设置的语音快捷键。持续按住说话建议使用面板上的语音键。 |
-| `clear_input` / `clear_line` | Mac 图形应用中发 ⌘A 和退格，会清空整个输入框。Mac 终端及 Linux 上发 Ctrl+U、Ctrl+K。 |
+| `clear_input` / `clear_line` | macOS 图形应用中发 ⌘A 和退格，会清空整个输入框。macOS 终端及 Linux 上发 Ctrl+U、Ctrl+K。 |
 | `seq:select_all;copy` | 用英文分号连接普通动作，依次执行。 |
 | `exec:clipgear toggle` | 通过 `sh -c` 启动外部命令。示例需要已安装 ClipGear。仅使用自己信任的命令。 |
 | `nav_back` / `nav_forward` | 在支持的应用里后退或前进。 |
 | `close_window` / `switch_space_left` / `switch_space_right` | 关闭窗口或切换相邻桌面。Linux 依赖 Hyprland。 |
-| `show_desktop` / `launchpad` | Mac 显示桌面或呼出启动台。Hyprland 的 `show_desktop` 切换特殊工作区。 |
+| `show_desktop` / `launchpad` | macOS 显示桌面或呼出启动台。Hyprland 的 `show_desktop` 切换特殊工作区。 |
 
 ### 轮盘与触控板的专用操作
 
-全局轮盘和触控板快捷栏还支持 `settings`、`layouts`、[指定布局](#layouts)、`mission_control` 和 `quit`。Mac 的 `mission_control` 打开调度中心，Hyprland 需要支持 `overview:toggle`。这些操作不适用于 `seq:`、全键盘快捷栏或 Agent 卡片。
+全局轮盘和触控板快捷栏还支持 `settings`、`layouts`、[指定布局](#layouts)、`mission_control` 和 `quit`。macOS 的 `mission_control` 打开调度中心，Hyprland 需要支持 `overview:toggle`。这些操作不适用于 `seq:`、全键盘快捷栏或 Agent 卡片。
 
-### Mac 情境动作
+### macOS 情境动作
 
 | `action` 写法 | 用途 |
 | --- | --- |
