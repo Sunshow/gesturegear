@@ -144,6 +144,7 @@ static void gg_post_wakeup_event(void) {
 
 @interface GGPanel : NSPanel
 @property(nonatomic, assign) BOOL ggDesiredVisible;
+@property(nonatomic, assign) BOOL ggDesiredIgnoresMouse;
 @property(nonatomic, assign) NSInteger ggDesiredLevel;
 @property(nonatomic, assign) uint64_t ggWinId;
 @end
@@ -1665,6 +1666,9 @@ bool gg_macos_pump_pending_event(void) {
     }
 }
 
+// Native-only, never routes an event to a Rust surface.
+static const uint32_t GG_DIRECT_CURSOR_ROLE = 17;
+
 void *gg_macos_window_create_with_input(uint32_t role, uint64_t win_id, int32_t x, int32_t y,
                                         uint32_t w, uint32_t h, bool ignores_mouse) {
     @autoreleasepool {
@@ -1687,12 +1691,14 @@ void *gg_macos_window_create_with_input(uint32_t role, uint64_t win_id, int32_t 
         [panel setOpaque:NO];
         [panel setBackgroundColor:[NSColor clearColor]];
         [panel setHasShadow:NO];
-        NSInteger winLevel = (role == 12 || role == 15)
+        NSInteger winLevel = (role == 12 || role == 15 || role == 16)
                                  ? (NSPopUpMenuWindowLevel + 2)
                                  : ((role == 1 || role == 5 || role == 8 || role == 9)
                                         ? (NSPopUpMenuWindowLevel + 1)
                                         : NSPopUpMenuWindowLevel);
+        if (role == GG_DIRECT_CURSOR_ROLE) winLevel = NSPopUpMenuWindowLevel + 3;
         panel.ggDesiredVisible = YES;
+        panel.ggDesiredIgnoresMouse = ignores_mouse ? YES : NO;
         panel.ggDesiredLevel = winLevel;
         panel.ggWinId = win_id;
         [panel setLevel:winLevel];
@@ -1706,8 +1712,8 @@ void *gg_macos_window_create_with_input(uint32_t role, uint64_t win_id, int32_t 
         view.role = role;
         view.winId = win_id;
         // Attach direct-touch recognizer to all interactive GestureGear panels
-        // (excluding HomeBar grab pill role 12 and click-through HomeBarHud role 15).
-        if (!ignores_mouse && role != 12 && role != 15) {
+        // (excluding HomeBar grab pill role 12 and click-through HUDs role 15/16).
+        if (!ignores_mouse && role != 12 && role != 15 && role != 16) {
             GGDirectTouch *direct = [[GGDirectTouch alloc] initWithTarget:nil action:nil];
             direct.allowedTouchTypes = NSTouchTypeMaskDirect;
             [view addGestureRecognizer:direct];
@@ -1756,6 +1762,7 @@ void gg_macos_window_set_ignores_mouse(void *handle, bool ignores) {
     if (!handle) return;
     @autoreleasepool {
         GGPanel *panel = (__bridge GGPanel *)handle;
+        panel.ggDesiredIgnoresMouse = ignores ? YES : NO;
         [panel setAcceptsMouseMovedEvents:!ignores];
         [panel setIgnoresMouseEvents:ignores ? YES : NO];
     }
@@ -1782,7 +1789,8 @@ void gg_macos_window_set_visible(void *handle, bool visible) {
         if (visible) {
             [panel setCollectionBehavior:gg_overlay_collection_behavior()];
             [panel setLevel:panel.ggDesiredLevel];
-            [panel setIgnoresMouseEvents:NO];
+            [panel setAcceptsMouseMovedEvents:!panel.ggDesiredIgnoresMouse];
+            [panel setIgnoresMouseEvents:panel.ggDesiredIgnoresMouse];
             [panel orderFrontRegardless];
         } else {
             gg_cancel_panel_direct_touches(panel);
@@ -1912,6 +1920,42 @@ static CGPoint gg_clamp_to_displays(double x, double y) {
     double cx = x < min_x ? min_x : (x > max_x ? max_x : x);
     double cy = y < min_y ? min_y : (y > max_y ? max_y : y);
     return CGPointMake(cx, cy);
+}
+
+// The OS obscures its pointer on each direct NSTouch sample. Keep an opaque
+// AppKit arrow above the optional beacon without changing the global hide count.
+static CGPoint gg_direct_cursor_origin(NSCursor *cursor, CGPoint target) {
+    NSPoint hot = cursor.hotSpot; // measured from the top left of the image
+    return CGPointMake(round(target.x - hot.x), round(target.y - hot.y));
+}
+
+bool gg_macos_direct_cursor_update(void **handle, double *x, double *y) {
+    @autoreleasepool {
+        if (!handle || !x || !y || (!*handle && !AXIsProcessTrusted())) return false;
+        CGPoint target = gg_clamp_to_displays(*x, *y);
+        *x = target.x;
+        *y = target.y;
+        NSCursor *arrow = NSCursor.arrowCursor;
+        NSSize size = arrow.image.size;
+        if (size.width <= 0 || size.height <= 0) return false;
+        CGPoint origin = gg_direct_cursor_origin(arrow, target);
+        if (!*handle) {
+            *handle = gg_macos_window_create_with_input(GG_DIRECT_CURSOR_ROLE, 0, origin.x, origin.y,
+                                                       ceil(size.width), ceil(size.height), true);
+            if (!*handle) return false;
+            GGPanel *panel = (__bridge GGPanel *)*handle;
+            NSImageView *image = [[NSImageView alloc] initWithFrame:panel.contentView.bounds];
+            image.imageScaling = NSImageScaleNone;
+            image.imageAlignment = NSImageAlignTopLeft;
+            image.image = arrow.image;
+            [panel.contentView addSubview:image];
+        } else {
+            GGPanel *panel = (__bridge GGPanel *)*handle;
+            NSPoint pos = NSMakePoint(origin.x, gg_primary_screen_height() - origin.y - panel.frame.size.height);
+            if (!NSEqualPoints(panel.frame.origin, pos)) [panel setFrameOrigin:pos];
+        }
+        return true;
+    }
 }
 
 static CGEventRef gg_trackpad_drag_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef event,

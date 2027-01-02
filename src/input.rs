@@ -471,6 +471,35 @@ pub fn ascii_char_to_vk(ch: char) -> Option<(bool, u32)> {
     Some(pair)
 }
 
+/// 根据触控板原始位移与灵敏度/加速度参数计算单步指针加速位移
+pub fn compute_pointer_accel_delta(
+    dx: f64,
+    dy: f64,
+    sensitivity: f64,
+    acceleration: f64,
+) -> Option<(f64, f64)> {
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist < 1e-4 {
+        return None;
+    }
+    let gain = sensitivity * (1.0 + acceleration * (dist / 5.0).min(3.4));
+    Some((dx * gain, dy * gain))
+}
+
+/// 解析 Hyprland `cursorpos` IPC 返回的 `"x, y"` 逻辑坐标
+#[allow(dead_code)]
+pub fn parse_hypr_cursorpos(raw: &str) -> Option<(f64, f64)> {
+    let line = raw.lines().find(|l| !l.trim().is_empty())?.trim();
+    let (xs, ys) = line.split_once(',')?;
+    let x = xs.trim().parse::<f64>().ok()?;
+    let y = ys.trim().parse::<f64>().ok()?;
+    if x.is_finite() && y.is_finite() {
+        Some((x, y))
+    } else {
+        None
+    }
+}
+
 // ============================================================================
 // Linux (Wayland / Hyprland) 实现
 // ============================================================================
@@ -574,17 +603,17 @@ impl VirtualInputEngine {
         dy: f64,
         sensitivity: f64,
         acceleration: f64,
+        _direct_touch: bool,
     ) {
         let Some(vp) = &self.vpointer else {
             return;
         };
-        let dist = (dx * dx + dy * dy).sqrt();
-        if dist < 1e-4 {
+        let Some((mdx, mdy)) = compute_pointer_accel_delta(dx, dy, sensitivity, acceleration)
+        else {
             return;
-        }
-        let gain = sensitivity * (1.0 + acceleration * (dist / 5.0).min(3.4));
+        };
         let t = self.now_ms();
-        vp.motion(t, dx * gain, dy * gain);
+        vp.motion(t, mdx, mdy);
         vp.frame();
     }
 
@@ -1143,6 +1172,12 @@ pub fn hypr_request(cmd: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
+pub fn hypr_cursor_pos() -> Option<(f64, f64)> {
+    let resp = hypr_request("cursorpos")?;
+    parse_hypr_cursorpos(&resp)
+}
+
+#[cfg(target_os = "linux")]
 fn hypr_get_bool_option(opt: &str) -> Option<bool> {
     let resp = hypr_request(&format!("getoption {}", opt))?;
     for line in resp.lines() {
@@ -1364,6 +1399,9 @@ pub struct VirtualInputEngine {
     /// 外部目标鼠标坐标（CoreGraphics 全局左上角逻辑像素坐标系）
     pub target_cursor: (f64, f64),
     pub has_external_target: bool,
+    direct_cursor: Option<crate::macos::DirectCursor>,
+    #[cfg(test)]
+    pub(crate) pointer_moves: Vec<((f64, f64), bool)>,
     mouse_dissociated: bool,
     last_click: Option<(Instant, u32, f64, f64, i64)>,
     #[cfg(test)]
@@ -1405,6 +1443,9 @@ impl VirtualInputEngine {
             drag_locked: false,
             target_cursor: (cx, cy),
             has_external_target: false,
+            direct_cursor: None,
+            #[cfg(test)]
+            pointer_moves: Vec::new(),
             mouse_dissociated: false,
             last_click: None,
             #[cfg(test)]
@@ -1437,7 +1478,8 @@ impl VirtualInputEngine {
     /// A direct finger leaves the real pointer at its last hover position. It may
     /// have moved since the last click or since the pad first opened.
     pub fn sync_direct_touch_target(&mut self) {
-        if cfg!(test) || self.left_pressed {
+        // During a finger stroke the OS pointer is still at its previous position.
+        if cfg!(test) || self.left_pressed || self.direct_cursor.is_some() {
             return;
         }
         let (mut x, mut y) = self.target_cursor;
@@ -1569,22 +1611,48 @@ impl VirtualInputEngine {
         dy: f64,
         sensitivity: f64,
         acceleration: f64,
+        direct_touch: bool,
     ) {
-        let dist = (dx * dx + dy * dy).sqrt();
-        if dist < 1e-4 {
+        let Some((mdx, mdy)) = compute_pointer_accel_delta(dx, dy, sensitivity, acceleration)
+        else {
             return;
-        }
-        let gain = sensitivity * (1.0 + acceleration * (dist / 5.0).min(3.4));
-        let mut nx = self.target_cursor.0 + dx * gain;
-        let mut ny = self.target_cursor.1 + dy * gain;
-        let flags = self.compute_cg_flags();
-        if !cfg!(test) {
-            unsafe {
-                crate::macos::gg_macos_move_mouse(&mut nx, &mut ny, self.left_pressed, flags);
+        };
+        let mut nx = self.target_cursor.0 + mdx;
+        let mut ny = self.target_cursor.1 + mdy;
+        // Direct touch obscures the native cursor on every sample. Posting a mouse
+        // move on each sample reveals it again. Real drags still need every event.
+        if direct_touch && !self.left_pressed {
+            let cursor = self
+                .direct_cursor
+                .get_or_insert_with(crate::macos::DirectCursor::new);
+            if cursor.update(&mut nx, &mut ny) {
+                self.set_external_target(nx, ny);
+                return;
             }
         }
-        self.target_cursor = (nx, ny);
-        self.has_external_target = true;
+        self.post_pointer_move((nx, ny));
+    }
+
+    fn post_pointer_move(&mut self, pos: (f64, f64)) {
+        self.set_external_target(pos.0, pos.1);
+        #[cfg(test)]
+        self.pointer_moves.push((pos, self.left_pressed));
+        #[cfg(not(test))]
+        unsafe {
+            let flags = self.compute_cg_flags();
+            let (x, y) = &mut self.target_cursor;
+            crate::macos::gg_macos_move_mouse(x, y, self.left_pressed, flags);
+        }
+        self.direct_cursor = None;
+    }
+
+    /// Hand off the final hotspot exactly once, including a coalesced touch-up.
+    pub fn finish_direct_move(&mut self) -> bool {
+        if self.direct_cursor.is_none() {
+            return false;
+        }
+        self.post_pointer_move(self.target_cursor);
+        true
     }
 
     pub fn set_left_button(&mut self, pressed: bool) {
@@ -1890,6 +1958,7 @@ impl VirtualInputEngine {
     }
 
     pub fn on_leave_mouse_mode(&mut self) {
+        self.finish_direct_move();
         self.release_all_buttons();
         self.end_trackpad_capture();
     }
@@ -1915,4 +1984,28 @@ pub fn active_window_is_terminal() -> bool {
 #[cfg(target_os = "macos")]
 pub fn close_active_window() -> bool {
     unsafe { crate::macos::gg_macos_close_frontmost_window() }
+}
+
+#[cfg(test)]
+mod cursor_locator_input_tests {
+    use super::*;
+
+    #[test]
+    fn parse_hypr_cursorpos_accepts_standard_and_decimal_formats() {
+        assert_eq!(parse_hypr_cursorpos("1240, 860\n"), Some((1240.0, 860.0)));
+        assert_eq!(
+            parse_hypr_cursorpos("  -320.5 , 144.25 "),
+            Some((-320.5, 144.25))
+        );
+        assert_eq!(parse_hypr_cursorpos(""), None);
+        assert_eq!(parse_hypr_cursorpos("ok"), None);
+    }
+
+    #[test]
+    fn compute_pointer_accel_delta_filters_subthreshold_noise() {
+        assert_eq!(compute_pointer_accel_delta(0.0, 0.0, 2.0, 0.5), None);
+        let (dx, dy) = compute_pointer_accel_delta(5.0, 0.0, 2.0, 0.5).unwrap();
+        assert!((dx - 15.0).abs() < 1e-6);
+        assert!(dy.abs() < 1e-6);
+    }
 }
