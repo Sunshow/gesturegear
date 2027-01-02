@@ -233,6 +233,7 @@ fn direct_pad_uses_relative_motion_and_never_accepts_a_mouse_release() {
     ev.global_y -= 25.0;
     send(&mut app, ev);
     assert_eq!(app.input_engine.target_cursor, (724.0, 350.0));
+    assert!(app.input_engine.pointer_moves.is_empty());
     ev.kind = GG_EV_MOUSE_UP;
     send(&mut app, GgMacRawEvent { flags: 0, touch_id: 0, ..ev });
     send(
@@ -243,9 +244,11 @@ fn direct_pad_uses_relative_motion_and_never_accepts_a_mouse_release() {
         },
     );
     assert!(app.mac_direct_touches.contains_key(&1));
+    assert!(app.input_engine.pointer_moves.is_empty());
     ev.global_y -= 10.0;
     send(&mut app, ev);
     assert_eq!(app.input_engine.target_cursor, (724.0, 330.0));
+    assert_eq!(app.input_engine.pointer_moves, [((724.0, 330.0), false)]);
     assert!(app.mac_pointer_grab.is_none() && app.mac_direct_touches.is_empty());
     assert!(app.trackpad_state.as_ref().unwrap().touches.is_empty());
 }
@@ -1927,6 +1930,7 @@ fn direct_multitouch_trackpad_supports_btn_left_drag_two_finger_scroll_and_two_f
     );
     assert_eq!(app.input_engine.target_cursor, (740.0, 430.0));
     assert!(app.input_engine.left_pressed);
+    assert_eq!(app.input_engine.pointer_moves, [((740.0, 430.0), true)]);
 
     // 先抬起 MainPad 滑动手指 (touch_id = 2) -> 左键必须保持按住直到 BtnLeft 手指松开
     send(
@@ -2402,6 +2406,74 @@ fn tray_events_toggle_hide_ball_auto_unhide_on_panel_or_reset_and_open_settings(
     assert!(!app.is_ball_hidden());
     let bw = app.ball_win.as_ref().expect("ball window exists");
     assert_ne!((bw.pos.target_x, bw.pos.target_y), (24, 24));
+}
+
+#[test]
+fn direct_pad_commits_one_move_per_stroke_even_without_locator_or_on_cancel_and_close() {
+    for mode in ["beacon_and_halo", "beacon_only", "off"] {
+        let mut app = fixture();
+        let qh = PlatformQh::new();
+        app.config.trackpad.cursor_locator = mode.into();
+        app.config.trackpad.acceleration = 0.0;
+        app.config.trackpad.sensitivity = 1.0;
+        app.ensure_trackpad_window(PanelPlacement { x: 880, y: 60, scale: 1.0 }, &qh);
+        let tp = app.trackpad_state.as_ref().unwrap();
+        let mut ev = finger_id_on(1, &tp.window, tp.zones.pad_rect);
+        send(&mut app, ev);
+        ev.kind = GG_EV_MOUSE_DRAGGED;
+        for _ in 0..80 {
+            ev.global_x += 1.0;
+            send(&mut app, ev);
+        }
+        assert_eq!(app.input_engine.target_cursor, (780.0, 400.0));
+        assert!(app.input_engine.pointer_moves.is_empty());
+        send(&mut app, GgMacRawEvent { kind: GG_EV_TOUCH_CANCEL, ..ev });
+        assert_eq!(app.input_engine.pointer_moves, [((780.0, 400.0), false)]);
+        assert!(!app.input_engine.finish_direct_move());
+        assert!(app.input_engine.mouse_events.is_empty());
+
+        ev.touch_id = 2;
+        send(&mut app, GgMacRawEvent { kind: GG_EV_MOUSE_DOWN, ..ev });
+        ev.global_y += 15.0;
+        send(&mut app, ev);
+        assert_eq!(app.input_engine.pointer_moves.len(), 1);
+        app.collapse_all_panels();
+        assert_eq!(app.input_engine.pointer_moves[1], ((780.0, 415.0), false));
+        assert!(!app.input_engine.finish_direct_move());
+        assert!(app.cursor_beacon_state.is_none());
+    }
+}
+
+#[test]
+fn direct_pad_hands_off_to_second_finger_and_keeps_mouse_motion_live() {
+    let mut app = fixture();
+    let qh = PlatformQh::new();
+    app.config.trackpad.acceleration = 0.0;
+    app.config.trackpad.sensitivity = 1.0;
+    app.ensure_trackpad_window(PanelPlacement { x: 880, y: 60, scale: 1.0 }, &qh);
+    let tp = app.trackpad_state.as_ref().unwrap();
+    let pad = finger_id_on(1, &tp.window, tp.zones.pad_rect);
+    let left = finger_id_on(2, &tp.window, tp.zones.btn_left);
+    let mut motion = GgMacRawEvent {
+        kind: GG_EV_MOUSE_DRAGGED,
+        global_x: pad.global_x + 20.0,
+        ..pad
+    };
+    send(&mut app, pad);
+    send(&mut app, motion);
+    assert!(app.input_engine.pointer_moves.is_empty());
+    send(&mut app, left);
+    assert_eq!(app.input_engine.pointer_moves, [((720.0, 400.0), false)]);
+    assert_eq!(app.input_engine.mouse_events[0].2, (720.0, 400.0));
+    motion.global_x += 15.0;
+    send(&mut app, motion);
+    assert_eq!(app.input_engine.pointer_moves[1], ((735.0, 400.0), true));
+    send(&mut app, GgMacRawEvent { kind: GG_EV_MOUSE_UP, ..motion });
+    send(&mut app, GgMacRawEvent { kind: GG_EV_MOUSE_UP, ..left });
+    assert_eq!(app.input_engine.pointer_moves.len(), 2);
+    app.input_engine.move_pointer_accel(3.0, -2.0, 1.0, 0.0, false);
+    assert_eq!(app.input_engine.pointer_moves[2], ((738.0, 398.0), false));
+    assert!(!app.input_engine.finish_direct_move());
 }
 
 #[test]

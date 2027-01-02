@@ -153,6 +153,18 @@ int main(void) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
 
+        // The direct-touch arrow can extend past an edge. Clamp the hotspot,
+        // never the image origin, and keep the same top-left convention on lift.
+        NSCursor *arrow = NSCursor.arrowCursor;
+        CGPoint target = CGPointMake(-201.25, 0.25);
+        CGPoint origin = gg_direct_cursor_origin(arrow, target);
+        if (fabs(origin.x + arrow.hotSpot.x - target.x) > 0.5 ||
+            fabs(origin.y + arrow.hotSpot.y - target.y) > 0.5 ||
+            arrow.image.size.width <= 0 || arrow.image.size.height <= 0) {
+            fprintf(stderr, "Direct-touch arrow missed its hotspot\n");
+            return 1;
+        }
+
         // Verify the AppKit → CoreGraphics media event without posting it to the system.
         for (int i = 0; i < 3; ++i) {
             CGEventRef event = gg_media_key_event(NX_KEYTYPE_BRIGHTNESS_DOWN, i != 2, i == 1,

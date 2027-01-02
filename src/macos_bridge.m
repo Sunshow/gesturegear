@@ -1666,6 +1666,9 @@ bool gg_macos_pump_pending_event(void) {
     }
 }
 
+// Native-only, never routes an event to a Rust surface.
+static const uint32_t GG_DIRECT_CURSOR_ROLE = 17;
+
 void *gg_macos_window_create_with_input(uint32_t role, uint64_t win_id, int32_t x, int32_t y,
                                         uint32_t w, uint32_t h, bool ignores_mouse) {
     @autoreleasepool {
@@ -1693,6 +1696,7 @@ void *gg_macos_window_create_with_input(uint32_t role, uint64_t win_id, int32_t 
                                  : ((role == 1 || role == 5 || role == 8 || role == 9)
                                         ? (NSPopUpMenuWindowLevel + 1)
                                         : NSPopUpMenuWindowLevel);
+        if (role == GG_DIRECT_CURSOR_ROLE) winLevel = NSPopUpMenuWindowLevel + 3;
         panel.ggDesiredVisible = YES;
         panel.ggDesiredIgnoresMouse = ignores_mouse ? YES : NO;
         panel.ggDesiredLevel = winLevel;
@@ -1916,6 +1920,42 @@ static CGPoint gg_clamp_to_displays(double x, double y) {
     double cx = x < min_x ? min_x : (x > max_x ? max_x : x);
     double cy = y < min_y ? min_y : (y > max_y ? max_y : y);
     return CGPointMake(cx, cy);
+}
+
+// The OS obscures its pointer on each direct NSTouch sample. Keep an opaque
+// AppKit arrow above the optional beacon without changing the global hide count.
+static CGPoint gg_direct_cursor_origin(NSCursor *cursor, CGPoint target) {
+    NSPoint hot = cursor.hotSpot; // measured from the top left of the image
+    return CGPointMake(round(target.x - hot.x), round(target.y - hot.y));
+}
+
+bool gg_macos_direct_cursor_update(void **handle, double *x, double *y) {
+    @autoreleasepool {
+        if (!handle || !x || !y || (!*handle && !AXIsProcessTrusted())) return false;
+        CGPoint target = gg_clamp_to_displays(*x, *y);
+        *x = target.x;
+        *y = target.y;
+        NSCursor *arrow = NSCursor.arrowCursor;
+        NSSize size = arrow.image.size;
+        if (size.width <= 0 || size.height <= 0) return false;
+        CGPoint origin = gg_direct_cursor_origin(arrow, target);
+        if (!*handle) {
+            *handle = gg_macos_window_create_with_input(GG_DIRECT_CURSOR_ROLE, 0, origin.x, origin.y,
+                                                       ceil(size.width), ceil(size.height), true);
+            if (!*handle) return false;
+            GGPanel *panel = (__bridge GGPanel *)*handle;
+            NSImageView *image = [[NSImageView alloc] initWithFrame:panel.contentView.bounds];
+            image.imageScaling = NSImageScaleNone;
+            image.imageAlignment = NSImageAlignTopLeft;
+            image.image = arrow.image;
+            [panel.contentView addSubview:image];
+        } else {
+            GGPanel *panel = (__bridge GGPanel *)*handle;
+            NSPoint pos = NSMakePoint(origin.x, gg_primary_screen_height() - origin.y - panel.frame.size.height);
+            if (!NSEqualPoints(panel.frame.origin, pos)) [panel setFrameOrigin:pos];
+        }
+        return true;
+    }
 }
 
 static CGEventRef gg_trackpad_drag_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef event,

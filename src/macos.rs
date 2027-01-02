@@ -119,6 +119,30 @@ pub fn next_window_id() -> u64 {
     NEXT_WIN_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// One nonactivating cursor panel per direct-touch stroke. It never receives input.
+pub struct DirectCursor(*mut c_void);
+
+impl DirectCursor {
+    pub fn new() -> Self {
+        Self(std::ptr::null_mut())
+    }
+
+    pub fn update(&mut self, x: &mut f64, y: &mut f64) -> bool {
+        if cfg!(test) {
+            return true;
+        }
+        unsafe { gg_macos_direct_cursor_update(&mut self.0, x, y) }
+    }
+}
+
+impl Drop for DirectCursor {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { gg_macos_window_destroy(self.0) };
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn gg_rust_push_macos_event(ev: GgMacRawEvent) {
     if let Ok(mut q) = EVENT_QUEUE.lock() {
@@ -202,6 +226,11 @@ extern "C" {
     pub fn gg_macos_end_trackpad_capture();
     pub fn gg_macos_set_mouse_associated(associated: bool);
     pub fn gg_macos_warp_cursor(x: f64, y: f64);
+    fn gg_macos_direct_cursor_update(
+        handle: *mut *mut c_void,
+        inout_x: *mut f64,
+        inout_y: *mut f64,
+    ) -> bool;
     pub fn gg_macos_move_mouse(
         inout_x: *mut f64,
         inout_y: *mut f64,

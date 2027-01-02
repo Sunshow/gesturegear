@@ -603,6 +603,7 @@ impl VirtualInputEngine {
         dy: f64,
         sensitivity: f64,
         acceleration: f64,
+        _direct_touch: bool,
     ) {
         let Some(vp) = &self.vpointer else {
             return;
@@ -1398,6 +1399,9 @@ pub struct VirtualInputEngine {
     /// 外部目标鼠标坐标（CoreGraphics 全局左上角逻辑像素坐标系）
     pub target_cursor: (f64, f64),
     pub has_external_target: bool,
+    direct_cursor: Option<crate::macos::DirectCursor>,
+    #[cfg(test)]
+    pub(crate) pointer_moves: Vec<((f64, f64), bool)>,
     mouse_dissociated: bool,
     last_click: Option<(Instant, u32, f64, f64, i64)>,
     #[cfg(test)]
@@ -1439,6 +1443,9 @@ impl VirtualInputEngine {
             drag_locked: false,
             target_cursor: (cx, cy),
             has_external_target: false,
+            direct_cursor: None,
+            #[cfg(test)]
+            pointer_moves: Vec::new(),
             mouse_dissociated: false,
             last_click: None,
             #[cfg(test)]
@@ -1471,7 +1478,8 @@ impl VirtualInputEngine {
     /// A direct finger leaves the real pointer at its last hover position. It may
     /// have moved since the last click or since the pad first opened.
     pub fn sync_direct_touch_target(&mut self) {
-        if cfg!(test) || self.left_pressed {
+        // During a finger stroke the OS pointer is still at its previous position.
+        if cfg!(test) || self.left_pressed || self.direct_cursor.is_some() {
             return;
         }
         let (mut x, mut y) = self.target_cursor;
@@ -1603,6 +1611,7 @@ impl VirtualInputEngine {
         dy: f64,
         sensitivity: f64,
         acceleration: f64,
+        direct_touch: bool,
     ) {
         let Some((mdx, mdy)) = compute_pointer_accel_delta(dx, dy, sensitivity, acceleration)
         else {
@@ -1610,14 +1619,40 @@ impl VirtualInputEngine {
         };
         let mut nx = self.target_cursor.0 + mdx;
         let mut ny = self.target_cursor.1 + mdy;
-        let flags = self.compute_cg_flags();
-        if !cfg!(test) {
-            unsafe {
-                crate::macos::gg_macos_move_mouse(&mut nx, &mut ny, self.left_pressed, flags);
+        // Direct touch obscures the native cursor on every sample. Posting a mouse
+        // move on each sample reveals it again. Real drags still need every event.
+        if direct_touch && !self.left_pressed {
+            let cursor = self
+                .direct_cursor
+                .get_or_insert_with(crate::macos::DirectCursor::new);
+            if cursor.update(&mut nx, &mut ny) {
+                self.set_external_target(nx, ny);
+                return;
             }
         }
-        self.target_cursor = (nx, ny);
-        self.has_external_target = true;
+        self.post_pointer_move((nx, ny));
+    }
+
+    fn post_pointer_move(&mut self, pos: (f64, f64)) {
+        self.set_external_target(pos.0, pos.1);
+        #[cfg(test)]
+        self.pointer_moves.push((pos, self.left_pressed));
+        #[cfg(not(test))]
+        unsafe {
+            let flags = self.compute_cg_flags();
+            let (x, y) = &mut self.target_cursor;
+            crate::macos::gg_macos_move_mouse(x, y, self.left_pressed, flags);
+        }
+        self.direct_cursor = None;
+    }
+
+    /// Hand off the final hotspot exactly once, including a coalesced touch-up.
+    pub fn finish_direct_move(&mut self) -> bool {
+        if self.direct_cursor.is_none() {
+            return false;
+        }
+        self.post_pointer_move(self.target_cursor);
+        true
     }
 
     pub fn set_left_button(&mut self, pressed: bool) {
@@ -1923,6 +1958,7 @@ impl VirtualInputEngine {
     }
 
     pub fn on_leave_mouse_mode(&mut self) {
+        self.finish_direct_move();
         self.release_all_buttons();
         self.end_trackpad_capture();
     }

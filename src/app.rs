@@ -6515,7 +6515,13 @@ impl AppState {
         self.last_pad_touch_ended_at = Some(now);
         self.pad_cursor_sliding = false;
         self.cursor_shake_detector.reset();
-        self.sync_cursor_beacon_overlay(now, false, true, qh);
+        // CGEventPost is asynchronous. Do not read the previous cursor location
+        // back over the hotspot that was just committed.
+        #[cfg(target_os = "macos")]
+        let query_platform = !self.input_engine.finish_direct_move();
+        #[cfg(target_os = "linux")]
+        let query_platform = true;
+        self.sync_cursor_beacon_overlay(now, false, query_platform, qh);
     }
 
     pub(crate) fn tick_cursor_beacon_timers(&mut self, now: Instant) {
@@ -8720,6 +8726,10 @@ impl AppState {
             .values()
             .any(|p| p.zone == TrackpadHit::MainPad);
 
+        // A second contact may start a drag, click or scroll at the current hotspot.
+        #[cfg(target_os = "macos")]
+        self.input_engine.finish_direct_move();
+
         let mut zone = tp.zones.hit_test(lx, ly);
         if (zone == TrackpadHit::HeaderDrag && tp.header_grab.is_some())
             || (zone == TrackpadHit::ResizeHandle && tp.resize_grab.is_some())
@@ -9041,6 +9051,7 @@ impl AppState {
                         dy,
                         self.config.trackpad.sensitivity,
                         self.config.trackpad.acceleration,
+                        id >= 0,
                     );
                     if (dx * dx + dy * dy) > 1e-8 {
                         pointer_mod_used = true;
