@@ -556,6 +556,28 @@ int main(void) {
             return 1;
         }
 
+        // A missing up must not leave a phantom finger suppressing all future mouse input.
+        clear_recorded_events();
+        TestContact *lost = [TestContact contactWithId:@21 phase:NSTouchPhaseBegan
+                                                point:NSMakePoint(60, 35)];
+        [tpRec touchesBeganWithEvent:(id)lost];
+        if (!drain_wakeups(1) || g_recorded_count != 1 || [tpRec activeContactCount] != 2) {
+            fprintf(stderr, "Failed to set up interrupted drag\n");
+            return 1;
+        }
+        int32_t lostId = g_recorded[0].touch_id;
+        clear_recorded_events();
+        gg_macos_cancel_direct_touch((__bridge void *)tpPanel, lostId);
+        gg_macos_cancel_direct_touch((__bridge void *)tpPanel, lostId);
+        lost.phase = NSTouchPhaseEnded;
+        [tpRec touchesEndedWithEvent:(id)lost];
+        if (!drain_wakeups(1) || g_recorded_count != 1 ||
+            g_recorded[0].kind != GG_EV_TOUCH_CANCEL || g_recorded[0].touch_id != lostId ||
+            [tpRec activeContactCount] != 1 || g_active_direct_touch_count != 1) {
+            fprintf(stderr, "Drag cleanup must forget exactly the lost contact\n");
+            return 1;
+        }
+
         // Finish tpTid on tpView and verify 150ms post-touch synthetic mouse suppression window.
         clear_recorded_events();
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -582,6 +604,23 @@ int main(void) {
         g_last_direct_touch_ended_at -= 0.25;
         clear_recorded_events();
         [tpView mouseDown:synthDown];
+        CGEventSourceRef source = gg_get_event_source();
+        if (!source || CGEventSourceGetLocalEventsFilterDuringSuppressionState(
+                source, kCGEventSuppressionStateRemoteMouseDrag) != kCGEventFilterMaskPermitAllEvents) {
+            fprintf(stderr, "A virtual drag should allow local input\n");
+            return 1;
+        }
+        // The virtual release must not consume the real mouse grab. Do not post to the system.
+        CGEventRef release = CGEventCreateMouseEvent(source, kCGEventLeftMouseUp, CGPointZero,
+                                                     kCGMouseButtonLeft);
+        if (!release) return 1;
+        CGEventSetIntegerValueField(release, kCGEventSourceUserData, GG_PASS_USER_DATA);
+        [tpView mouseUp:[NSEvent eventWithCGEvent:release]];
+        CFRelease(release);
+        if (g_recorded_count != 1) {
+            fprintf(stderr, "Virtual release leaked into the trackpad\n");
+            return 1;
+        }
         [tpView mouseUp:synthUp];
         if (g_recorded_count != 2 || g_recorded[0].kind != GG_EV_MOUSE_DOWN ||
             g_recorded[1].kind != GG_EV_MOUSE_UP || g_recorded[0].touch_id != 0 ||
@@ -590,6 +629,15 @@ int main(void) {
             return 1;
         }
 
+        clear_recorded_events();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            gg_request_drag_lock_cancel();
+        });
+        if (!drain_wakeups(1) || g_recorded_count != 1 ||
+            g_recorded[0].kind != GG_EV_CANCEL_DRAG_LOCK) {
+            fprintf(stderr, "Drag cancellation must wake the event loop without a touch\n");
+            return 1;
+        }
         return 0;
     }
 }

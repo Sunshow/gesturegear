@@ -500,6 +500,18 @@ pub fn parse_hypr_cursorpos(raw: &str) -> Option<(f64, f64)> {
     }
 }
 
+impl VirtualInputEngine {
+    pub fn begin_drag_lock(&mut self) {
+        // A drag separates two clicks even when it ends at the same position.
+        #[cfg(target_os = "macos")]
+        {
+            self.last_click = None;
+        }
+        self.set_left_button(true);
+        self.drag_locked = self.left_pressed;
+    }
+}
+
 // ============================================================================
 // Linux (Wayland / Hyprland) 实现
 // ============================================================================
@@ -644,18 +656,6 @@ impl VirtualInputEngine {
         self.left_pressed = pressed;
         if !pressed {
             self.drag_locked = false;
-        }
-    }
-
-    pub fn toggle_drag_lock(&mut self) -> bool {
-        if self.drag_locked {
-            self.drag_locked = false;
-            self.set_left_button(false);
-            false
-        } else {
-            self.set_left_button(true);
-            self.drag_locked = true;
-            true
         }
     }
 
@@ -1671,18 +1671,6 @@ impl VirtualInputEngine {
         self.left_pressed = pressed;
         if !pressed {
             self.drag_locked = false;
-        }
-    }
-
-    pub fn toggle_drag_lock(&mut self) -> bool {
-        if self.drag_locked {
-            self.drag_locked = false;
-            self.set_left_button(false);
-            false
-        } else {
-            self.set_left_button(true);
-            self.drag_locked = true;
-            true
         }
     }
 

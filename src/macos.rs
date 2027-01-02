@@ -51,6 +51,7 @@ pub const GG_EV_TOUCH_CANCEL: u32 = 26;
 pub const GG_EV_KEYBOARD_BOUNDS: u32 = 27;
 pub const GG_EV_FUNCTION_KEYS_CHANGED: u32 = 28;
 pub const GG_EV_TRAY_TOGGLE_AUTOSTART: u32 = 29;
+pub const GG_EV_CANCEL_DRAG_LOCK: u32 = 30;
 pub const GG_DIRECT_TOUCH: u8 = 2;
 
 pub const GG_EDGE_ROLE_BOTTOM_UP: u32 = 1;
@@ -196,6 +197,7 @@ extern "C" {
     pub fn gg_macos_window_set_ignores_mouse(handle: *mut c_void, ignores: bool);
     pub fn gg_macos_window_clear_contents(handle: *mut c_void);
     pub fn gg_macos_window_set_visible(handle: *mut c_void, visible: bool);
+    pub fn gg_macos_cancel_direct_touch(handle: *mut c_void, touch_id: i32);
     pub fn gg_macos_trackpad_contact(
         handle: *mut c_void,
         x: f32,
