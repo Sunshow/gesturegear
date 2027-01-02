@@ -70,12 +70,7 @@ impl TrackpadState {
                 return false;
             }
             self.screenshot = Some(Screenshot::start(Instant::now(), status(-1)));
-        } else if selecting
-            && action
-                .strip_prefix("key:")
-                .and_then(crate::action::parse_key_chord)
-                == Some((0, crate::input::KEY_ESC))
-        {
+        } else if selecting && Self::is_escape_shortcut(action) {
             self.screenshot = None;
         }
         true

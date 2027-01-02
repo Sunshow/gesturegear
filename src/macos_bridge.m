@@ -59,6 +59,7 @@ enum {
     GG_EV_KEYBOARD_BOUNDS = 27,
     GG_EV_FUNCTION_KEYS_CHANGED = 28,
     GG_EV_TRAY_TOGGLE_AUTOSTART = 29,
+    GG_EV_CANCEL_DRAG_LOCK = 30,
 };
 
 enum {
@@ -266,6 +267,7 @@ static bool gg_should_suppress_synthetic_mouse_for_direct_touch(void) {
 
 @interface GGDirectTouch : NSGestureRecognizer
 - (void)cancelContact;
+- (void)cancelContactWithId:(int32_t)touchId;
 - (NSUInteger)activeContactCount;
 @end
 
@@ -434,6 +436,25 @@ static void gg_queue_direct_touch(GgMacRawEvent ev) {
     }
 }
 
+- (void)finishCancellation {
+    if (self.state == NSGestureRecognizerStateBegan || self.state == NSGestureRecognizerStateChanged) {
+        self.state = _contacts.count ? NSGestureRecognizerStateChanged : NSGestureRecognizerStateCancelled;
+    }
+    if (!_contacts.count) gg_flush_deferred_context_notify_soon();
+}
+
+// The drag can time out without AppKit ever sending touchesEnded/Cancelled.
+// Keep concurrent fingers on other controls and the global contact count intact.
+- (void)cancelContactWithId:(int32_t)touchId {
+    for (id<NSObject, NSCopying> identity in _contacts.allKeys) {
+        if (_contacts[identity].touchId == touchId) {
+            [self removeAndFinishIdentity:identity touch:nil];
+            [self finishCancellation];
+            return;
+        }
+    }
+}
+
 - (void)touchesCancelledWithEvent:(NSEvent *)event {
     if (_contacts == nil || _contacts.count == 0) return;
     BOOL cancelledAny = NO;
@@ -460,18 +481,7 @@ static void gg_queue_direct_touch(GgMacRawEvent ev) {
             }
         }
     }
-    if (cancelledAny) {
-        if (_contacts.count == 0) {
-            if (self.state == NSGestureRecognizerStateBegan ||
-                self.state == NSGestureRecognizerStateChanged) {
-                self.state = NSGestureRecognizerStateCancelled;
-            }
-            gg_flush_deferred_context_notify_soon();
-        } else if (self.state == NSGestureRecognizerStateBegan ||
-                   self.state == NSGestureRecognizerStateChanged) {
-            self.state = NSGestureRecognizerStateChanged;
-        }
-    }
+    if (cancelledAny) [self finishCancellation];
 }
 
 - (void)cancelContact {
@@ -505,6 +515,15 @@ static void gg_cancel_view_direct_touches(NSView *view) {
 static void gg_cancel_panel_direct_touches(NSWindow *panel) {
     if (panel == nil) return;
     gg_cancel_view_direct_touches(panel.contentView);
+}
+
+void gg_macos_cancel_direct_touch(void *handle, int32_t touch_id) {
+    GGPanel *panel = (__bridge GGPanel *)handle;
+    for (NSGestureRecognizer *gr in panel.contentView.gestureRecognizers) {
+        if ([gr isKindOfClass:[GGDirectTouch class]]) {
+            [(GGDirectTouch *)gr cancelContactWithId:touch_id];
+        }
+    }
 }
 
 @implementation GGView {
@@ -598,11 +617,11 @@ static void gg_cancel_panel_direct_touches(NSWindow *panel) {
 }
 
 - (void)mouseUp:(NSEvent *)event {
-    BOOL hadMouseGrab = _mouseGrabActive;
-    _mouseGrabActive = NO;
     if (gg_nsevent_is_synthetic(event)) {
         return;
     }
+    BOOL hadMouseGrab = _mouseGrabActive;
+    _mouseGrabActive = NO;
     if (g_suppress_next_view_mouse_up_win_id != 0 &&
         g_suppress_next_view_mouse_up_win_id == self.winId) {
         g_suppress_next_view_mouse_up_win_id = 0;
@@ -1224,6 +1243,9 @@ static CGEventSourceRef gg_get_event_source(void) {
         g_event_source = CGEventSourceCreate(kCGEventSourceStatePrivate);
         if (g_event_source != NULL) {
             CGEventSourceSetLocalEventsSuppressionInterval(g_event_source, 0.0);
+            // The drag filter is independent of the post-event suppression interval.
+            CGEventSourceSetLocalEventsFilterDuringSuppressionState(
+                g_event_source, kCGEventFilterMaskPermitAllEvents, kCGEventSuppressionStateRemoteMouseDrag);
         }
     }
     return g_event_source;
@@ -1394,6 +1416,11 @@ bool gg_macos_standard_function_keys(void) {
         CFSTR("fnState"), CFSTR("com.apple.keyboard"), NULL);
 }
 
+static void gg_request_drag_lock_cancel(void) {
+    gg_rust_push_macos_event((GgMacRawEvent){.kind = GG_EV_CANCEL_DRAG_LOCK});
+    gg_post_wakeup_event();
+}
+
 void gg_macos_init(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -1500,11 +1527,28 @@ void gg_macos_init(void) {
         g_global_key_monitor = [NSEvent
             addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyUp
                                           handler:^(NSEvent *event) {
-                                              if (event.keyCode == 0x35) g_escape_seq++;
+                                              if (event.keyCode == 0x35) {
+                                                  g_escape_seq++;
+                                                  gg_request_drag_lock_cancel();
+                                              }
                                               // 键盘操作意味着焦点回到窗口内容，自动退出纯标题栏命中态
                                               g_last_click_valid = false;
                                               gg_schedule_context_notify_with_settle(32, 130);
                                           }];
+
+        void (^cancelDrag)(NSNotification *) = ^(NSNotification *note) {
+            (void)note;
+            gg_request_drag_lock_cancel();
+        };
+        for (NSNotificationName name in @[NSWorkspaceScreensDidSleepNotification,
+                                          NSWorkspaceWillSleepNotification,
+                                          NSWorkspaceSessionDidResignActiveNotification]) {
+            [NSWorkspace.sharedWorkspace.notificationCenter
+                addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:cancelDrag];
+        }
+        [NSDistributedNotificationCenter.defaultCenter
+            addObserverForName:@"com.apple.screenIsLocked" object:nil
+                         queue:NSOperationQueue.mainQueue usingBlock:cancelDrag];
 
         g_workspace_activate_observer = [[[NSWorkspace sharedWorkspace] notificationCenter]
             addObserverForName:NSWorkspaceDidActivateApplicationNotification

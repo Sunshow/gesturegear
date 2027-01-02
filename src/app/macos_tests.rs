@@ -1879,6 +1879,178 @@ fn direct_multitouch_keyboard_supports_shift_chord_and_rollover_without_sticky_o
 }
 
 #[test]
+fn drag_lock_tap_to_release_never_inherits_or_starts_a_double_tap() {
+    let mut app = shortcut_fixture();
+    let tp = app.trackpad_state.as_ref().unwrap();
+    let lock = finger_id_on(1, &tp.window, tp.zones.btn_drag);
+    let pad = finger_id_on(2, &tp.window, tp.zones.pad_rect);
+
+    tap(&mut app, pad);
+    app.input_engine.mouse_events.clear();
+    tap(&mut app, lock);
+    assert!(app.input_engine.drag_locked && app.input_engine.left_pressed);
+    tap(&mut app, pad);
+    assert!(!app.input_engine.drag_locked && !app.input_engine.left_pressed);
+    assert_eq!(app.input_engine.mouse_events.len(), 2);
+    assert!(app.input_engine.mouse_events[0].1 && !app.input_engine.mouse_events[1].1);
+    send(&mut app, pad);
+    assert!(!app.input_engine.left_pressed);
+    send(&mut app, GgMacRawEvent { kind: GG_EV_MOUSE_UP, ..pad });
+    assert_eq!(app.input_engine.mouse_events[2].3, 1, "new click sequence");
+    send(&mut app, pad);
+    assert!(app.input_engine.left_pressed, "ordinary double-tap drag still works");
+    send(&mut app, GgMacRawEvent { kind: GG_EV_MOUSE_UP, ..pad });
+    assert!(!app.input_engine.left_pressed);
+}
+
+#[test]
+fn drag_lock_spans_strokes_without_a_text_selection_and_releases_at_the_final_position() {
+    for unlock in [TrackpadHit::BtnLeft, TrackpadHit::BtnDragLock, TrackpadHit::MainPad] {
+        let mut app = shortcut_fixture();
+        assert!(!app.context_engine.last_snapshot.has_selected_text);
+        let tp = app.trackpad_state.as_ref().unwrap();
+        let lock = finger_id_on(1, &tp.window, tp.zones.btn_drag);
+        let pad = finger_id_on(2, &tp.window, tp.zones.pad_rect);
+        let left = finger_id_on(3, &tp.window, tp.zones.btn_left);
+        tap(&mut app, lock);
+        for _ in 0..3 {
+            send(&mut app, pad);
+            app.trackpad_state.as_mut().unwrap().last_drag_activity -= DRAG_LOCK_IDLE_TIMEOUT;
+            let stroke = GgMacRawEvent {
+                kind: GG_EV_MOUSE_DRAGGED,
+                global_x: pad.global_x + 30.0,
+                ..pad
+            };
+            send(&mut app, stroke);
+            assert!(app.drag_lock_deadline().unwrap() > Instant::now());
+            send(&mut app, GgMacRawEvent { kind: GG_EV_MOUSE_UP, ..stroke });
+            assert!(app.input_engine.drag_locked && app.input_engine.left_pressed);
+        }
+        assert_eq!(app.input_engine.pointer_moves.len(), 3);
+        assert!(app.input_engine.pointer_moves.iter().all(|m| m.1));
+        let end = app.input_engine.target_cursor;
+        let release = match unlock {
+            TrackpadHit::BtnLeft => left,
+            TrackpadHit::BtnDragLock => lock,
+            _ => pad,
+        };
+        tap(&mut app, release);
+        assert!(app.drag_lock_deadline().is_none() && !app.input_engine.left_pressed);
+        assert_eq!(app.input_engine.mouse_events.len(), 2);
+        assert_eq!(app.input_engine.mouse_events[1], (0, false, end, 1, 0));
+    }
+}
+
+#[test]
+fn drag_lock_manual_unlock_consumes_a_concurrent_pad_tap() {
+    let mut app = shortcut_fixture();
+    let tp = app.trackpad_state.as_ref().unwrap();
+    let lock = finger_id_on(1, &tp.window, tp.zones.btn_drag);
+    let pad = finger_id_on(2, &tp.window, tp.zones.pad_rect);
+    let left = finger_id_on(3, &tp.window, tp.zones.btn_left);
+    for button in [lock, left] {
+        app.input_engine.mouse_events.clear();
+        tap(&mut app, lock);
+        send(&mut app, pad);
+        tap(&mut app, button);
+        send(&mut app, GgMacRawEvent { kind: GG_EV_MOUSE_UP, ..pad });
+        assert_eq!(app.input_engine.mouse_events.len(), 2);
+        assert!(!app.input_engine.left_pressed && app.mac_direct_touches.is_empty());
+    }
+}
+
+#[test]
+fn drag_lock_timeout_recovers_without_a_final_event_and_ignores_late_releases() {
+    for missing_up in [None, Some(GG_DIRECT_TOUCH | 1), Some(0)] {
+        let mut app = shortcut_fixture();
+        app.config.smart_context.enabled = false;
+        app.config.trackpad.cursor_locator = "off".into();
+        app.close_cursor_beacon();
+        let tp = app.trackpad_state.as_ref().unwrap();
+        let lock = finger_id_on(1, &tp.window, tp.zones.btn_drag);
+        let pad = finger_id_on(2, &tp.window, tp.zones.pad_rect);
+        tap(&mut app, lock);
+        if let Some(flags) = missing_up {
+            send(&mut app, GgMacRawEvent { flags, ..pad });
+        }
+        let qh = PlatformQh::new();
+        app.tick_timers_and_render(&PlatformConn, &qh);
+        assert!(app.input_engine.drag_locked);
+        assert!((1..=6000).contains(&app.next_timeout_ms()));
+        app.trackpad_state.as_mut().unwrap().last_drag_activity -= DRAG_LOCK_IDLE_TIMEOUT;
+        assert_eq!(app.next_timeout_ms(), 1);
+        app.tick_timers_and_render(&PlatformConn, &qh);
+        assert!(!app.input_engine.left_pressed && !app.input_engine.drag_locked);
+        assert!(app.mac_direct_touches.is_empty() && app.mac_pointer_grab.is_none());
+        assert!(app.trackpad_state.as_ref().unwrap().touches.is_empty());
+        assert_eq!(app.next_timeout_ms(), -1);
+        if let Some(flags) = missing_up {
+            send(&mut app, GgMacRawEvent { flags, kind: GG_EV_MOUSE_UP, ..pad });
+        }
+        assert_eq!(app.input_engine.mouse_events.len(), 2);
+        tap(&mut app, pad);
+        assert_eq!(app.input_engine.mouse_events.len(), 4);
+    }
+}
+
+#[test]
+fn drag_lock_interrupt_preserves_unrelated_contacts_and_is_idempotent() {
+    let mut app = fixture();
+    app.apply_layout("mouse+keyboard", &[ModeId::Mouse, ModeId::Keyboard], &PlatformQh::new());
+    let kb = app.keyboard_state.as_ref().unwrap();
+    let shift = keyboard_finger(kb, 4, crate::input::KEY_RIGHTSHIFT);
+    let tp = app.trackpad_state.as_ref().unwrap();
+    let lock = finger_id_on(1, &tp.window, tp.zones.btn_drag);
+    let pad = finger_id_on(2, &tp.window, tp.zones.pad_rect);
+    let esc = finger_id_on(3, &tp.window, tp.zones.shortcut_buttons().next().unwrap().1);
+    let interrupt = GgMacRawEvent {
+        kind: crate::macos::GG_EV_CANCEL_DRAG_LOCK,
+        ..Default::default()
+    };
+    tap(&mut app, lock);
+    send(&mut app, shift);
+    send(&mut app, pad);
+    send(&mut app, esc);
+    send(&mut app, GgMacRawEvent { kind: GG_EV_TOUCH_CANCEL, ..esc });
+    assert!(app.input_engine.drag_locked);
+    send(&mut app, interrupt);
+    send(&mut app, interrupt);
+    assert!(app.mac_direct_touches.contains_key(&shift.touch_id));
+    assert_eq!(app.mac_direct_touches.len(), 1);
+    assert_eq!(app.input_engine.mouse_events.len(), 2);
+    assert!(!app.input_engine.drag_locked && !app.input_engine.left_pressed);
+    send(&mut app, GgMacRawEvent { kind: GG_EV_MOUSE_UP, ..shift });
+    tap(&mut app, lock);
+    tap(&mut app, esc);
+    assert!(!app.input_engine.drag_locked && !app.input_engine.left_pressed);
+    assert_eq!(app.input_engine.mouse_events.len(), 4);
+    assert_eq!(app.input_engine.key_events.last(), Some(&(0x35, false, 0)));
+}
+
+#[test]
+fn drag_lock_cancel_during_button_or_pad_contact_releases_once() {
+    for cancel_pad in [false, true] {
+        let mut app = shortcut_fixture();
+        let tp = app.trackpad_state.as_ref().unwrap();
+        let lock = finger_id_on(1, &tp.window, tp.zones.btn_drag);
+        let pad = finger_id_on(2, &tp.window, tp.zones.pad_rect);
+        let contact = if cancel_pad {
+            tap(&mut app, lock);
+            pad
+        } else {
+            lock
+        };
+        send(&mut app, contact);
+        assert!(app.input_engine.drag_locked);
+        send(&mut app, GgMacRawEvent { kind: GG_EV_TOUCH_CANCEL, ..contact });
+        assert!(!app.input_engine.drag_locked && !app.input_engine.left_pressed);
+        send(&mut app, GgMacRawEvent { kind: GG_EV_MOUSE_UP, ..contact });
+        assert_eq!(app.input_engine.mouse_events.len(), 2);
+        assert!(!app.input_engine.mouse_events[1].1);
+    }
+}
+
+#[test]
 fn direct_multitouch_trackpad_supports_btn_left_drag_two_finger_scroll_and_two_finger_right_click() {
     let mut app = fixture();
     let qh = PlatformQh::new();

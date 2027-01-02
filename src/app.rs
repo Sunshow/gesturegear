@@ -103,6 +103,7 @@ use crate::render::{
 use crate::updater::UpdaterHandle;
 
 const PANEL_GAP: i32 = 12;
+const DRAG_LOCK_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
 pub const CURSOR_BEACON_DURATION_MS: u64 = 240;
 pub const CURSOR_BEACON_FRAME_MS: u64 = 16;
 pub const CURSOR_BEACON_COOLDOWN_MS: u64 = 1500;
@@ -871,6 +872,15 @@ struct TrackpadTouchPoint {
     max_move: f64,
 }
 
+impl TrackpadTouchPoint {
+    fn is_drag_contact(&self) -> bool {
+        matches!(
+            self.zone,
+            TrackpadHit::MainPad | TrackpadHit::BtnDragLock | TrackpadHit::BtnLeft
+        )
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod screenshot;
 
@@ -885,6 +895,7 @@ struct TrackpadState {
     two_finger_last_center: Option<(f64, f64)>,
     two_finger_moved: f64,
     last_single_tap: Option<(Instant, f64, f64)>,
+    last_drag_activity: Instant,
     double_tap_dragging: bool,
     btn_left_finger_held: bool,
     right_flash_until: Option<Instant>,
@@ -897,6 +908,14 @@ struct TrackpadState {
 }
 
 impl TrackpadState {
+    fn is_escape_shortcut(action: &str) -> bool {
+        action
+            .trim()
+            .strip_prefix("key:")
+            .and_then(crate::action::parse_key_chord)
+            == Some((0, crate::input::KEY_ESC))
+    }
+
     fn placement(&self) -> PanelPlacement {
         PanelPlacement {
             x: self.window.pos.target_x,
@@ -1796,6 +1815,10 @@ impl AppState {
         if let Some((_, deadline)) = self.next_shortcut_hold() {
             min_wait = Some(deadline.saturating_duration_since(now));
         }
+        if let Some(deadline) = self.drag_lock_deadline() {
+            let rem = deadline.saturating_duration_since(now);
+            min_wait = Some(min_wait.map_or(rem, |m| m.min(rem)));
+        }
         if let BallGesture::Pressed { down_at, .. } = &self.ball_gesture {
             let target = *down_at + Duration::from_millis(self.config.long_press_ms);
             let rem = target.saturating_duration_since(now);
@@ -2024,6 +2047,9 @@ impl AppState {
     /// 处理定时器到期与按需重绘
     pub fn tick_timers_and_render(&mut self, conn: &Connection, qh: &QueueHandle<Self>) {
         let now = Instant::now();
+        if self.drag_lock_deadline().is_some_and(|deadline| now >= deadline) {
+            self.interrupt_drag_lock(qh);
+        }
         self.advance_shortcut_hold(now, qh);
         self.advance_ball_long_press(now, qh);
 
@@ -6329,6 +6355,7 @@ impl AppState {
                 two_finger_last_center: None,
                 two_finger_moved: 0.0,
                 last_single_tap: None,
+                last_drag_activity: Instant::now(),
                 double_tap_dragging: false,
                 btn_left_finger_held: false,
                 right_flash_until: None,
@@ -8703,6 +8730,65 @@ impl AppState {
         }
     }
 
+    fn drag_lock_deadline(&self) -> Option<Instant> {
+        let tp = self.trackpad_state.as_ref()?;
+        self.input_engine
+            .drag_locked
+            .then_some(tp.last_drag_activity + DRAG_LOCK_IDLE_TIMEOUT)
+    }
+
+    // No new touch is guaranteed after a cancelled drag. Forget the contacts
+    // that owned it so a late up cannot turn into a click or block the next tap.
+    fn interrupt_drag_lock(&mut self, qh: &QueueHandle<Self>) {
+        if !self.input_engine.drag_locked {
+            return;
+        }
+        self.input_engine.release_all_buttons();
+        if let Some(bw) = &mut self.ball_win {
+            bw.needs_redraw = true;
+        }
+        let Some(tp) = &mut self.trackpad_state else {
+            return;
+        };
+        let had_pad = tp.touch_indicator.is_some();
+        tp.touches.retain(|&id, pt| {
+            if !pt.is_drag_contact() {
+                return true;
+            }
+            if id == -100 {
+                #[cfg(target_os = "linux")]
+                {
+                    self.pointer_left_down = false;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    self.mac_pointer_grab = None;
+                    self.input_engine.end_trackpad_capture();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if id > 0 && self.mac_direct_touches.remove(&id).is_some() && !tp.window.handle.is_null() {
+                unsafe {
+                    crate::macos::gg_macos_cancel_direct_touch(tp.window.handle, id);
+                }
+            }
+            false
+        });
+        tp.last_single_tap = None;
+        tp.btn_left_finger_held = false;
+        tp.double_tap_dragging = false;
+        tp.two_finger_gesture = false;
+        tp.two_finger_start = None;
+        tp.two_finger_last_center = None;
+        tp.two_finger_moved = 0.0;
+        tp.touch_indicator = None;
+        tp.window.needs_redraw = true;
+        if had_pad {
+            self.input_engine.scroll_stop();
+            self.on_trackpad_pad_fingers_idle(Instant::now(), qh);
+        }
+    }
+
     fn on_trackpad_touch_down(
         &mut self,
         id: i32,
@@ -8756,21 +8842,21 @@ impl AppState {
                     voice_down = true;
                 }
             }
-            TrackpadHit::BtnLeft => {
+            TrackpadHit::BtnLeft | TrackpadHit::BtnDragLock => {
                 if self.input_engine.drag_locked {
-                    self.input_engine.toggle_drag_lock();
+                    // The other finger may still be down on the pad.
+                    self.interrupt_drag_lock(qh);
+                    self.note_keyboard_held_modifiers_used();
+                    return;
+                }
+                tp.last_single_tap = None;
+                if zone == TrackpadHit::BtnDragLock {
+                    tp.last_drag_activity = now;
+                    self.input_engine.begin_drag_lock();
                 } else {
                     tp.btn_left_finger_held = true;
                     self.input_engine.set_left_button(true);
                 }
-                pointer_mod_used = true;
-                tp.window.needs_redraw = true;
-                if let Some(bw) = &mut self.ball_win {
-                    bw.needs_redraw = true;
-                }
-            }
-            TrackpadHit::BtnDragLock => {
-                self.input_engine.toggle_drag_lock();
                 pointer_mod_used = true;
                 tp.window.needs_redraw = true;
                 if let Some(bw) = &mut self.ball_win {
@@ -8784,11 +8870,12 @@ impl AppState {
                 tp.window.needs_redraw = true;
             }
             TrackpadHit::MainPad => {
+                tp.last_drag_activity = now;
                 tp.touch_indicator = Some((lx as f32, ly as f32));
                 tp.window.needs_redraw = true;
 
                 // 检查双击拖拽手势（单指刚轻触后 280ms 内再次按下）
-                if let Some((last_t, tap_x, tap_y)) = tp.last_single_tap {
+                if let Some((last_t, tap_x, tap_y)) = tp.last_single_tap.take() {
                     let dt = now.duration_since(last_t);
                     let dpos = ((lx - tap_x).powi(2) + (ly - tap_y).powi(2)).sqrt();
                     if dt <= Duration::from_millis(280) && dpos <= 28.0 {
@@ -9002,6 +9089,9 @@ impl AppState {
                 }
             }
             TrackpadHit::MainPad => {
+                if self.input_engine.drag_locked {
+                    tp.last_drag_activity = Instant::now();
+                }
                 let pad_fingers: Vec<(f64, f64)> = tp
                     .touches
                     .values()
@@ -9229,6 +9319,7 @@ impl AppState {
                     self.input_engine.scroll_stop();
                 }
                 TrackpadHit::MainPad => {
+                    tp.last_drag_activity = now;
                     let remaining_pad_fingers = tp
                         .touches
                         .values()
@@ -9267,10 +9358,11 @@ impl AppState {
                             && elapsed <= Duration::from_millis(230)
                             && pt.max_move < 9.0
                         {
-                            // 单指轻触触控板 -> 左键单击（若另一指正在按住 BtnLeft 则保持按住不误松开）
+                            // 解锁轻点只松开左键，不能成为下一次双击拖动的第一击。
+                            tp.last_single_tap = (!self.input_engine.drag_locked)
+                                .then_some((now, pt.start_lx, pt.start_ly));
                             self.input_engine.click_button(BTN_LEFT);
                             pointer_mod_used = true;
-                            tp.last_single_tap = Some((now, pt.start_lx, pt.start_ly));
                             if let Some(bw) = &mut self.ball_win {
                                 bw.needs_redraw = true;
                             }
@@ -9307,6 +9399,9 @@ impl AppState {
                 }
             }
             self.dispatch_radial_action(&action, conn, qh);
+            if TrackpadState::is_escape_shortcut(&action) {
+                self.interrupt_drag_lock(qh);
+            }
         }
         if let Some(sc) = scale_request {
             self.apply_trackpad_scale(sc, true);
@@ -11839,6 +11934,14 @@ impl AppState {
                 role: SurfaceRole::Trackpad,
                 ..
             } => {
+                if self.input_engine.drag_locked
+                    && self.trackpad_state.as_ref()
+                        .and_then(|tp| tp.touches.get(&tid))
+                        .is_some_and(TrackpadTouchPoint::is_drag_contact)
+                {
+                    self.interrupt_drag_lock(&crate::macos::PlatformQh::new());
+                    return;
+                }
                 let mut pad_became_idle = false;
                 let voice_owned = self
                     .trackpad_state
@@ -12777,6 +12880,7 @@ impl AppState {
             self.advance_ball_long_press(Instant::now(), qh);
         }
         match ev.kind {
+            crate::macos::GG_EV_CANCEL_DRAG_LOCK => self.interrupt_drag_lock(qh),
             GG_EV_FUNCTION_KEYS_CHANGED => {
                 if let Some(kb) = &mut self.keyboard_state {
                     kb.modifiers.standard_function_keys = ev.flags & 1 != 0;
@@ -14636,6 +14740,11 @@ impl Dispatch<wl_touch::WlTouch, ()> for AppState {
                 state.ball_gesture = BallGesture::Idle;
                 state.close_radial_menu();
                 state.release_trackpad_voice(Some(conn));
+                if state.trackpad_state.as_ref().is_some_and(|tp| {
+                    tp.touches.values().any(TrackpadTouchPoint::is_drag_contact)
+                }) {
+                    state.interrupt_drag_lock(qh);
+                }
                 let mut pad_had_fingers = false;
                 if let Some(tp) = &mut state.trackpad_state {
                     pad_had_fingers = tp
